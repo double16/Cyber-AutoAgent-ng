@@ -25431,3 +25431,93 @@ def test_hypothesis_review_packet_retains_content_without_actor_instructions(
     budget, estimate = journal.replay_context.call_args.args
     assert 0 <= budget <= 4000
     assert isinstance(estimate("evidence"), int)
+
+
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize("kind", ["reasoning_exhaustion", "output_truncation"])
+def test_task_evaluator_exhaustion_is_local_unless_strict(strict, kind):
+    calls = []
+
+    def runner(role, prompt, tools, system_prompt):
+        calls.append(role)
+        error = MaxTokensReachedException("output exhausted")
+        error.max_token_classification = SimpleNamespace(kind=kind, repetition_ratio=0.0)
+        raise error
+
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(), budget=BudgetConfig(max_duration_minutes=60),
+        state_store=FakeState(_plan()), text_runner=runner,
+    )
+    if strict:
+        with pytest.raises(WorkflowInvariantError, match="max_tokens limit"):
+            controller._run_json_text_agent(
+                "task_evaluator", "original", [], "system", raise_on_evaluator_failure=True,
+            )
+    else:
+        result = controller._run_json_text_agent("task_evaluator", "original", [], "system")
+        assert result["status"] == "partial_failure"
+        assert result["diagnostics"]["source"] == "max_token_exhaustion"
+        assert result["diagnostics"]["attempt_count"] == 2
+        assert result["diagnostics"]["classification"] == kind
+        event = next(e for e in controller.runtime.callback_handler.events if e["type"] == "evaluator_fallback")
+        assert event["source"] == "max_token_exhaustion"
+        assert "comparison_assessment" not in result
+    assert len(calls) == 2
+
+
+def test_ordinary_task_preserves_evaluator_exhaustion_diagnostics(worker_flow_case, monkeypatch):
+    controller, *_ = worker_flow_case
+    task = Task(task_uid="exhausted-review", title="Review source", objective="Inspect assigned source",
+                phase=1, status="active")
+    controller.state.store_task(task)
+    failure = workflow_mod.EvaluatorFailure(
+        status="partial_failure", reason="Evaluator output allowance exhausted", instructions="",
+        diagnostics={"source": "max_token_exhaustion", "attempt_count": 2},
+    )
+    monkeypatch.setattr(controller, "_run_json_text_agent", lambda *_args, **_kwargs: failure)
+    decision = controller._evaluate_task(_plan(), _plan().phases[0], task, acceptance_results=[])
+    assert decision.status == "partial_failure"
+    assert decision.repair_kind == "none"
+    stored = next(t for t in controller.state.list_tasks() if t.task_uid == task.task_uid)
+    assert stored.recovery_context["evaluator_output_failure"]["diagnostics"] == failure["diagnostics"]
+    assert "comparison_assessment" not in stored.recovery_context
+
+
+def test_task_evaluator_exhaustion_finalizes_task_and_allows_next_task(tmp_path, monkeypatch):
+    from modules.tools.memory import SQLiteApplicationStore
+
+    store = SQLiteApplicationStore(str(tmp_path / "workflow.db"), "target")
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: store)
+    first = Task(task_uid="first-review", title="Inspect first source", objective="Inspect source", phase=1,
+                 status="active")
+    second = Task(task_uid="second-review", title="Inspect second source", objective="Inspect source", phase=1,
+                  status="active")
+    state = FakeState(_plan(), [first, second], acceptance_complete=True)
+    evaluations = []
+    workers = []
+
+    def model(role, _prompt, _tools, _system):
+        if role == "task_prompt_builder":
+            return '{"prompt":"Inspect assigned source"}'
+        assert role == "task_evaluator"
+        evaluations.append(role)
+        if len(evaluations) <= 2:
+            raise MaxTokensReachedException("output allowance exhausted")
+        return '{"status":"done","reason":"Evidence reviewed"}'
+
+    def actor(*_args):
+        workers.append(True)
+        return workflow_mod.TaskExecutorCycleResult(text="Source inspected", outcomes=[])
+
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(), budget=BudgetConfig(max_duration_minutes=60), state_store=state,
+        text_runner=model, work_runner=actor,
+    )
+    controller._run_task(state.plan, state.plan.phases[0], first)
+    failed = next(t for t in state.tasks if t.task_uid == first.task_uid)
+    assert failed.status == "partial_failure"
+    assert failed.recovery_context["evaluator_output_failure"]["diagnostics"]["source"] == "max_token_exhaustion"
+    controller._run_task(state.plan, state.plan.phases[0], second)
+    assert next(t for t in state.tasks if t.task_uid == second.task_uid).status == "done"
+    assert len(evaluations) == 3
+    assert len(workers) == 2

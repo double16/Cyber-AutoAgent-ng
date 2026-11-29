@@ -14004,7 +14004,7 @@ applicability or a finding, and published proof of concepts must not be executed
                 )
         except PromptInputTooLarge as error:
             return WorkflowDecision(status="blocked", reason=f"evaluator_input_capacity: {error}")
-        if isinstance(data, EvaluatorFailure) and (comparison_required or self._is_hypothesis_producer(task)):
+        if isinstance(data, EvaluatorFailure):
             reason = data["reason"]
             self.state.patch_task(task.task_uid, recovery_context_updates={
                 "evaluator_output_failure": {
@@ -17757,6 +17757,26 @@ Allowed evidence references:
             self._short(excerpt),
         )
         if isinstance(last_error, MaxTokensReachedException):
+            if role == "task_evaluator" and not raise_on_evaluator_failure:
+                error_text = sanitize_sdk_error(last_error) or "Evaluator output limit exhausted"
+                classification = getattr(last_error, "max_token_classification", None)
+                diagnostics = {
+                    "source": "max_token_exhaustion",
+                    "error_type": type(last_error).__name__,
+                    "error_fingerprint": hashlib.sha256(error_text.encode("utf-8")).hexdigest(),
+                    "attempt_count": attempt + 1,
+                    "classification": getattr(classification, "kind", "output_truncation"),
+                }
+                self._emit_workflow_event({
+                    **(evaluator_fallback_context or {}),
+                    **diagnostics,
+                    "type": "evaluator_fallback", "role": role, "status": "partial_failure",
+                })
+                return EvaluatorFailure(
+                    status="partial_failure", instructions="", diagnostics=diagnostics,
+                    reason=f"Task evaluation exhausted its output allowance after {attempt + 1} attempts. "
+                    f"Existing evidence was preserved; evaluation remains incomplete. Error: {error_text}",
+                )
             raise WorkflowInvariantError(
                 f"{role} reached its max_tokens limit after {attempt + 1} attempt(s): {last_error}"
             )
