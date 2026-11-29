@@ -131,12 +131,12 @@ REQUIREMENT_REFERENCE_DESCRIPTION = (
 
 class Issue(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    id: str = Field(min_length=1, max_length=80, pattern=r"\S")
+    id: str = Field(min_length=1, max_length=80, pattern=r"[\s\S]*\S[\s\S]*")
     category: Category
     criterion_id: str | None = None
     material_impact: str = Field(default="", max_length=2000)
-    problem: str = Field(min_length=1, max_length=2000, pattern=r"\S")
-    requested_correction: str = Field(min_length=1, max_length=2000, pattern=r"\S")
+    problem: str = Field(min_length=1, max_length=2000, pattern=r"[\s\S]*\S[\s\S]*")
+    requested_correction: str = Field(min_length=1, max_length=2000, pattern=r"[\s\S]*\S[\s\S]*")
     requirement_ids: list[str] = Field(max_length=16, description=REQUIREMENT_REFERENCE_DESCRIPTION)
     source_urls: list[str] = Field(max_length=18)
     draft_references: list[str] = Field(

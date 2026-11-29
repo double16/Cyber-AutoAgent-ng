@@ -1,13 +1,55 @@
+import re
+
 import pytest
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
 from modules.agents.structured_outputs import (
+    ArtifactEvidenceReference,
     ReportNextStepsOutput,
     TaskProposalBatchOutput,
     WorkflowDecisionOutput,
     is_structured_output_unavailable,
     structured_output_dict,
 )
+
+
+@pytest.mark.parametrize("reference", [
+    "artifact:artifacts/http_response.json",
+    "artifact:artifacts/network/probe.txt",
+    "artifact:artifacts/source review/handler.py.txt",
+    "artifact_id:response-123",
+])
+def test_artifact_schema_accepts_complete_reference_in_full_string_decoders(reference):
+    adapter = TypeAdapter(ArtifactEvidenceReference)
+    assert re.fullmatch(adapter.json_schema()["pattern"], reference)
+    assert adapter.validate_python(reference) == reference
+
+
+@pytest.mark.parametrize("reference", ["artifact:", "artifact: ", "memory:observation", "unknown:proof"])
+def test_artifact_schema_rejects_empty_and_unsupported_references(reference):
+    adapter = TypeAdapter(ArtifactEvidenceReference)
+    assert re.fullmatch(adapter.json_schema()["pattern"], reference) is None
+    with pytest.raises(ValidationError):
+        adapter.validate_python(reference)
+
+
+@pytest.mark.ollama
+def test_ollama_artifact_schema_preserves_complete_citation(ollama_taxonomy_client):
+    from pydantic import BaseModel
+
+    class Citation(BaseModel):
+        reference: ArtifactEvidenceReference
+
+    client, model = ollama_taxonomy_client
+    reference = "artifact:artifacts/marketplace_role_user_comparison.txt"
+    response = client.chat(
+        model=model,
+        messages=[{"role": "user", "content": f"Return JSON with reference exactly {reference}"}],
+        format=Citation.model_json_schema(),
+        options={"temperature": 0, "num_predict": 256},
+        think=False,
+    )
+    assert Citation.model_validate_json(response.message.content).reference == reference
 
 
 def test_task_proposal_batch_schema_accepts_canonical_procedure():
