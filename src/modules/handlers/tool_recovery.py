@@ -352,7 +352,7 @@ def _execution_receipts(tool_name: str, tool_input: Any, output: Any) -> tuple[E
     """Extract deterministic request provenance without interpreting agent prose."""
 
     payload = tool_input if isinstance(tool_input, dict) else {}
-    if tool_name in {"http_request", "browser_goto_url"}:
+    if tool_name in {"http_request", "authenticated_http_request", "browser_goto_url"}:
         url = str(payload.get("url") or "").strip()
         return (ExecutionReceipt(tool_name, (url,), 1),) if url else ()
     if tool_name == "shell":

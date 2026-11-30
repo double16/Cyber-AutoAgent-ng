@@ -2889,7 +2889,24 @@ def test_phase_contract_prompt_distinguishes_controller_and_executor_synthesis()
     assert "executor-owned synthesis" in controller._phase_task_contract_prompt(plan.phases[0])
 
 
-def test_controller_resolves_task_local_request_artifact_as_execution_evidence(monkeypatch, tmp_path):
+@pytest.mark.parametrize("tool_name", ["http_request", "authenticated_http_request"])
+@pytest.mark.parametrize(
+    ("scenario", "output"),
+    [
+        ("success", '{"status_code": 200}'),
+        ("success", '{"status_code": 403}'),
+        ("success", '{"status_code": 500}'),
+        ("wrong_subject", '{"status_code": 200}'),
+        ("missing_artifact", '{"status_code": 200}'),
+        ("missing_file", '{"status_code": 200}'),
+        ("failure", "AUTH_CONTEXT_REFRESH_REQUIRED"),
+        ("failure", "AUTH_REQUEST_SCOPE_REJECTED"),
+        ("failure", "AUTH_TRANSPORT_FAILED"),
+    ],
+)
+def test_controller_resolves_task_local_request_artifact_as_execution_evidence(
+    monkeypatch, tmp_path, tool_name, scenario, output,
+):
     plan = OperationPlan(
         objective="assess",
         current_phase=1,
@@ -2942,18 +2959,26 @@ def test_controller_resolves_task_local_request_artifact_as_execution_evidence(m
     artifact.write_text("{}")
     monkeypatch.setattr(workflow_mod, "_operation_output_root", lambda: str(tmp_path))
     monkeypatch.setattr(workflow_mod, "_artifact_path_from_ref", lambda _reference: str(artifact))
-    outcome = ToolOutcome(
-        sequence=1,
+    if scenario == "missing_file":
+        artifact.unlink()
+    outcome = ToolOutcomeJournal().append(
         tool_use_id="request-1",
-        tool_name="http_request",
-        success=True,
+        tool_name=tool_name,
+        success=scenario != "failure",
         correctable=False,
-        input_summary='{"url":"http://target.test/api/products/42"}',
-        output_summary="artifact:artifacts/response.json",
-        artifact_refs=("artifact:artifacts/response.json",),
+        tool_input={"url": (
+            "http://target.test/unrelated" if scenario == "wrong_subject"
+            else "http://target.test/api/products/42"
+        )},
+        output=output if scenario == "missing_artifact" else f"{output} artifact:artifacts/response.json",
     )
 
     resolved = controller._resolve_controller_execution_evidence(plan, task, criterion, [outcome])
+
+    if scenario != "success":
+        assert resolved == {}
+        assert controller._all_execution_requirements_resolved(plan, task, [outcome]) is False
+        return
 
     assert resolved == {"criterion-1-execution-1": ["artifact:artifacts/response.json"]}
     persisted = next(item for item in state.tasks if item.task_uid == task.task_uid)
@@ -2961,7 +2986,7 @@ def test_controller_resolves_task_local_request_artifact_as_execution_evidence(m
         "tool_use_ids"
     ] == ["request-1"]
     assert persisted.recovery_context["execution_receipt_producers"]["criterion-1-execution-1"] == [{
-        "tool_name": "http_request",
+        "tool_name": tool_name,
         "tool_use_id": "request-1",
         "capabilities": ["request"],
     }]
@@ -3432,7 +3457,8 @@ def test_controller_reconciles_curl_evidence_before_loop_replacement(monkeypatch
     assert controller._all_execution_requirements_resolved(plan, task, [outcome]) is True
 
 
-def test_controller_aggregates_request_receipts_into_enumeration_evidence(monkeypatch, tmp_path):
+@pytest.mark.parametrize("tool_name", ["http_request", "authenticated_http_request"])
+def test_controller_aggregates_request_receipts_into_enumeration_evidence(monkeypatch, tmp_path, tool_name):
     plan = OperationPlan(
         objective="assess",
         current_phase=1,
@@ -3482,28 +3508,21 @@ def test_controller_aggregates_request_receipts_into_enumeration_evidence(monkey
     root = ToolOutcome(
         sequence=1,
         tool_use_id="root",
-        tool_name="http_request",
+        tool_name=tool_name,
         success=True,
         correctable=False,
         input_summary='{"url":"http://target.test/"}',
         output_summary="artifact:artifacts/root.txt",
         artifact_refs=("artifact:artifacts/root.txt",),
-        execution_receipts=(ExecutionReceipt("http_request", ("http://target.test/",), 1),),
+        execution_receipts=(ExecutionReceipt(tool_name, ("http://target.test/",), 1),),
     )
-    routes = ToolOutcome(
-        sequence=2,
+    routes = ToolOutcomeJournal().append(
         tool_use_id="routes",
-        tool_name="http_request",
+        tool_name=tool_name,
         success=True,
         correctable=False,
-        input_summary='{"url":"http://target.test/api"}',
-        output_summary="200",
-        execution_receipts=(ExecutionReceipt(
-            "http_request",
-            ("http://target.test/api", "http://target.test/login"),
-            2,
-            True,
-        ),),
+        tool_input={"url": "http://target.test/api"},
+        output='{"status_code": 404}',
     )
 
     assert controller._resolve_controller_execution_evidence(plan, task, criterion, [root, routes]) == {
@@ -3514,7 +3533,8 @@ def test_controller_aggregates_request_receipts_into_enumeration_evidence(monkey
     assert stored["tool_use_ids"] == ["root", "routes"]
 
 
-def test_controller_does_not_infer_enumeration_from_duplicate_request_receipts(monkeypatch, tmp_path):
+@pytest.mark.parametrize("tool_name", ["http_request", "authenticated_http_request"])
+def test_controller_does_not_infer_enumeration_from_duplicate_request_receipts(monkeypatch, tmp_path, tool_name):
     plan = OperationPlan(
         objective="assess",
         current_phase=1,
@@ -3563,13 +3583,13 @@ def test_controller_does_not_infer_enumeration_from_duplicate_request_receipts(m
     root = ToolOutcome(
         sequence=1,
         tool_use_id="root",
-        tool_name="http_request",
+        tool_name=tool_name,
         success=True,
         correctable=False,
         input_summary='{"url":"http://target.test/"}',
         output_summary="artifact:artifacts/root.txt",
         artifact_refs=("artifact:artifacts/root.txt",),
-        execution_receipts=(ExecutionReceipt("http_request", ("http://target.test/",), 2),),
+        execution_receipts=(ExecutionReceipt(tool_name, ("http://target.test/",), 2),),
     )
 
     assert controller._resolve_controller_execution_evidence(plan, task, criterion, [root]) == {}
@@ -9166,7 +9186,8 @@ def test_task_executor_contract_lists_only_matching_execution_requirement_provid
     assert "do not execute every listed provider" in section
 
 
-def test_task_executor_contract_groups_providers_by_declared_capability_and_handles_restriction(monkeypatch):
+@pytest.mark.parametrize("tool_name", ["http_request", "authenticated_http_request"])
+def test_task_executor_contract_groups_providers_by_declared_capability_and_handles_restriction(monkeypatch, tool_name):
     monkeypatch.setattr(
         workflow_mod,
         "get_shell_command_execution_capabilities",
@@ -9184,7 +9205,7 @@ def test_task_executor_contract_groups_providers_by_declared_capability_and_hand
 
     normal = MultiAgentWorkflowController._task_executor_contract(
         task,
-        {"shell", "specialized_recon_orchestrator", "http_request"},
+        {"shell", "specialized_recon_orchestrator", tool_name},
         [{"command": "katana"}, {"command": "curl"}],
     )
     restricted = MultiAgentWorkflowController._task_executor_contract(task, {"record_task_acceptance"}, [])
@@ -9196,7 +9217,7 @@ def test_task_executor_contract_groups_providers_by_declared_capability_and_hand
         in normal_section
     )
     assert (
-        "Declared procedure capability `request`: native `http_request`, native "
+        f"Declared procedure capability `request`: native `{tool_name}`, native "
         "`specialized_recon_orchestrator`, shell command `curl`"
         in normal_section
     )

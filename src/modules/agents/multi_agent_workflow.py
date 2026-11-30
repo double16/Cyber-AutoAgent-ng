@@ -579,6 +579,7 @@ _EXECUTION_METHOD_ALIASES = {
     "validate": "execute",
 }
 _TOOL_EXECUTION_CAPABILITIES = {
+    "authenticated_http_request": frozenset({"request"}),
     "auth_chain_analyzer": frozenset({"analyze", "request"}),
     "browser_goto_url": frozenset({"request"}),
     "browser_observe_page": frozenset({"analyze"}),
