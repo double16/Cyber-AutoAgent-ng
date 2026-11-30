@@ -1412,3 +1412,27 @@ def test_search_limit_hook_supports_legacy_marker_results():
                        text=f"{ARTIFACT_TOTAL_READ_LIMIT_REACHED_MARKER}: Search limit reached")
         _dispatch_after(hook, event)
         assert hook.exhausted == (ordinal == 2)
+
+
+@pytest.mark.parametrize("tool_name", ["http_request", "authenticated_http_request"])
+@pytest.mark.parametrize("url", ["https://target.test/api", "", None])
+@pytest.mark.parametrize("success", [True, False])
+def test_outcome_journal_records_invoked_http_subject_only(tool_name, url, success):
+    outcome = ToolOutcomeJournal().append(
+        tool_use_id="request",
+        tool_name=tool_name,
+        success=success,
+        correctable=False,
+        tool_input={"url": url} if url is not None else {},
+        output='{"status_code": 403, "url": "https://target.test/redirected"}',
+    )
+
+    assert outcome.success is success
+    if not url:
+        assert outcome.execution_receipts == ()
+        return
+    receipt, = outcome.execution_receipts
+    assert receipt.source == tool_name
+    assert receipt.subjects == (url,)
+    assert receipt.request_count == 1
+    assert receipt.collection is False

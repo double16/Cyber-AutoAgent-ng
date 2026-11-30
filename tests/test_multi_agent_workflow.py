@@ -2889,7 +2889,24 @@ def test_phase_contract_prompt_distinguishes_controller_and_executor_synthesis()
     assert "executor-owned synthesis" in controller._phase_task_contract_prompt(plan.phases[0])
 
 
-def test_controller_resolves_task_local_request_artifact_as_execution_evidence(monkeypatch, tmp_path):
+@pytest.mark.parametrize("tool_name", ["http_request", "authenticated_http_request"])
+@pytest.mark.parametrize(
+    ("scenario", "output"),
+    [
+        ("success", '{"status_code": 200}'),
+        ("success", '{"status_code": 403}'),
+        ("success", '{"status_code": 500}'),
+        ("wrong_subject", '{"status_code": 200}'),
+        ("missing_artifact", '{"status_code": 200}'),
+        ("missing_file", '{"status_code": 200}'),
+        ("failure", "AUTH_CONTEXT_REFRESH_REQUIRED"),
+        ("failure", "AUTH_REQUEST_SCOPE_REJECTED"),
+        ("failure", "AUTH_TRANSPORT_FAILED"),
+    ],
+)
+def test_controller_resolves_task_local_request_artifact_as_execution_evidence(
+    monkeypatch, tmp_path, tool_name, scenario, output,
+):
     plan = OperationPlan(
         objective="assess",
         current_phase=1,
@@ -2942,18 +2959,26 @@ def test_controller_resolves_task_local_request_artifact_as_execution_evidence(m
     artifact.write_text("{}")
     monkeypatch.setattr(workflow_mod, "_operation_output_root", lambda: str(tmp_path))
     monkeypatch.setattr(workflow_mod, "_artifact_path_from_ref", lambda _reference: str(artifact))
-    outcome = ToolOutcome(
-        sequence=1,
+    if scenario == "missing_file":
+        artifact.unlink()
+    outcome = ToolOutcomeJournal().append(
         tool_use_id="request-1",
-        tool_name="http_request",
-        success=True,
+        tool_name=tool_name,
+        success=scenario != "failure",
         correctable=False,
-        input_summary='{"url":"http://target.test/api/products/42"}',
-        output_summary="artifact:artifacts/response.json",
-        artifact_refs=("artifact:artifacts/response.json",),
+        tool_input={"url": (
+            "http://target.test/unrelated" if scenario == "wrong_subject"
+            else "http://target.test/api/products/42"
+        )},
+        output=output if scenario == "missing_artifact" else f"{output} artifact:artifacts/response.json",
     )
 
     resolved = controller._resolve_controller_execution_evidence(plan, task, criterion, [outcome])
+
+    if scenario != "success":
+        assert resolved == {}
+        assert controller._all_execution_requirements_resolved(plan, task, [outcome]) is False
+        return
 
     assert resolved == {"criterion-1-execution-1": ["artifact:artifacts/response.json"]}
     persisted = next(item for item in state.tasks if item.task_uid == task.task_uid)
@@ -2961,7 +2986,7 @@ def test_controller_resolves_task_local_request_artifact_as_execution_evidence(m
         "tool_use_ids"
     ] == ["request-1"]
     assert persisted.recovery_context["execution_receipt_producers"]["criterion-1-execution-1"] == [{
-        "tool_name": "http_request",
+        "tool_name": tool_name,
         "tool_use_id": "request-1",
         "capabilities": ["request"],
     }]
@@ -3432,7 +3457,8 @@ def test_controller_reconciles_curl_evidence_before_loop_replacement(monkeypatch
     assert controller._all_execution_requirements_resolved(plan, task, [outcome]) is True
 
 
-def test_controller_aggregates_request_receipts_into_enumeration_evidence(monkeypatch, tmp_path):
+@pytest.mark.parametrize("tool_name", ["http_request", "authenticated_http_request"])
+def test_controller_aggregates_request_receipts_into_enumeration_evidence(monkeypatch, tmp_path, tool_name):
     plan = OperationPlan(
         objective="assess",
         current_phase=1,
@@ -3482,28 +3508,21 @@ def test_controller_aggregates_request_receipts_into_enumeration_evidence(monkey
     root = ToolOutcome(
         sequence=1,
         tool_use_id="root",
-        tool_name="http_request",
+        tool_name=tool_name,
         success=True,
         correctable=False,
         input_summary='{"url":"http://target.test/"}',
         output_summary="artifact:artifacts/root.txt",
         artifact_refs=("artifact:artifacts/root.txt",),
-        execution_receipts=(ExecutionReceipt("http_request", ("http://target.test/",), 1),),
+        execution_receipts=(ExecutionReceipt(tool_name, ("http://target.test/",), 1),),
     )
-    routes = ToolOutcome(
-        sequence=2,
+    routes = ToolOutcomeJournal().append(
         tool_use_id="routes",
-        tool_name="http_request",
+        tool_name=tool_name,
         success=True,
         correctable=False,
-        input_summary='{"url":"http://target.test/api"}',
-        output_summary="200",
-        execution_receipts=(ExecutionReceipt(
-            "http_request",
-            ("http://target.test/api", "http://target.test/login"),
-            2,
-            True,
-        ),),
+        tool_input={"url": "http://target.test/api"},
+        output='{"status_code": 404}',
     )
 
     assert controller._resolve_controller_execution_evidence(plan, task, criterion, [root, routes]) == {
@@ -3514,7 +3533,8 @@ def test_controller_aggregates_request_receipts_into_enumeration_evidence(monkey
     assert stored["tool_use_ids"] == ["root", "routes"]
 
 
-def test_controller_does_not_infer_enumeration_from_duplicate_request_receipts(monkeypatch, tmp_path):
+@pytest.mark.parametrize("tool_name", ["http_request", "authenticated_http_request"])
+def test_controller_does_not_infer_enumeration_from_duplicate_request_receipts(monkeypatch, tmp_path, tool_name):
     plan = OperationPlan(
         objective="assess",
         current_phase=1,
@@ -3563,13 +3583,13 @@ def test_controller_does_not_infer_enumeration_from_duplicate_request_receipts(m
     root = ToolOutcome(
         sequence=1,
         tool_use_id="root",
-        tool_name="http_request",
+        tool_name=tool_name,
         success=True,
         correctable=False,
         input_summary='{"url":"http://target.test/"}',
         output_summary="artifact:artifacts/root.txt",
         artifact_refs=("artifact:artifacts/root.txt",),
-        execution_receipts=(ExecutionReceipt("http_request", ("http://target.test/",), 2),),
+        execution_receipts=(ExecutionReceipt(tool_name, ("http://target.test/",), 2),),
     )
 
     assert controller._resolve_controller_execution_evidence(plan, task, criterion, [root]) == {}
@@ -9166,7 +9186,8 @@ def test_task_executor_contract_lists_only_matching_execution_requirement_provid
     assert "do not execute every listed provider" in section
 
 
-def test_task_executor_contract_groups_providers_by_declared_capability_and_handles_restriction(monkeypatch):
+@pytest.mark.parametrize("tool_name", ["http_request", "authenticated_http_request"])
+def test_task_executor_contract_groups_providers_by_declared_capability_and_handles_restriction(monkeypatch, tool_name):
     monkeypatch.setattr(
         workflow_mod,
         "get_shell_command_execution_capabilities",
@@ -9184,7 +9205,7 @@ def test_task_executor_contract_groups_providers_by_declared_capability_and_hand
 
     normal = MultiAgentWorkflowController._task_executor_contract(
         task,
-        {"shell", "specialized_recon_orchestrator", "http_request"},
+        {"shell", "specialized_recon_orchestrator", tool_name},
         [{"command": "katana"}, {"command": "curl"}],
     )
     restricted = MultiAgentWorkflowController._task_executor_contract(task, {"record_task_acceptance"}, [])
@@ -9196,7 +9217,7 @@ def test_task_executor_contract_groups_providers_by_declared_capability_and_hand
         in normal_section
     )
     assert (
-        "Declared procedure capability `request`: native `http_request`, native "
+        f"Declared procedure capability `request`: native `{tool_name}`, native "
         "`specialized_recon_orchestrator`, shell command `curl`"
         in normal_section
     )
@@ -25431,3 +25452,93 @@ def test_hypothesis_review_packet_retains_content_without_actor_instructions(
     budget, estimate = journal.replay_context.call_args.args
     assert 0 <= budget <= 4000
     assert isinstance(estimate("evidence"), int)
+
+
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize("kind", ["reasoning_exhaustion", "output_truncation"])
+def test_task_evaluator_exhaustion_is_local_unless_strict(strict, kind):
+    calls = []
+
+    def runner(role, prompt, tools, system_prompt):
+        calls.append(role)
+        error = MaxTokensReachedException("output exhausted")
+        error.max_token_classification = SimpleNamespace(kind=kind, repetition_ratio=0.0)
+        raise error
+
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(), budget=BudgetConfig(max_duration_minutes=60),
+        state_store=FakeState(_plan()), text_runner=runner,
+    )
+    if strict:
+        with pytest.raises(WorkflowInvariantError, match="max_tokens limit"):
+            controller._run_json_text_agent(
+                "task_evaluator", "original", [], "system", raise_on_evaluator_failure=True,
+            )
+    else:
+        result = controller._run_json_text_agent("task_evaluator", "original", [], "system")
+        assert result["status"] == "partial_failure"
+        assert result["diagnostics"]["source"] == "max_token_exhaustion"
+        assert result["diagnostics"]["attempt_count"] == 2
+        assert result["diagnostics"]["classification"] == kind
+        event = next(e for e in controller.runtime.callback_handler.events if e["type"] == "evaluator_fallback")
+        assert event["source"] == "max_token_exhaustion"
+        assert "comparison_assessment" not in result
+    assert len(calls) == 2
+
+
+def test_ordinary_task_preserves_evaluator_exhaustion_diagnostics(worker_flow_case, monkeypatch):
+    controller, *_ = worker_flow_case
+    task = Task(task_uid="exhausted-review", title="Review source", objective="Inspect assigned source",
+                phase=1, status="active")
+    controller.state.store_task(task)
+    failure = workflow_mod.EvaluatorFailure(
+        status="partial_failure", reason="Evaluator output allowance exhausted", instructions="",
+        diagnostics={"source": "max_token_exhaustion", "attempt_count": 2},
+    )
+    monkeypatch.setattr(controller, "_run_json_text_agent", lambda *_args, **_kwargs: failure)
+    decision = controller._evaluate_task(_plan(), _plan().phases[0], task, acceptance_results=[])
+    assert decision.status == "partial_failure"
+    assert decision.repair_kind == "none"
+    stored = next(t for t in controller.state.list_tasks() if t.task_uid == task.task_uid)
+    assert stored.recovery_context["evaluator_output_failure"]["diagnostics"] == failure["diagnostics"]
+    assert "comparison_assessment" not in stored.recovery_context
+
+
+def test_task_evaluator_exhaustion_finalizes_task_and_allows_next_task(tmp_path, monkeypatch):
+    from modules.tools.memory import SQLiteApplicationStore
+
+    store = SQLiteApplicationStore(str(tmp_path / "workflow.db"), "target")
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: store)
+    first = Task(task_uid="first-review", title="Inspect first source", objective="Inspect source", phase=1,
+                 status="active")
+    second = Task(task_uid="second-review", title="Inspect second source", objective="Inspect source", phase=1,
+                  status="active")
+    state = FakeState(_plan(), [first, second], acceptance_complete=True)
+    evaluations = []
+    workers = []
+
+    def model(role, _prompt, _tools, _system):
+        if role == "task_prompt_builder":
+            return '{"prompt":"Inspect assigned source"}'
+        assert role == "task_evaluator"
+        evaluations.append(role)
+        if len(evaluations) <= 2:
+            raise MaxTokensReachedException("output allowance exhausted")
+        return '{"status":"done","reason":"Evidence reviewed"}'
+
+    def actor(*_args):
+        workers.append(True)
+        return workflow_mod.TaskExecutorCycleResult(text="Source inspected", outcomes=[])
+
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(), budget=BudgetConfig(max_duration_minutes=60), state_store=state,
+        text_runner=model, work_runner=actor,
+    )
+    controller._run_task(state.plan, state.plan.phases[0], first)
+    failed = next(t for t in state.tasks if t.task_uid == first.task_uid)
+    assert failed.status == "partial_failure"
+    assert failed.recovery_context["evaluator_output_failure"]["diagnostics"]["source"] == "max_token_exhaustion"
+    controller._run_task(state.plan, state.plan.phases[0], second)
+    assert next(t for t in state.tasks if t.task_uid == second.task_uid).status == "done"
+    assert len(evaluations) == 3
+    assert len(workers) == 2

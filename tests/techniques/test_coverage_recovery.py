@@ -4,6 +4,7 @@ from conftest import plan_payload
 
 import copy
 import json
+import re
 
 import pytest
 from conftest import assessment_output
@@ -139,7 +140,9 @@ def test_explanation_schema_and_whitespace_validation_agree():
         SourceSelection.model_validate(data)
     schema = SourceSelection.model_json_schema()["$defs"]["Support"]
     assert "explanation" in schema["required"] and "synthesis" not in schema["required"]
-    assert schema["properties"]["explanation"]["pattern"] == r"\S"
+    pattern = schema["properties"]["explanation"]["pattern"]
+    assert re.fullmatch(pattern, "Source-backed factual explanation")
+    assert re.fullmatch(pattern, " \t ") is None
     assert "canonical" in schema["properties"]["synthesis"]["description"]
     legacy = copy.deepcopy(supported())
     del legacy["coverage"][0]["synthesis"]

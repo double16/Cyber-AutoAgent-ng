@@ -19,6 +19,8 @@
 
 ### Fixes
 
+- Record controller-owned execution receipts for authenticated HTTP requests so successful,
+  subject-matched requests with valid task-local artifacts can satisfy execution requirements.
 - Migrate built-in tools to the current Strands SDK, preserving HTTP execution receipts in
   fresh Python interpreters and retaining HTTP error-response bodies. Remove Tavily, the legacy environment tool, and dynamic tool loading.
 - Streamline the forensics skill around current technique interpretation rules; move detailed technique lifecycle and calibration references into linked research documentation.

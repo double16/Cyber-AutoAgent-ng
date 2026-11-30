@@ -158,10 +158,11 @@ class FindingRecommendationOutput(StrictStructuredOutput):
 
 
 ArtifactEvidenceReference = Annotated[str, BeforeValidator(require_artifact_reference), Field(
-    pattern=r"^artifact(?:_id)?:\s*\S",
+    pattern=r"^artifact(?:_id)?:\s*\S.*$",
     description="Current-task artifact: or artifact_id: reference only; memory: and other kinds are unsupported.",
 ), WithJsonSchema({
-    "type": "string", "pattern": r"^artifact(?:_id)?:\s*\S",
+    # Constrained decoders consume the whole regex; a prefix-only pattern truncates paths.
+    "type": "string", "pattern": r"^artifact(?:_id)?:\s*\S.*$",
     "description": "Current-task artifact: or artifact_id: reference only.",
 })]
 

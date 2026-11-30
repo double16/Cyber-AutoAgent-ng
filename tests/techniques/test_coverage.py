@@ -2,11 +2,28 @@
 
 import copy
 import json
+import re
 
 import pytest
 from conftest import assessment_output
 
-from modules.techniques.coverage import Requirement, SourceSelection, select_sources
+from modules.techniques.coverage import Requirement, SourceSelection, Support, select_sources
+
+
+@pytest.mark.parametrize("value", ["Source-backed rationale", "First line\nSecond line", "x"])
+def test_support_pattern_allows_complete_nonblank_explanation(value):
+    pattern = Support.model_json_schema()["properties"]["explanation"]["pattern"]
+    assert re.fullmatch(pattern, value)
+    support = Support(requirement_id="method", source_urls=[], explanation=value, gaps=[])
+    assert support.explanation == value
+
+
+@pytest.mark.parametrize("value", ["", " \t\n"])
+def test_support_pattern_rejects_blank_explanation(value):
+    pattern = Support.model_json_schema()["properties"]["explanation"]["pattern"]
+    assert re.fullmatch(pattern, value) is None
+    with pytest.raises(ValueError):
+        Support(requirement_id="method", source_urls=[], explanation=value, gaps=[])
 
 
 def selection(urls, gaps=None):

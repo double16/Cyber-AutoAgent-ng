@@ -1,6 +1,7 @@
 """Critique provenance, semantic correction and attribution preservation regressions."""
 
 import json
+import re
 
 import pytest
 from conftest import critique_result
@@ -18,6 +19,23 @@ from modules.techniques.critique import (
 URL = "https://vendor.example/advisory"
 DOCS = [{"url": URL, "title": "Primary", "text": "A protected boundary is required.", "retrieved_at": "2026-10-27"}]
 REQS = [Requirement(id="method", description="Describe boundary controls")]
+
+
+@pytest.mark.parametrize("field", ["id", "problem", "requested_correction"])
+@pytest.mark.parametrize("value", ["boundary-control", "Explain the protected boundary", "First line\nSecond line"])
+def test_issue_patterns_allow_complete_nonblank_values(field, value):
+    pattern = Issue.model_json_schema()["properties"][field]["pattern"]
+    assert re.fullmatch(pattern, value)
+    assert getattr(issue(**{field: value}), field) == value
+
+
+@pytest.mark.parametrize("field", ["id", "problem", "requested_correction"])
+@pytest.mark.parametrize("value", ["", " \t\n"])
+def test_issue_patterns_reject_blank_values(field, value):
+    pattern = Issue.model_json_schema()["properties"][field]["pattern"]
+    assert re.fullmatch(pattern, value) is None
+    with pytest.raises(ValueError):
+        issue(**{field: value})
 
 
 def issue(**updates):

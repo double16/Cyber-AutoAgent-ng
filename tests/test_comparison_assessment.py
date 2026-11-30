@@ -191,7 +191,7 @@ def test_exhausted_comparison_schema_repair_preserves_gap(worker_case, monkeypat
     task = controller.state.list_tasks()[0]
     controller.text_runner = lambda *_args: '{"status":"done"}'
     decision = controller._evaluate_task(store.get_plan("OP_AUTH"), store.get_plan("OP_AUTH").phases[0], task)
-    assert decision.status == "partial_failure" and "evaluator output invalid" in decision.reason
+    assert decision.status == "partial_failure" and "after bounded retries" in decision.reason
 
 
 @pytest.mark.parametrize("repair_resolves", [True, False])
@@ -260,7 +260,10 @@ def test_inconclusive_comparison_runs_one_evidence_producing_repair(tmp_path, mo
     assert state.list_tasks()[0].status == ("done" if repair_resolves else "partial_failure")
 
 
-def test_comparison_schema_is_required_in_structured_transport_and_repair(worker_case, monkeypatch, tmp_path):
+@pytest.mark.parametrize("invalid_reference", [None, "artifact:…", "artifact:a", "artifact:/"])
+def test_comparison_schema_is_required_in_structured_transport_and_repair(
+    worker_case, monkeypatch, tmp_path, invalid_reference,
+):
     from modules.agents.structured_outputs import ComparisonTaskDecisionOutput
 
     controller, task, store, _target, _observed = worker_case
@@ -279,8 +282,18 @@ def test_comparison_schema_is_required_in_structured_transport_and_repair(worker
         assert model is ComparisonTaskDecisionOutput
         assert "comparison_assessment" in model.model_json_schema()["required"]
         assert '"comparison_assessment":' in prompt
+        assert "Authorized comparison citations" in prompt
+        assert reference in prompt
+        assert "artifact:..." not in controller._comparison_json_example(store.get_plan("OP_AUTH").phases[0], task)
         if len(models) == 1:
-            return {"status": "done"}
+            if invalid_reference is None:
+                return {"status": "done"}
+            return {"status": "done", "comparison_assessment": {
+                "operation_support": operation_support("supported", [invalid_reference]),
+                "outcome": "supported", "reason": "Comparison requires exact evidence citations",
+                "operation_evidence_refs": [invalid_reference], "comparison_evidence_refs": [invalid_reference],
+            }}
+        assert "Error:" in prompt
         return {"status": "done", "comparison_assessment": {
             "operation_support": operation_support("supported", [reference]),
             "outcome": "supported", "reason": "Suitable request and comparison evidenced",
@@ -356,3 +369,46 @@ def test_comparison_artifact_schema_normalizes_supported_presentation_and_explai
     assessment["comparison_evidence_refs"] = ["memory:observation"]
     with pytest.raises(ValueError, match="memory and other kinds are unsupported"):
         ComparisonAssessmentOutput.model_validate(assessment)
+
+
+@pytest.mark.parametrize("reason", ["Invalid artifact:…", "JSON parse failed", "Artifact read limit exceeded"])
+def test_comparison_preserves_evaluator_failure(worker_case, monkeypatch, reason):
+    controller, task, store, _target, _observed = worker_case
+    store.patch_task("OP_AUTH", task.task_uid, recovery_context_updates={"authentication_matrix": {"version": 1}})
+    _use_sqlite_workflow_state(controller, store, monkeypatch)
+    task = controller.state.list_tasks()[0]
+    monkeypatch.setattr(controller, "_run_json_text_agent", lambda *_args, **_kwargs: workflow.EvaluatorFailure(
+        status="partial_failure", reason=reason, instructions="", diagnostics={"source": "schema_validation"},
+    ))
+    decision = controller._evaluate_task(store.get_plan("OP_AUTH"), store.get_plan("OP_AUTH").phases[0], task)
+    assert decision.reason == reason
+    assert decision.status == "partial_failure"
+    assert decision.repair_kind == "none"
+    assert store.get_tasks("OP_AUTH")[0].recovery_context["evaluator_output_failure"]["reason"] == reason
+
+    assert store.get_tasks("OP_AUTH")[0].recovery_context["evaluator_output_failure"]["diagnostics"] == {
+        "source": "schema_validation",
+    }
+
+
+def test_comparison_catalog_survives_prompt_fitting():
+    from modules.agents.prompt_context import fit_task_prompt
+
+    catalog = "## Authorized comparison citations\nartifacts[1]{reference}:\n  artifact:artifacts/proof.txt\n"
+    prompt = "Required judgment\n## Task history\n" + "advisory " * 1000 + "\n" + catalog
+    fitted = fit_task_prompt(
+        prompt, "", [], "test", 1000, 100, lambda _event: None,
+        estimate_input=lambda text: len(text) // 4,
+    )
+    assert catalog in fitted
+    assert "Omitted to fit input capacity" in fitted
+
+
+def test_reader_fallback_is_a_failure_envelope():
+    from modules.handlers.tool_recovery import EvaluatorArtifactReadLimitExceeded
+
+    fallback = workflow.MultiAgentWorkflowController._evaluator_artifact_read_limit_fallback(
+        EvaluatorArtifactReadLimitExceeded("Read allowance exhausted"), {},
+    )
+    assert isinstance(fallback["data"], workflow.EvaluatorFailure)
+    assert fallback["data"]["diagnostics"]["source"] == "artifact_read_limit_exhausted"

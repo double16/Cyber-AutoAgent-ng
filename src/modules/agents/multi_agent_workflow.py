@@ -579,6 +579,7 @@ _EXECUTION_METHOD_ALIASES = {
     "validate": "execute",
 }
 _TOOL_EXECUTION_CAPABILITIES = {
+    "authenticated_http_request": frozenset({"request"}),
     "auth_chain_analyzer": frozenset({"analyze", "request"}),
     "browser_goto_url": frozenset({"request"}),
     "browser_observe_page": frozenset({"analyze"}),
@@ -13962,6 +13963,16 @@ applicability or a finding, and published proof of concepts must not be executed
                 plan, phase, task, worker_context, tool_outcomes, resolved_acceptance_results,
                 review_binding=review_binding,
             )
+            if comparison_required:
+                catalog = "\n".join(
+                    f"  {sanitize_toon_value(ref)}" for ref in sorted(set(comparison_refs))
+                )
+                evaluator_prompt += (
+                    "\n## Authorized comparison citations\n"
+                    "Copy exact references below; never invent or shorten paths. "
+                    "Use empty lists when no authorized evidence supports the judgment.\n"
+                    f"artifacts[{len(set(comparison_refs))}]{{reference}}:\n{catalog}\n"
+                )
             from modules.techniques.delivery import delivered_guidance
 
             if not self._is_hypothesis_producer(task):
@@ -13994,13 +14005,16 @@ applicability or a finding, and published proof of concepts must not be executed
                 )
         except PromptInputTooLarge as error:
             return WorkflowDecision(status="blocked", reason=f"evaluator_input_capacity: {error}")
+        if isinstance(data, EvaluatorFailure):
+            reason = data["reason"]
+            self.state.patch_task(task.task_uid, recovery_context_updates={
+                "evaluator_output_failure": {
+                    "reason": reason, "operation_id": self.runtime.operation_id,
+                    "diagnostics": data.get("diagnostics", {}),
+                },
+            })
+            return WorkflowDecision(status="partial_failure", reason=reason, repair_kind="none")
         if self._is_hypothesis_producer(task):
-            if isinstance(data, EvaluatorFailure):
-                reason = data["reason"]
-                self.state.patch_task(task.task_uid, recovery_context_updates={
-                    "evaluator_output_failure": {"reason": reason, "operation_id": self.runtime.operation_id},
-                })
-                return WorkflowDecision(status="partial_failure", reason=reason, repair_kind="none")
             try:
                 validate_review(data, task, self.runtime.operation_id)
             except (OSError, TypeError, ValueError) as error:
@@ -17744,6 +17758,26 @@ Allowed evidence references:
             self._short(excerpt),
         )
         if isinstance(last_error, MaxTokensReachedException):
+            if role == "task_evaluator" and not raise_on_evaluator_failure:
+                error_text = sanitize_sdk_error(last_error) or "Evaluator output limit exhausted"
+                classification = getattr(last_error, "max_token_classification", None)
+                diagnostics = {
+                    "source": "max_token_exhaustion",
+                    "error_type": type(last_error).__name__,
+                    "error_fingerprint": hashlib.sha256(error_text.encode("utf-8")).hexdigest(),
+                    "attempt_count": attempt + 1,
+                    "classification": getattr(classification, "kind", "output_truncation"),
+                }
+                self._emit_workflow_event({
+                    **(evaluator_fallback_context or {}),
+                    **diagnostics,
+                    "type": "evaluator_fallback", "role": role, "status": "partial_failure",
+                })
+                return EvaluatorFailure(
+                    status="partial_failure", instructions="", diagnostics=diagnostics,
+                    reason=f"Task evaluation exhausted its output allowance after {attempt + 1} attempts. "
+                    f"Existing evidence was preserved; evaluation remains incomplete. Error: {error_text}",
+                )
             raise WorkflowInvariantError(
                 f"{role} reached its max_tokens limit after {attempt + 1} attempt(s): {last_error}"
             )
@@ -17771,14 +17805,15 @@ Allowed evidence references:
         }
         event.update(context or {})
         return {
-            "data": {
+            "data": EvaluatorFailure({
                 "status": "partial_failure",
                 "reason": (
                     "Task evaluation stopped after the evaluator exceeded its bounded artifact-read allowance twice; "
                     "existing evidence was preserved with a deterministic partial_failure."
                 ),
                 "instructions": "",
-            },
+                "diagnostics": {key: event[key] for key in ("source", "error_type", "error_fingerprint")},
+            }),
             "event": event,
         }
 
@@ -17870,7 +17905,11 @@ criterion. Return the JSON decision immediately.
         }
         event.update(context or {})
         return {
-            "data": EvaluatorFailure(status="partial_failure", reason=reason, instructions=""),
+            "data": EvaluatorFailure(status="partial_failure", reason=reason, instructions="", diagnostics={
+                key: value for key, value in event.items() if key in {
+                    "source", "error_type", "error_fingerprint", "received_keys", "empty_response",
+                }
+            }),
             "event": event,
         }
 
@@ -17903,7 +17942,11 @@ criterion. Return the JSON decision immediately.
         }
         event.update(context or {})
         return {
-            "data": EvaluatorFailure(status="partial_failure", reason=reason, instructions=""),
+            "data": EvaluatorFailure(status="partial_failure", reason=reason, instructions="", diagnostics={
+                key: value for key, value in event.items() if key in {
+                    "source", "error_type", "error_fingerprint", "received_keys", "empty_response",
+                }
+            }),
             "event": event,
         }
 
@@ -19402,11 +19445,10 @@ the task explicitly tests that difference.
     def _comparison_json_example(self, phase: PlanPhase, task: Task) -> str:
         if not self._requires_comparison_assessment(phase, task):
             return ""
-        return (', "comparison_assessment": {"outcome":"supported|inconclusive", '
-                '"operation_support":{"status":"established|unestablished", "basis":"observed_intended_behavior|'
-                'established_access_policy|availability_only|unestablished", "evidence_refs":["artifact:..."]}, '
-                '"operation_evidence_refs":["artifact:..."], "comparison_evidence_refs":["artifact:..."], '
-                '"reason":string}')
+        return (', "comparison_assessment": {"outcome":"inconclusive", '
+                '"operation_support":{"status":"unestablished", "basis":"unestablished", "evidence_refs":[]}, '
+                '"operation_evidence_refs":[], "comparison_evidence_refs":[], '
+                '"reason":"Required operation evidence has not been established"}')
 
     def _comparison_assessment_prompt(self, phase: PlanPhase, task: Task) -> str:
         if not self._requires_comparison_assessment(phase, task):

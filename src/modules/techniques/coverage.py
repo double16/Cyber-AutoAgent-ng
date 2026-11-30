@@ -59,7 +59,7 @@ class Support(BaseModel):
     requirement_id: str
     source_urls: list[str] = Field(max_length=18)
     explanation: str = Field(
-        min_length=1, max_length=1500, pattern=r"\S",
+        min_length=1, max_length=1500, pattern=r"[\s\S]*\S[\s\S]*",
         description="Source-backed rationale. For authored deliverables, explain the factual basis "
                     "and how those facts support constructing the procedure; for constraints, explain compliance.",
     )
