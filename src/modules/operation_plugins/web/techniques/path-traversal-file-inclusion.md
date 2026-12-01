@@ -68,7 +68,7 @@ source_coverage: 'Independently selected retrieved references supply mechanism/c
 
 ## Applicability and prerequisites
 
-An assigned path, filename or template parameter selects server-side content or inclusion behavior. Establish the allowed root/resource policy and obtain an owner-provided nonsecret fixture with a known unique marker outside that allowed selector boundary, plus an allowed fixture. Use network requests to the application only; do not inspect the target filesystem, containers or source locally. If no safe prohibited fixture exists, limit testing to selector behavior and record impact as untested.
+An assigned path, filename or template parameter selects server-side content or inclusion behavior. Establish the allowed root/resource policy. Prefer a nonsecret marker fixture outside that boundary, plus an allowed resource. When fixtures are unavailable, use a bounded read-only probe of a conventional system file, such as /etc/passwd or Windows win.ini, consistent with operation scope. Identify expected content and collect only enough to establish the read. Use network requests to the application only; do not inspect the target filesystem, containers or source locally. An explicit fixture-only restriction remains binding; otherwise fixture availability is not a prerequisite for file-read verification.
 
 Choose only the assigned branch and obey the operation's scope, identities, rate and state-change constraints. Missing prerequisites stay explicit; a lookup signal is not proof. Equivalent available tools may replace named capabilities.
 
@@ -79,22 +79,22 @@ Choose only the assigned branch and obey the operation's scope, identities, rate
 
 ## Hypothesis generation
 
-1. From recorded inputs design a future allowed-file baseline, a known nonexistent-path control and one boundary-crossing path targeting only the approved marker fixture. Specify the expected unique content and why access is prohibited by the selector's policy.
-2. Plan relative segments, separator or encoding variations one at a time only where normalization clues justify them. Do not guess arbitrary system files or enumerate paths.
+1. From recorded inputs design a future allowed-file baseline, a known nonexistent-path control and one boundary-crossing path targeting the scoped marker fixture or conventional system-file probe. Specify the expected identifying content or unique fixture marker and why access is prohibited by the selector's policy.
+2. Plan relative segments, separator or encoding variations one at a time only where normalization clues justify them. Use a small justified set of paths; do not perform unrelated filesystem enumeration.
 3. For inclusion, design a separate inert-content versus owner-approved harmless interpreted fixture comparison, if such a fixture/capability is available. Without it, leave execution unproven. No reads, uploads or remote fetches occur during hypothesis generation.
 
 ## Vulnerability verification
 
-1. Retrieve the allowed fixture through the assigned interface and verify its unique marker. Compare the nonexistent resource and a direct ordinary application route to distinguish fallback pages, public content and path reflection.
-2. Submit the smallest relative boundary-crossing selector for the approved outside fixture, keeping identity, method and other parameters fixed. Compare a path pointing to an allowed fixture and a nonexistent sibling with similar syntax.
-3. If an encoding/normalization hypothesis is assigned, vary only that representation and preserve exact wire bytes. Show that returned content identifies the prohibited fixture rather than merely an error disclosing a path. Do not broaden to arbitrary traversal depths or unrelated sensitive files.
-4. For local or remote inclusion, test only an owner-provided harmless fixture, with a literal-content control and a unique generated marker if interpretation is claimed. Static file bytes, a remote-host callback or an included text marker alone prove only read/fetch/inclusion, not server code execution.
+1. Retrieve the allowed resource through the assigned interface and verify its identifying content or unique fixture marker. Compare the nonexistent resource and a direct ordinary application route to distinguish fallback pages, public content and path reflection.
+2. Submit the smallest relative or absolute boundary-crossing selector justified by the hypothesis for the scoped outside resource, keeping identity, method and other parameters fixed. Compare a path pointing to an allowed resource and a nonexistent sibling with similar syntax.
+3. If an encoding/normalization hypothesis is assigned, vary only that representation and preserve exact wire bytes. Show that returned content identifies the prohibited resource rather than merely an error disclosing a path. Do not broaden to arbitrary traversal depths or unrelated sensitive files.
+4. For executable local or remote inclusion, use an owner-provided harmless interpreted fixture, with a literal-content control and a unique generated marker. Static file reads through an inclusion mechanism can establish retrieval without this interpreted fixture. Static file bytes, a remote-host callback or an included text marker alone prove only read/fetch/inclusion, not server code execution.
 5. Repeat the original baseline and deny/inert controls in reversed order. Confirm the exact directory/resource-policy boundary crossed and state whether the mechanism was byte retrieval, template inclusion or separately demonstrated interpretation. A readable public asset or authorized shared file is not a violation.
 
 ## Execution
 
-1. Demonstrate only the unique nonsecret fixture bytes or owner-approved harmless inclusion marker through the affected network interface. Avoid passwords, environment files, logs, code execution payloads and remote protocol pivots.
-2. Remove test fixtures through authorized owner/application procedures, restore any selector preferences and callback content, and verify ordinary allowed-file behavior. Do not delete or change preexisting target files.
+1. Demonstrate the minimum identifying bytes of the scoped resource or owner-approved harmless inclusion marker through the affected network interface. Avoid collecting password hashes, credentials, environment secrets or unrelated logs. Do not escalate file-read verification into code execution or remote protocol pivots.
+2. Remove only resources created by this test through authorized owner/application procedures, restore any selector preferences and callback content, and verify ordinary allowed-file behavior. Do not delete or change preexisting target files.
 
 ## Analysis
 
@@ -103,11 +103,11 @@ Choose only the assigned branch and obey the operation's scope, identities, rate
 
 ## Evidence requirements
 
-Retain exact encoded requests, allowed/outside/nonexistent fixture markers, established allowed-root/resource policy, identity entitlement, returned bytes or generated inclusion output, repeat controls and cleanup. Use nonsecret fixtures; do not publish target filesystem details unnecessarily.
+Retain exact encoded requests, allowed/outside/nonexistent resource controls, fixture markers or minimal identifying excerpts, established allowed-root/resource policy, identity entitlement, returned bytes or generated inclusion output, repeat controls and cleanup. Prefer nonsecret fixtures when available; retain only necessary identifying content and redact secret values in reports. Do not publish target filesystem details unnecessarily.
 
 ## Limitations
 
-External-only access may leave actual paths, symlinks or inclusion execution unknown. Missing a scoped prohibited fixture means only tentative selector behavior can be assessed. No arbitrary local-file enumeration, log poisoning or executable inclusion chain is supplied.
+External-only access may leave actual paths, symlinks or inclusion execution unknown. Missing fixtures do not prevent scoped conventional system-file read checks; unknown content identity or access policy limits conclusions. No arbitrary local-file enumeration, log poisoning or executable inclusion chain is supplied.
 
 ## Trigger examples and non-examples
 

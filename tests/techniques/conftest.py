@@ -190,6 +190,7 @@ def scripted_service(store, markdown):
                                "helpful_contribution": state.score == 1,
                                "contribution": "Clarified controls" if state.score == 1 else "",
                                "misleading_or_harmful": state.score == -1,
+                               "negative_attribution": "guidance" if state.score == -1 else None,
                                "harmful_effect": "Misleading control" if state.score == -1 else "",
                                "reason": "Guidance helped discriminate behavior"})
         if role == "technique_trigger_matcher":

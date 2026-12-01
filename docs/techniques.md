@@ -1590,3 +1590,14 @@ Direct lookup passes a freshly aligned request through compatibility assessment,
 generation while preserving the original request in operation-local provenance. Planned bundle
 components retain their own requests and inherit the parent alignment without repeating it or
 duplicating alignment notes.
+
+### Preservation and feedback attribution
+
+Compatible phase framing, controls and examples are allowed clarifications, not prohibited additions.
+Negative usefulness feedback requires evidence attributing the defect or effect to the guidance.
+Worker deviations from correct guidance are recorded separately and do not independently lower its score.
+Historical scores and delivered snapshots are preserved.
+
+For scoped traversal verification, prefer marker fixtures when available. Conventional bounded, read-only
+system-file probes are also valid unless explicit operation restrictions prohibit them. Establish content
+identity and the application access boundary; a successful response alone does not prove a violation.
