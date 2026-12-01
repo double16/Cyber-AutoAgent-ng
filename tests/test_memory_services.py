@@ -6889,3 +6889,102 @@ def test_secret_comparison_multiple_predicates_and_unavailable(fake_memory_clien
     assert result["matching_predicates"] == []
     with pytest.raises(ValueError):
         mod._compare_secret_exposure(candidate, "artifact:missing.txt")
+
+
+def test_outage_invalidates_only_interrupted_tasks_atomically(tmp_path):
+    store = mod.SQLiteApplicationStore(str(tmp_path / "outage.db"), "target")
+    for uid in ("running", "finished"):
+        store.store_task("OP_OUTAGE", mod.Task(
+            task_uid=uid, title=uid, objective="Check service", acceptance=make_acceptance("check"),
+            phase=1, status="done", evidence=["artifact:result"],
+            recovery_context={"pending_controller_acceptance": {"stale": True}},
+        ))
+    store.invalidate_target_outage_tasks("OP_OUTAGE", ["running"], "Target offline")
+    tasks = {task.task_uid: task for task in store.get_tasks("OP_OUTAGE")}
+    assert tasks["running"].status == "pending"
+    assert tasks["running"].evidence == []
+    assert "pending_controller_acceptance" not in tasks["running"].recovery_context
+    assert tasks["running"].recovery_context["invalidated_target_outage_results"][0]["evidence"] == ["artifact:result"]
+    assert tasks["finished"].status == "done"
+    assert tasks["finished"].evidence == ["artifact:result"]
+    with pytest.raises(ValueError):
+        store.invalidate_target_outage_tasks("OP_OUTAGE", ["finished", "missing"], "offline")
+    assert next(task for task in store.get_tasks("OP_OUTAGE") if task.task_uid == "finished").status == "done"
+
+
+def test_outage_reopens_completed_phase_and_archives_acceptance(tmp_path):
+    import sqlite3
+
+    database = tmp_path / "outage-ledger.db"
+    store = mod.SQLiteApplicationStore(str(database), "target")
+    operation = "OP_OUTAGE"
+    store.store_plan(operation, mod.OperationPlan(
+        objective="Check target", current_phase=1, total_phases=1, assessment_complete=True,
+        phases=[mod.PlanPhase(id=1, title="Check", status="done")],
+    ))
+    store.store_task(operation, mod.Task(
+        task_uid="running", title="Check", objective="Check target", acceptance=make_acceptance("check"),
+        phase=1, status="done",
+    ))
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "INSERT INTO task_acceptance_results VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            ("target", operation, "running", "check", "satisfied", "observation", "stale", "[]", "{}", "now"),
+        )
+    store.invalidate_target_outage_tasks(operation, ["running"], "offline")
+    assert store.get_acceptance_results(operation, "running") == []
+    plan = store.get_plan(operation)
+    assert plan.assessment_complete is False
+    assert plan.phases[0].status == "active"
+    archive = store.get_tasks(operation)[0].recovery_context["invalidated_target_outage_results"]
+    assert archive[0]["acceptance_results"][0][3] == "stale"
+
+
+def test_outage_fences_late_writes_until_a_new_operation_process(tmp_path):
+    database = tmp_path / "fenced.db"
+    store = mod.SQLiteApplicationStore(str(database), "target")
+    task = mod.Task(task_uid="task", title="Check", objective="Check", acceptance=make_acceptance("check"),
+                    phase=1, status="active")
+    store.store_task("OP", task)
+    store.invalidate_target_outage_tasks("OP", ["task"], "offline")
+    with pytest.raises(ValueError, match="late result write rejected"):
+        store.patch_task("OP", "task", status="done")
+    with pytest.raises(ValueError, match="late result write rejected"):
+        store.store_task("OP", task)
+    with pytest.raises(ValueError, match="late result write rejected"):
+        store.store_acceptance_results("OP", "task", [])
+    resumed = mod.SQLiteApplicationStore(str(database), "target")
+    resumed.patch_task("OP", "task", status="active")
+    assert resumed.get_tasks("OP")[0].status == "active"
+
+
+@pytest.mark.parametrize("resolution", ["objective_verified", "objective_rejected", None])
+def test_outage_clears_objective_results_for_continuation(tmp_path, resolution):
+    database = str(tmp_path / "objective-outage.db")
+    store = mod.SQLiteApplicationStore(database, "target")
+    for uid in ("affected", "unrelated"):
+        store.store_task("OP", mod.Task(
+            task_uid=uid, title=uid, objective="Check", acceptance=make_acceptance("check"),
+            phase=1, status="done",
+        ))
+        store.store_objective_candidate("OP", uid, uid, {}, uid)
+        store.store_objective_validation("OP", uid, {"outcome": "confirmed"})
+        if resolution:
+            store.resolve_objective_candidate("OP", uid, resolution)
+    with pytest.raises(ValueError):
+        store.invalidate_target_outage_tasks("OP", ["affected", "missing"], "offline")
+    assert store.get_objective_candidate("OP", "affected")["validation_data"] == {"outcome": "confirmed"}
+    store.invalidate_target_outage_tasks("OP", ["affected"], "offline")
+    resumed = mod.SQLiteApplicationStore(database, "target")
+    record = resumed.get_objective_candidate("OP", "affected")
+    assert record["resolution"] is None
+    assert record["validation_data"] is None
+    assert resumed.get_objective_candidate("OP", "unrelated")["validation_data"] == {"outcome": "confirmed"}
+    task = next(task for task in resumed.get_tasks("OP") if task.task_uid == "affected")
+    assert task.status == "pending"
+    archive = task.recovery_context["invalidated_target_outage_results"][0]["objective_validations"]
+    assert archive[0][0] == "affected"
+    assert archive[0][2] == resolution
+    resumed.store_objective_validation("OP", "affected", {"outcome": "rejected"})
+    resumed.resolve_objective_candidate("OP", "affected", "objective_rejected")
+    assert resumed.get_objective_candidate("OP", "affected")["resolution"] == "objective_rejected"

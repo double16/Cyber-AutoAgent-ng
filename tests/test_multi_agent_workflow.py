@@ -25542,3 +25542,122 @@ def test_task_evaluator_exhaustion_finalizes_task_and_allows_next_task(tmp_path,
     assert next(t for t in state.tasks if t.task_uid == second.task_uid).status == "done"
     assert len(evaluations) == 3
     assert len(workers) == 2
+
+
+@pytest.mark.parametrize("runner_name", ["text_runner", "structured_runner", "work_runner"])
+def test_target_monitor_gates_all_role_runner_inputs_and_outputs(runner_name):
+    from modules.utils.target_monitor import TargetMonitor, TargetUnavailableError
+
+    runtime = _runtime()
+    runtime.target_monitor = TargetMonitor([])
+    calls = []
+
+    def run(*args):
+        calls.append(args)
+        runtime.target_monitor.failure = TargetUnavailableError("offline")
+        return "invalid result"
+
+    plan = OperationPlan(objective="assess", current_phase=1, total_phases=1,
+                         phases=[PlanPhase(id=1, title="Check", status="active")])
+    controller = MultiAgentWorkflowController(
+        runtime=runtime, budget=BudgetConfig(max_duration_minutes=60), state_store=FakeState(plan),
+        text_runner=run, structured_runner=run, work_runner=run,
+    )
+    runner = getattr(controller, runner_name)
+    with pytest.raises(TargetUnavailableError):
+        controller._run_with_target_guard(runner, "role", "prompt", [], "system")
+    assert len(calls) == 1
+    with pytest.raises(TargetUnavailableError):
+        controller._run_with_target_guard(runner, "role", "prompt", [], "system")
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("fail_before", [True, False])
+def test_structured_role_propagates_target_loss_without_retry(fail_before):
+    from modules.utils.target_monitor import TargetMonitor, TargetUnavailableError
+
+    runtime = _runtime()
+    monitor = TargetMonitor([])
+    runtime.target_monitor = monitor
+    calls = []
+
+    def runner(*args):
+        calls.append(args)
+        monitor.failure = TargetUnavailableError("offline")
+        return {"status": "done", "reason": "invalid"}
+
+    if fail_before:
+        monitor.failure = TargetUnavailableError("offline")
+    controller = MultiAgentWorkflowController(
+        runtime=runtime, budget=BudgetConfig(max_duration_minutes=60),
+        state_store=FakeState(_plan()), structured_runner=runner,
+        text_runner=lambda *args: pytest.fail("must not fall back"),
+    )
+    with pytest.raises(TargetUnavailableError):
+        controller._run_json_text_agent("task_evaluator", "original", [], "system")
+    assert len(calls) == (0 if fail_before else 1)
+
+
+def test_structured_role_waits_for_probe_recovery():
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+
+    from modules.utils.target_monitor import TargetMonitor
+
+    suspected = threading.Event()
+    release_retry = threading.Event()
+    gated = threading.Event()
+    invoked = threading.Event()
+    attempts = []
+
+    class ObservedMonitor(TargetMonitor):
+        def checkpoint(self):
+            if not self.ready.is_set():
+                gated.set()
+            super().checkpoint()
+
+    class ImmediateRetry:
+        def wait(self, delay):
+            return False
+
+    def validate(targets):
+        attempts.append(tuple(targets))
+        if len(attempts) == 1:
+            return [SimpleNamespace(target_id="target", status="fail")]
+        assert release_retry.wait(5)
+        return [SimpleNamespace(target_id="target", status="pass")]
+
+    monitor = ObservedMonitor(
+        [SimpleNamespace(target_id="target")], validate=validate, on_suspect=suspected.set,
+    )
+    monitor.stopped = ImmediateRetry()
+    runtime = _runtime()
+    runtime.target_monitor = monitor
+
+    def runner(*args):
+        invoked.set()
+        return {"status": "done", "reason": "Fresh evidence"}
+
+    controller = MultiAgentWorkflowController(
+        runtime=runtime, budget=BudgetConfig(max_duration_minutes=60),
+        state_store=FakeState(_plan()), structured_runner=runner,
+        text_runner=lambda *args: pytest.fail("must not fall back"),
+    )
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        probe = executor.submit(monitor.check)
+        try:
+            assert suspected.wait(5)
+            role = executor.submit(
+                controller._run_json_text_agent, "task_evaluator", "original", [], "system",
+            )
+            assert gated.wait(5)
+            assert not invoked.is_set()
+            assert not role.done()
+        finally:
+            release_retry.set()
+        probe.result(timeout=5)
+        assert role.result(timeout=5) == {"status": "done", "reason": "Fresh evidence"}
+    assert invoked.is_set()
+    assert len(attempts) == 2
+    assert monitor.failure is None

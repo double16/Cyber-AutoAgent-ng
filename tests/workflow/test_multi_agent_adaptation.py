@@ -1,5 +1,6 @@
 """End-to-end integration tests for multi-agent parameter adaptation and report generation."""
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 from strands.types.exceptions import MaxTokensReachedException
@@ -24,6 +25,7 @@ def test_multi_agent_adaptation_e2e_scenario():
     assert registry.get_settings("task_evaluator").max_tokens == 4096
 
     workflow = MultiAgentWorkflowController.__new__(MultiAgentWorkflowController)
+    workflow.runtime = SimpleNamespace(target_monitor=None)
     workflow.json_retries = 2
     workflow._workflow_activity_listeners = []
     workflow._log_workflow = MagicMock()

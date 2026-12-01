@@ -134,6 +134,7 @@ from modules.utils.proxy import (
     ensure_proxy_variables,
 )
 from modules.utils.sdk_error_sanitization import sanitize_sdk_error
+from modules.utils.target_monitor import TargetAvailabilityHook, TargetMonitor, TargetUnavailableError
 from modules.utils.target_validation import (
     TargetValidationResult,
     TargetValidator,
@@ -1309,6 +1310,8 @@ def finalize_report_and_evaluation(
     if not callback_handler:
         logger.warning("No callback_handler available for evaluation trigger")
         return
+    if getattr(callback_handler, "target_unavailable", False) is True:
+        return
     completion_status: dict[str, Any] | None = None
     evaluation_status = "not_run"
     try:
@@ -1492,7 +1495,7 @@ def cleanup_operation_resources(
         close_log_outputs()
         os._exit(1)
 
-    should_finalize = callback_handler is not None
+    should_finalize = callback_handler is not None and getattr(callback_handler, "target_unavailable", False) is not True
 
     if should_finalize:
         finalize_report_and_evaluation(
@@ -1507,7 +1510,7 @@ def cleanup_operation_resources(
     if agent is not None:
         agent.cleanup()
 
-    should_cleanup = not args.keep_memory
+    should_cleanup = not args.keep_memory and getattr(callback_handler, "target_unavailable", False) is not True
 
     if should_cleanup:
         try:
@@ -2388,7 +2391,47 @@ def main():
             )
 
             try:
-                workflow.run()
+                interrupted_tasks = set()
+
+                def target_suspect():
+                    interrupted_tasks.update(
+                        task.task_uid for task in workflow.state.list_tasks(status=["active"])
+                    )
+
+                def target_failed():
+                    callback_handler.target_unavailable = True
+                    target_suspect()
+
+                monitor = TargetMonitor(
+                    operation_targets,
+                    interval=float(os.environ.get("CYBER_TARGET_CHECK_INTERVAL_SECONDS", "") or "60"),
+                    on_failure=target_failed,
+                    on_suspect=target_suspect,
+                    on_recovered=interrupted_tasks.clear,
+                    emit=lambda event: get_emitter(operation_id=operation_id).emit(event),
+                )
+                runtime_resources.target_monitor = monitor
+                runtime_resources.subagent_hooks.append(TargetAvailabilityHook(monitor))
+                monitor.start()
+                try:
+                    workflow.run()
+                    monitor.checkpoint()
+                finally:
+                    try:
+                        if monitor.failure is None and not interrupted:
+                            monitor.check()
+                    except TargetUnavailableError:
+                        pass  # Persist invalidated tasks below before propagating terminal failure.
+                    finally:
+                        monitor.close()
+                    if monitor.failure is not None:
+                        interrupted_tasks.update(
+                            task.task_uid for task in workflow.state.list_tasks(status=["active"])
+                        )
+                        workflow.state.client.invalidate_target_outage_tasks(
+                            sorted(interrupted_tasks), str(monitor.failure)
+                        )
+                        raise monitor.failure
             except BudgetLimitReached:
                 print_status("Budget limit reached", "SUCCESS")
                 logger.debug("Budget limit reached - terminating gracefully")
@@ -2409,6 +2452,11 @@ def main():
                         )
                 except Exception as max_tokens_finish_error:
                     logger.error("Failed to complete for token limit error", exc_info=max_tokens_finish_error)
+            except TargetUnavailableError as error:
+                print_status(str(error), "ERROR")
+                if callback_handler:
+                    callback_handler.emit_termination("error", str(error))
+                raise
             except WorkflowInvariantError as error:
                 logger.exception("Workflow invariant error occurred", exc_info=error)
                 termination_reason = sanitize_sdk_error(error)
@@ -2546,7 +2594,7 @@ def main():
         termination_reason = str(e)
         print_status(f"\nOperation failed: {termination_reason}", "ERROR")
         try:
-            if callback_handler and not isinstance(e, WorkflowInvariantError):
+            if callback_handler and not isinstance(e, (WorkflowInvariantError, TargetUnavailableError)):
                 callback_handler.emit_termination("error", termination_reason)
         except Exception:
             pass

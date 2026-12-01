@@ -475,3 +475,17 @@ Use the [workflow repair tool](../support/README.md#repair-workflow-statepy) to 
 and preview validated snapshot replacements. Stop database writers before applying repairs.
 Reports preserve available observations and explicitly mark workflow coverage as incomplete when
 stored workflow records are damaged.
+
+### Target availability monitoring
+
+| Variable | Default | Description |
+|---|---|---|
+| `CYBER_TARGET_CHECK_INTERVAL_SECONDS` | `60` | Positive interval between startup-equivalent target checks. |
+
+Failed checks retry after 5 and 10 seconds. Confirmed target loss stops the operation without
+reporting or evaluation and returns interrupted tasks to pending. Interrupted results are archived
+for investigation and removed from the active acceptance ledger; operation memory is preserved.
+New tool calls and role results wait while retries are unresolved. Already-running calls finish
+before cleanup; their results are discarded on confirmed failure. Resume explicitly with continuation
+after restoring the target. Checks preserve startup semantics;
+DNS or route success does not establish application health.

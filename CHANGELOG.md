@@ -2,6 +2,7 @@
 
 ### Features
 
+- Add periodic target checks and terminate the operation when failed. Active tasks are marked pending.
 - Add 52 general web techniques and four retained specialized methods, with phase-specific
   procedures, independently reviewed sources, controlled comparisons and explicit limitations.
   Preserve the audit, exact review inputs and coverage crosswalk under `docs/research/`.

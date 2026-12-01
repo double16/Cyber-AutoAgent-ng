@@ -40,3 +40,14 @@ describe('EventLine preflight rendering', () => {
     if (status === 'fail') expect(frame).toContain('connection refused');
   });
 });
+
+it.each(['retrying', 'unavailable', 'pass'])('renders target availability %s', async status => {
+  const {EventLine, render} = await load();
+  const frame = render(React.createElement(EventLine, {
+    event: {type: 'target_availability', target: 'service.test', status, attempt: 2, reason: 'probe result'},
+    animationsEnabled: false,
+  })).lastFrame() || '';
+  expect(frame).toContain(status.toUpperCase());
+  expect(frame).toContain('service.test');
+  expect(frame).toContain('attempt 2/3');
+});

@@ -54,6 +54,7 @@ def bypass_live_target_preflight(monkeypatch):
         return targets, results
 
     monkeypatch.setattr(cyberautoagent, "run_target_preflight", successful_preflight)
+    monkeypatch.setattr("modules.utils.target_monitor.validate_operation_targets", lambda _targets: [])
 
 
 @pytest.fixture(autouse=True)
@@ -1640,7 +1641,7 @@ class TestMainFunction:
         mock_handler.tool_counts.values.return_value = []
 
         mock_create_agent.return_value = mock_agent
-        mock_create_agent_runtime_resources.return_value = SimpleNamespace(callback_handler=mock_handler)
+        mock_create_agent_runtime_resources.return_value = SimpleNamespace(callback_handler=mock_handler, subagent_hooks=[])
         mock_auto_setup.return_value = ["nmap", "nikto"]
         mock_get_prompt.return_value = "test prompt"
 
@@ -1707,7 +1708,7 @@ class TestMainFunction:
         mock_handler.tool_counts.values.return_value = []
 
         mock_create_agent.return_value = mock_agent
-        mock_create_agent_runtime_resources.return_value = SimpleNamespace(callback_handler=mock_handler)
+        mock_create_agent_runtime_resources.return_value = SimpleNamespace(callback_handler=mock_handler, subagent_hooks=[])
         mock_auto_setup.return_value = []
         mock_get_prompt.return_value = "test prompt"
 
@@ -1775,7 +1776,7 @@ class TestMainFunction:
         mock_handler.tool_counts.values.return_value = []
 
         mock_create_agent.return_value = mock_agent
-        mock_create_agent_runtime_resources.return_value = SimpleNamespace(callback_handler=mock_handler)
+        mock_create_agent_runtime_resources.return_value = SimpleNamespace(callback_handler=mock_handler, subagent_hooks=[])
         mock_auto_setup.return_value = []
         mock_get_prompt.return_value = "test prompt"
 
@@ -1843,7 +1844,7 @@ class TestMainFunction:
         mock_handler.tool_counts.values.return_value = []
 
         mock_create_agent.return_value = mock_agent
-        mock_create_agent_runtime_resources.return_value = SimpleNamespace(callback_handler=mock_handler)
+        mock_create_agent_runtime_resources.return_value = SimpleNamespace(callback_handler=mock_handler, subagent_hooks=[])
         mock_auto_setup.return_value = []
         mock_get_prompt.return_value = "test prompt"
 
@@ -1879,7 +1880,7 @@ class TestMainFunction:
         """Test main function when create_agent fails"""
 
         mock_create_agent.side_effect = Exception("Agent creation failed")
-        mock_create_agent_runtime_resources.return_value = SimpleNamespace(callback_handler=Mock())
+        mock_create_agent_runtime_resources.return_value = SimpleNamespace(callback_handler=Mock(), subagent_hooks=[])
         mock_auto_setup.return_value = []
 
         with pytest.raises(SystemExit) as exc_info:
@@ -1940,7 +1941,7 @@ class TestMainFunction:
         mock_handler.tool_counts.values.return_value = []
 
         mock_create_agent.return_value = mock_agent
-        mock_create_agent_runtime_resources.return_value = SimpleNamespace(callback_handler=mock_handler)
+        mock_create_agent_runtime_resources.return_value = SimpleNamespace(callback_handler=mock_handler, subagent_hooks=[])
         mock_auto_setup.return_value = []
         mock_get_prompt.return_value = "test prompt"
 
@@ -2230,7 +2231,7 @@ def test_cli_main_runs_mocked_react_operation(monkeypatch, tmp_path):
     workflow = Mock()
     workflow_controller = Mock(return_value=workflow)
     monkeypatch.setattr(cyberautoagent, "MultiAgentWorkflowController", workflow_controller)
-    monkeypatch.setattr(cyberautoagent, "create_agent_runtime_resources", Mock(return_value=SimpleNamespace(callback_handler=callback)))
+    monkeypatch.setattr(cyberautoagent, "create_agent_runtime_resources", Mock(return_value=SimpleNamespace(callback_handler=callback, subagent_hooks=[])))
     monkeypatch.setattr(cyberautoagent, "create_agent", Mock(return_value=fake_agent))
     monkeypatch.setattr(cyberautoagent, "print_status", Mock())
     monkeypatch.setattr(cyberautoagent, "_ensure_prompt_within_budget", Mock())
@@ -2280,7 +2281,7 @@ def _patch_cli_common(monkeypatch, tmp_path, fake_agent, callback):
     workflow = Mock()
     workflow_controller = Mock(return_value=workflow)
     monkeypatch.setattr(cyberautoagent, "MultiAgentWorkflowController", workflow_controller)
-    monkeypatch.setattr(cyberautoagent, "create_agent_runtime_resources", Mock(return_value=SimpleNamespace(callback_handler=callback)))
+    monkeypatch.setattr(cyberautoagent, "create_agent_runtime_resources", Mock(return_value=SimpleNamespace(callback_handler=callback, subagent_hooks=[])))
     monkeypatch.setattr(cyberautoagent, "create_agent", Mock(return_value=fake_agent))
     monkeypatch.setattr(cyberautoagent, "print_status", Mock())
     monkeypatch.setattr(cyberautoagent, "_ensure_prompt_within_budget", Mock())
@@ -4184,3 +4185,57 @@ def test_controller_terminal_reason_survives_sdk_limits_and_successful_tool_stat
     assert result.reason == reason
     assert result.message == ("Worker completed" if reason == "worker_done" else reason)
     assert result.details == ({"reason": reason} if reported else None)
+
+
+def test_target_outage_skips_finalization_and_preserves_memory(monkeypatch):
+    async def no_op():
+        return None
+
+    callback = SimpleNamespace(target_unavailable=True)
+    finalize = Mock()
+    cleanup = Mock()
+    monkeypatch.setattr(cyberautoagent, "interrupted", False)
+    monkeypatch.setattr(cyberautoagent.browser, "close_browser", Mock())
+    monkeypatch.setattr(cyberautoagent, "channel_close_all", no_op)
+    monkeypatch.setattr(cyberautoagent, "close_oast_providers", no_op)
+    monkeypatch.setattr(cyberautoagent, "finalize_report_and_evaluation", finalize)
+    monkeypatch.setattr(cyberautoagent, "clean_operation_memory", cleanup)
+    monkeypatch.setattr(cyberautoagent, "flush_traces", Mock())
+    monkeypatch.setattr(cyberautoagent, "close_log_outputs", Mock())
+    cyberautoagent.cleanup_operation_resources(
+        agent=None, callback_handler=callback,
+        args=SimpleNamespace(keep_memory=False), operation_id="OP", operation_start=0,
+        telemetry=None, logger=Mock(), operation_targets=[],
+    )
+    finalize.assert_not_called()
+    cleanup.assert_not_called()
+
+
+@pytest.mark.parametrize("budget_exit", [False, True])
+def test_cli_target_loss_invalidates_tasks_and_skips_reports(monkeypatch, tmp_path, budget_exit):
+    from modules.utils.target_monitor import TargetMonitor
+
+    callback = CliCallback()
+    config = _patch_cli_common(monkeypatch, tmp_path, CallableCliAgent(), callback)
+    config.workflow.state.list_tasks.return_value = [SimpleNamespace(task_uid="running")]
+    monkeypatch.setattr(cyberautoagent.sys, "argv", [
+        "cyberautoagent", "--target", "example.com", "--objective", "test", "--provider", "ollama",
+    ])
+
+    def fail_check(self):
+        self.on_suspect()
+        self.failure = cyberautoagent.TargetUnavailableError("Target unavailable: example.com")
+        self.on_failure()
+        raise self.failure
+
+    monkeypatch.setattr(TargetMonitor, "check", fail_check)
+    if budget_exit:
+        config.workflow.run.side_effect = cyberautoagent.BudgetLimitReached("budget")
+    with pytest.raises(SystemExit) as error:
+        cyberautoagent.main()
+    assert error.value.code == 1
+    assert callback.target_unavailable is True
+    config.workflow.state.client.invalidate_target_outage_tasks.assert_called_once_with(
+        ["running"], "Target unavailable: example.com",
+    )
+    callback.ensure_report_generated.assert_not_called()

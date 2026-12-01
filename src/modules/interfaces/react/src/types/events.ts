@@ -108,6 +108,7 @@ export enum EventType {
   /** Plan draft and critic-validation outcome, excluding prompt and draft content */
   PLAN_VALIDATION = 'plan_validation',
   /** Pre-operation validation result for one resolved target */
+  TARGET_AVAILABILITY = 'target_availability',
   PREFLIGHT_CHECK = 'preflight_check',
   
   // =============================================================================

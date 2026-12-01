@@ -1642,6 +1642,7 @@ class MultiAgentWorkflowController:
             self._structured_output_fallbacks = {}
             runtime.structured_output_fallbacks = self._structured_output_fallbacks
         self.work_runner = work_runner or self.text_runner
+
         self.executor_session_factory = executor_session_factory
         self.max_iterations = max_iterations
         self.json_retries = self._json_retry_count()
@@ -2300,6 +2301,17 @@ class MultiAgentWorkflowController:
             return max(0, config_manager.getenv_int("CYBER_TASK_EVALUATOR_MAX_CORRECTIONS", 1))
         return 1
 
+    def _run_with_target_guard(self, runner, *args, **kwargs):
+        """Keep unavailable target results out of every role execution path."""
+
+        monitor = getattr(self.runtime, "target_monitor", None)
+        if monitor is not None:
+            monitor.checkpoint()
+        result = runner(*args, **kwargs)
+        if monitor is not None:
+            monitor.checkpoint()
+        return result
+
     def run(self) -> None:
         from modules.techniques.integration import reconcile_task_techniques
 
@@ -2314,6 +2326,9 @@ class MultiAgentWorkflowController:
             self.task_execution_cycles,
         )
         for iteration in range(1, self.max_iterations + 1):
+            monitor = getattr(self.runtime, "target_monitor", None)
+            if monitor is not None:
+                monitor.checkpoint()
             if self.runtime.callback_handler.has_reached_limit():
                 self._log_workflow("budget limit reached before iteration=%s", iteration)
                 raise BudgetLimitReached("Budget limit reached")
@@ -2713,6 +2728,9 @@ class MultiAgentWorkflowController:
     def _emit_workflow_completion(self, plan: OperationPlan) -> None:
         """Notify consumers that Python workflow evaluation completed the operation."""
 
+        monitor = getattr(self.runtime, "target_monitor", None)
+        if monitor is not None:
+            monitor.check()
         if getattr(self.runtime.callback_handler, "termination_emitted", False):
             return
         from modules.techniques.integration import reconcile_task_techniques
@@ -4928,7 +4946,13 @@ class MultiAgentWorkflowController:
     def _run_task(self, plan: OperationPlan, phase: PlanPhase, task: Task) -> None:
         try:
             with self._task_trace_context(plan, phase, task):
-                self._run_task_in_trace(plan, phase, task)
+                try:
+                    self._run_task_in_trace(plan, phase, task)
+                finally:
+                    monitor = getattr(self.runtime, "target_monitor", None)
+                    if monitor is not None and monitor.failure is not None:
+                        self.state.defer_task(task, str(monitor.failure))
+                        monitor.checkpoint()
         except TaskEvidenceSnapshotVerificationError as error:
             reason = "Task evidence snapshot verification failed: " + self._short(str(error), 500)
             self._log_workflow(
@@ -15261,7 +15285,8 @@ Return only the requested JSON decision, with at most three concrete evidence ga
                 try:
                     if not legacy_fallback_active and self.structured_runner is not None:
                         try:
-                            payload = self.structured_runner(
+                            payload = self._run_with_target_guard(
+                                self.structured_runner,
                                 "task_creator",
                                 attempt_prompt,
                                 [],
@@ -15273,11 +15298,11 @@ Return only the requested JSON decision, with at most three concrete evidence ga
                                 raise
                             legacy_fallback_active = True
                             self._activate_structured_output_fallback("task_creator", error)
-                            response = self.text_runner("task_creator", attempt_prompt, [], system_prompt)
+                            response = self._run_with_target_guard(self.text_runner, "task_creator", attempt_prompt, [], system_prompt)
                             current_response = response
                             payload = parse_json_response(response, require_object=True)
                     else:
-                        response = self.text_runner("task_creator", attempt_prompt, [], system_prompt)
+                        response = self._run_with_target_guard(self.text_runner, "task_creator", attempt_prompt, [], system_prompt)
                         current_response = response
                         payload = parse_json_response(response, require_object=True)
                     normalized_payload = normalize_json_key_case(payload)
@@ -16311,9 +16336,9 @@ evidence, or restate the plan. Return only the structured payload.{finding_conte
                 len(tools),
                 run_policy.terminal_reason if run_policy else "none",
             )
-            return self.work_runner(role, prompt, tools, system_prompt, run_policy)
+            return self._run_with_target_guard(self.work_runner, role, prompt, tools, system_prompt, run_policy)
         self._log_workflow("running worker role=%s tool_count=%s policy_unsupported", role, len(tools))
-        return self.work_runner(role, prompt, tools, system_prompt)
+        return self._run_with_target_guard(self.work_runner, role, prompt, tools, system_prompt)
 
     @contextmanager
     def _task_executor_session(
@@ -16343,7 +16368,13 @@ evidence, or restate the plan. Return only the structured payload.{finding_conte
                         live_outcomes_reader if callable(live_outcomes_reader) else None
                     )
                     try:
-                        return session_runner(prompt, run_policy)
+                        monitor = getattr(self.runtime, "target_monitor", None)
+                        if monitor is not None:
+                            monitor.checkpoint()
+                        result = session_runner(prompt, run_policy)
+                        if monitor is not None:
+                            monitor.checkpoint()
+                        return result
                     finally:
                         active_live_outcomes_reader = None
 
@@ -17374,7 +17405,8 @@ Allowed evidence references:
                 with budget_scope:
                     if not legacy_fallback_active and structured_runner is not None:
                         try:
-                            data = structured_runner(
+                            data = self._run_with_target_guard(
+                                structured_runner,
                                 role,
                                 current_prompt,
                                 attempt_tools,
@@ -17389,9 +17421,9 @@ Allowed evidence references:
                                 raise
                             legacy_fallback_active = True
                             self._activate_structured_output_fallback(role, error)
-                            response = self.text_runner(role, current_prompt, attempt_tools, system_prompt)
+                            response = self._run_with_target_guard(self.text_runner, role, current_prompt, attempt_tools, system_prompt)
                     else:
-                        response = self.text_runner(role, current_prompt, attempt_tools, system_prompt)
+                        response = self._run_with_target_guard(self.text_runner, role, current_prompt, attempt_tools, system_prompt)
             except PromptInputTooLarge as error:
                 self._emit_workflow_activity(
                     role, "failed", attempt=activity_attempt, attempt_total=activity_total,

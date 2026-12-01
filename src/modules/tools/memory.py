@@ -1578,6 +1578,8 @@ class ApplicationStore(Protocol):
 
     def get_tasks(self, operation_id: str) -> list[Task]: ...
 
+    def invalidate_target_outage_tasks(self, operation_id: str, task_uids: list[str], reason: str) -> None: ...
+
     def reset_failed_work(self, operation_id: str) -> tuple[OperationPlan, int, int]: ...
 
     def reset_phases_for_replan(
@@ -1778,6 +1780,7 @@ class SQLiteApplicationStore:
         self.read_only = read_only
         self._credential_cipher = CredentialPayloadCipher.from_environment()
         self._lock = threading.RLock()
+        self._terminal_operations: set[str] = set()
         self._runtime_recovery_in_progress = False
         if self.read_only:
             if not os.path.isfile(self.db_path):
@@ -3021,6 +3024,7 @@ class SQLiteApplicationStore:
         plan_dict["updated_at"] = now
 
         with self._lock, closing(self._connect()) as conn, conn:
+            self._require_operation_writable(operation_id)
             self._register_operation(conn, operation_id)
             conn.execute("""
                     INSERT INTO plans (
@@ -3157,6 +3161,7 @@ class SQLiteApplicationStore:
         task_dict["updated_at"] = now
 
         with self._lock:
+            self._require_operation_writable(operation_id)
             with closing(self._connect()) as conn, conn:
                 self._register_operation(conn, operation_id)
                 existing = conn.execute(
@@ -3237,6 +3242,7 @@ class SQLiteApplicationStore:
         updates = dict(recovery_context_updates or {})
         removals = {str(item) for item in recovery_context_removals if str(item)}
         with self._lock, closing(self._connect()) as conn, conn:
+            self._require_operation_writable(operation_id)
             conn.execute("BEGIN IMMEDIATE")
             self._register_operation(conn, operation_id)
             row = conn.execute(
@@ -3354,6 +3360,99 @@ class SQLiteApplicationStore:
                     raise StoredWorkflowDataError("tasks", operation_id, str(row[7]), "record") from None
                 tasks.append(task)
         return tasks
+
+    def _require_operation_writable(self, operation_id: str) -> None:
+        """Fence late writes from workers belonging to a terminated operation process."""
+
+        if operation_id in self._terminal_operations:
+            raise ValueError(f"Operation {operation_id} terminated; late result write rejected")
+
+    def invalidate_target_outage_tasks(self, operation_id: str, task_uids: list[str], reason: str) -> None:
+        """Atomically archive invalid task results and reopen interrupted work."""
+
+        with self._lock, closing(self._connect()) as conn, conn:
+            self._terminal_operations.add(operation_id)
+            conn.execute("BEGIN IMMEDIATE")
+            phase_ids = set()
+            for task_uid in task_uids:
+                key = (self.logical_target, operation_id, task_uid)
+                row = conn.execute(
+                    "SELECT recovery_context, evidence, phase FROM tasks WHERE logical_target = ? "
+                    "AND operation_id = ? AND task_uid = ?", key,
+                ).fetchone()
+                if row is None:
+                    raise ValueError(f"Unknown task_uid for operation: {task_uid}")
+                phase_ids.add(row[2])
+                context = json.loads(row[0] or "{}")
+                history = context.get("invalidated_target_outage_results", [])
+                ledger = conn.execute(
+                    "SELECT criterion_id, status, disposition, summary, evidence_refs, coverage "
+                    "FROM task_acceptance_results WHERE logical_target = ? AND operation_id = ? AND task_uid = ?",
+                    key,
+                ).fetchall()
+                receipts = conn.execute(
+                    "SELECT receipt_uid, artifact_ref, marker, artifact_fingerprint, created_at "
+                    "FROM finding_evidence_receipts WHERE logical_target = ? AND operation_id = ? "
+                    "AND source_task_uid = ?", key,
+                ).fetchall()
+                validations = conn.execute(
+                    "SELECT finding_uid, validation_data, resolution FROM finding_records "
+                    "WHERE logical_target = ? AND operation_id = ? AND verification_task_uid = ?", key,
+                ).fetchall()
+                objectives = conn.execute(
+                    "SELECT candidate_uid, validation_data, resolution FROM objective_validation_records "
+                    "WHERE logical_target = ? AND operation_id = ? AND verification_task_uid = ?", key,
+                ).fetchall()
+                history.append({"reason": reason, "evidence": json.loads(row[1] or "[]"),
+                                "acceptance_results": [list(item) for item in ledger],
+                                "finding_receipts": [list(item) for item in receipts],
+                                "finding_validations": [list(item) for item in validations],
+                                "objective_validations": [list(item) for item in objectives],
+                                "recovery_context": {k: v for k, v in context.items()
+                                                     if k != "invalidated_target_outage_results"}})
+                conn.execute(
+                    "UPDATE tasks SET status = 'pending', status_reason = ?, evidence = '[]', "
+                    "recovery_context = ?, auth_context = '{}', updated_at = ? "
+                    "WHERE logical_target = ? AND operation_id = ? AND task_uid = ?",
+                    (reason, json.dumps({"invalidated_target_outage_results": history}),
+                     datetime.now().isoformat(), *key),
+                )
+                for table in ("task_acceptance_results", "task_acceptance_memory_publications"):
+                    conn.execute(
+                        f"DELETE FROM {table} WHERE logical_target = ? AND operation_id = ? AND task_uid = ?", key,
+                    )
+                conn.execute(
+                    "DELETE FROM finding_evidence_receipts WHERE logical_target = ? AND operation_id = ? "
+                    "AND source_task_uid = ?", key,
+                )
+                conn.execute(
+                    "UPDATE finding_records SET validation_data = NULL, resolution = NULL "
+                    "WHERE logical_target = ? AND operation_id = ? AND verification_task_uid = ?", key,
+                )
+
+                conn.execute(
+                    "UPDATE objective_validation_records SET validation_data = NULL, resolution = NULL "
+                    "WHERE logical_target = ? AND operation_id = ? AND verification_task_uid = ?", key,
+                )
+
+            plan_row = conn.execute(
+                "SELECT plan_data FROM plans WHERE logical_target = ? AND operation_id = ?",
+                (self.logical_target, operation_id),
+            ).fetchone()
+            if plan_row is not None and phase_ids:
+                plan = self._decode_plan(plan_row[0], operation_id)
+                first = min(phase_ids)
+                plan = replace(
+                    plan, assessment_complete=False, current_phase=first,
+                    phases=[replace(phase, status="active" if phase.id == first else "pending")
+                            if phase.id in phase_ids or phase.status == "active" else phase
+                            for phase in plan.phases],
+                )
+                conn.execute(
+                    "UPDATE plans SET current_phase = ?, assessment_complete = 0, plan_data = ? "
+                    "WHERE logical_target = ? AND operation_id = ?",
+                    (first, json.dumps(plan.to_dict()), self.logical_target, operation_id),
+                )
 
     def reset_failed_work(self, operation_id: str) -> tuple[OperationPlan, int, int]:
         """Make failed work runnable again while retaining its durable evidence.
@@ -3537,6 +3636,7 @@ class SQLiteApplicationStore:
 
         now = datetime.now().isoformat()
         with self._lock, closing(self._connect()) as conn, conn:
+            self._require_operation_writable(operation_id)
             conn.execute("BEGIN IMMEDIATE")
             self._register_operation(conn, operation_id)
             conn.executemany(
@@ -3759,6 +3859,7 @@ class SQLiteApplicationStore:
     ) -> None:
         now = datetime.now().isoformat()
         with self._lock, closing(self._connect()) as conn, conn:
+            self._require_operation_writable(operation_id)
             self._register_operation(conn, operation_id)
             conn.execute(
                 "INSERT INTO finding_records "
@@ -3788,6 +3889,7 @@ class SQLiteApplicationStore:
         """Persist one task-bound, artifact-backed finding-evidence receipt."""
 
         with self._lock, closing(self._connect()) as conn, conn:
+            self._require_operation_writable(operation_id)
             self._register_operation(conn, operation_id)
             conn.execute(
                 "INSERT INTO finding_evidence_receipts "
@@ -3913,6 +4015,7 @@ class SQLiteApplicationStore:
         validation_data: dict[str, Any],
     ) -> None:
         with self._lock, closing(self._connect()) as conn, conn:
+            self._require_operation_writable(operation_id)
             conn.execute(
                 "UPDATE finding_records SET validation_data = ?, updated_at = ? "
                 "WHERE logical_target = ? AND operation_id = ? AND finding_uid = ?",
@@ -4110,6 +4213,7 @@ class SQLiteApplicationStore:
         validation_data: dict[str, Any],
     ) -> None:
         with self._lock, closing(self._connect()) as conn, conn:
+            self._require_operation_writable(operation_id)
             conn.execute(
                 "UPDATE objective_validation_records SET validation_data = ?, updated_at = ? "
                 "WHERE logical_target = ? AND operation_id = ? AND candidate_uid = ?",
@@ -11644,6 +11748,11 @@ class QdrantMemoryClient:
             if not status or t.status in status:
                 result.append(t)
         return result
+
+    def invalidate_target_outage_tasks(self, task_uids: list[str], reason: str) -> None:
+        """Discard completion state from task attempts interrupted by target loss."""
+
+        _get_database_store().invalidate_target_outage_tasks(_operation_id(), task_uids, reason)
 
     def list_task_acceptance_results(
             self,

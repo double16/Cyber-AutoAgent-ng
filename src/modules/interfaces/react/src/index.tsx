@@ -460,6 +460,12 @@ const runAutoAssessment = async () => {
           const message = formatWorkflowActivityEvent(event);
           if (message) loggingService.info(message);
         }
+        else if (event.type === 'target_availability') {
+          const message = `Target availability ${event.status} ${event.target}: ${event.reason || ''}`;
+          if (event.status === 'unavailable') loggingService.error(message);
+          else if (event.status === 'retrying') loggingService.warn(message);
+          else loggingService.info(message);
+        }
         else if (event.type === 'preflight_check') {
           const status = String(event.status || 'skip').toUpperCase();
           const reason = event.reason ? `: ${event.reason}` : '';
