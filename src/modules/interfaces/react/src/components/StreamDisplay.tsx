@@ -105,6 +105,7 @@ export type AdditionalStreamEvent =
   | { type: 'operation_finalized'; termination_reason?: string; report_status?: string; report_path?: string; evaluation_status?: string; [key: string]: any }
   | { type: 'report_paths'; operation_id?: string; target?: string; outputDir?: string; reportPath?: string; logPath?: string; artifactsPath?: string; [key: string]: any }
   | { type: 'workflow_activity'; content?: string; activity?: string; action?: string; role?: string; status?: string; phase_id?: number; phase_title?: string; task_uid?: string; task_title?: string; attempt?: number; attempt_total?: number; cycle?: number; cycle_total?: number; iteration?: number; iteration_total?: number; [key: string]: any }
+  | { type: 'target_availability'; target?: string; status: string; attempt?: number; reason?: string; [key: string]: any }
   | { type: 'preflight_check'; operation_id?: string; target_id?: string; target?: string; target_type?: string; status: 'pass' | 'fail' | 'skip'; checks?: string[]; reason?: string; resolved_addresses?: string[]; [key: string]: any }
   | { type: 'task_started'; task_uid?: string; title?: string; status?: string; task_kind?: string; reference_id?: string; [key: string]: any }
   | { type: 'task_done'; task_uid?: string; title?: string; status?: string; status_reason?: string; task_kind?: string; reference_id?: string; finding_resolution?: string; [key: string]: any }
@@ -883,6 +884,16 @@ export const EventLine: React.FC<EventLineProps> = React.memo(({
           <Text color="yellow">{`VERIFYING FINDING ${title}${formatTaskScope(event)}`}</Text>
         </Box>
       );
+    }
+
+    case 'target_availability': {
+      const status = String((event as any).status || 'skip');
+      const target = String((event as any).target || 'unknown target');
+      const attempt = Number((event as any).attempt || 1);
+      const reason = String((event as any).reason || '');
+      return <Box><Text color={status === 'unavailable' ? 'red' : status === 'retrying' ? 'yellow' : 'green'}>
+        {`🎯 Target availability ${status.toUpperCase()} ${target} (attempt ${attempt}/3)${reason ? `: ${reason}` : ''}`}
+      </Text></Box>;
     }
 
     case 'preflight_check': {

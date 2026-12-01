@@ -208,6 +208,8 @@ class AgentRuntimeResources:
     termination_policy: str = ""
     provider_capture_directory: Path | None = None
     technique_service: Any = None
+    target_monitor: Any = None
+    subagent_hooks: list[HookProvider] = field(default_factory=list)
 
 
 def _tool_names(tools: list[Any]) -> set[str]:
@@ -1071,6 +1073,7 @@ For all tools that make HTTP requests, include these bug bounty traffic HTTP hea
         system_prompt_payload=system_prompt_payload,
         system_prompt=system_prompt,
         hooks=hooks,
+        subagent_hooks=subagent_hooks,
         conversation_manager=conversation_manager,
         sdk_context_manager=sdk_context_manager,
         trace_attributes=trace_attributes,
@@ -1198,6 +1201,11 @@ def create_agent(
         )
         # Capture original results before recovery or presentation hooks can rewrite them.
         agent_hooks.insert(0, outcome_recording_hook)
+    monitor = getattr(runtime, "target_monitor", None)
+    if monitor is not None:
+        from modules.utils.target_monitor import TargetAvailabilityHook
+
+        agent_hooks.append(TargetAvailabilityHook(monitor))
     terminal_tool_hook = TerminalToolHook(agent_type)
     # Cleanup callbacks run in reverse: recovery and safety stops must settle before checkpoints.
     agent_hooks.insert(0, terminal_tool_hook)

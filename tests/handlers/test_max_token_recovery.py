@@ -1,6 +1,7 @@
 """Unit and integration tests for reasoning loop recovery, reasoning token exhaustion, and 3-strike escalation."""
 
 import json
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 from strands.types.exceptions import MaxTokensReachedException
@@ -174,6 +175,7 @@ def test_json_agent_workflow_adaptation_recovery():
     from modules.agents.multi_agent_workflow import MultiAgentWorkflowController
 
     workflow = MultiAgentWorkflowController.__new__(MultiAgentWorkflowController)
+    workflow.runtime = SimpleNamespace(target_monitor=None)
     workflow.json_retries = 2
     workflow._workflow_activity_listeners = []
     workflow._log_workflow = MagicMock()
@@ -230,6 +232,7 @@ def test_plan_critic_max_tokens_reduction_and_retry():
     from tests.test_multi_agent_workflow import _runtime
 
     workflow = MultiAgentWorkflowController.__new__(MultiAgentWorkflowController)
+    workflow.runtime = SimpleNamespace(target_monitor=None)
     workflow.runtime = _runtime()
     workflow.json_retries = 1
     workflow._workflow_activity_listeners = []
@@ -288,6 +291,7 @@ def test_active_low_reasoning_max_tokens_retries_with_reasoning_disabled():
     from tests.test_multi_agent_workflow import _runtime
 
     workflow = MultiAgentWorkflowController.__new__(MultiAgentWorkflowController)
+    workflow.runtime = SimpleNamespace(target_monitor=None)
     workflow.runtime = _runtime()
     workflow.json_retries = 1
     workflow._workflow_activity_listeners = []
@@ -338,6 +342,7 @@ def test_non_reasoning_max_tokens_boost_and_retry():
     from modules.agents.multi_agent_workflow import MultiAgentWorkflowController
 
     workflow = MultiAgentWorkflowController.__new__(MultiAgentWorkflowController)
+    workflow.runtime = SimpleNamespace(target_monitor=None)
     workflow.json_retries = 1
     workflow._workflow_activity_listeners = []
     workflow._log_workflow = MagicMock()
