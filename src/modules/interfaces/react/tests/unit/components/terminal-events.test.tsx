@@ -634,7 +634,11 @@ describe('Terminal event processing', () => {
         });
     });
 
-    it('routes workflow activity lifecycle to the footer thinking status', async () => {
+    it.each([
+        ['task_creator', 'Task creation', 'completed'],
+        ['technique_trigger_matcher', 'Technique matching', 'completed'],
+        ['technique_trigger_matcher', 'Technique matching', 'failed'],
+    ])('routes %s %s %s to the footer thinking status', async (role, label, status) => {
         const {Terminal} = await load();
         const service = new MockExecutionService();
         const onThinkingUpdate = jest.fn();
@@ -655,9 +659,9 @@ describe('Terminal event processing', () => {
         await act(async () => {
             service.emit('event', {
                 type: 'workflow_activity',
-                role: 'task_creator',
-                action: 'task_create_prompt',
-                label: 'Task creation',
+                role,
+                action: role,
+                label,
                 status: 'started',
                 attempt: 1,
                 attempt_total: 2,
@@ -668,16 +672,16 @@ describe('Terminal event processing', () => {
         expect(onThinkingUpdate).toHaveBeenCalledWith(expect.objectContaining({
             active: true,
             context: 'tool_preparation',
-            message: 'Task creation',
+            message: label,
         }));
 
         await act(async () => {
             service.emit('event', {
                 type: 'workflow_activity',
-                role: 'task_creator',
-                action: 'task_create_prompt',
-                label: 'Task creation',
-                status: 'completed',
+                role,
+                action: role,
+                label,
+                status,
                 attempt: 1,
                 attempt_total: 2,
             });
@@ -685,6 +689,21 @@ describe('Terminal event processing', () => {
         });
 
         expect(onThinkingUpdate).toHaveBeenLastCalledWith({active: false});
+        if (role === 'technique_trigger_matcher') {
+            await act(async () => {
+                service.emit('event', {type: 'model_invocation_start'});
+                await Promise.resolve();
+            });
+            expect(onThinkingUpdate).toHaveBeenLastCalledWith(expect.objectContaining({
+                active: true,
+                context: 'reasoning',
+            }));
+            await act(async () => {
+                service.emit('event', {type: 'thinking_end'});
+                await Promise.resolve();
+            });
+            expect(onThinkingUpdate).toHaveBeenLastCalledWith({active: false});
+        }
         act(() => view.unmount());
     });
 

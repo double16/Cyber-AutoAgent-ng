@@ -17,7 +17,7 @@ from collections.abc import Mapping
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from http.cookies import SimpleCookie
-from typing import Any, get_args, get_origin
+from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse, urlsplit, urlunsplit
 
 from playwright.async_api import (
@@ -33,14 +33,15 @@ from playwright.async_api import (
 from playwright.async_api import Error as PlaywrightError
 from pymitter import EventEmitter
 from six import StringIO
-from stagehand import Stagehand, StagehandConfig, StagehandPage
-from stagehand.context import StagehandContext
-from stagehand.llm.client import LLMClient
 from strands import tool
 from tldextract import tldextract
 
 from modules import __version__
-from modules.utils.json_repair import repair_json_text, strip_js_comments
+from modules.tools.browser_stagehand import BrowserSession as Stagehand
+from modules.tools.browser_stagehand import StagehandConfig
+
+StagehandPage = Page
+StagehandContext = BrowserContext
 
 logger = logging.getLogger(__name__)
 _BROWSER_OP_DEPTH = contextvars.ContextVar("browser_op_depth", default=0)
@@ -91,25 +92,6 @@ async def _interaction_response_receipts(requests: list[Request]) -> list[dict[s
                     }
                 )
     return receipts
-
-
-def _structured_output_is_unavailable(error: BaseException) -> bool:
-    """Return whether an LLM provider rejected a structured-output request."""
-
-    pending: list[BaseException | None] = [error]
-    seen: set[int] = set()
-    while pending:
-        current = pending.pop()
-        if current is None or id(current) in seen:
-            continue
-        seen.add(id(current))
-        message = str(current).lower()
-        if "structured output" in message and (
-            "unavailable" in message or "not supported" in message
-        ):
-            return True
-        pending.extend((current.__cause__, current.__context__))
-    return False
 
 
 def _normalized_page_content(content: str) -> str:
@@ -528,194 +510,6 @@ class InteractionCollector:
         )
 
 
-class LLMClientJSONResponsePatch(LLMClient):
-    """
-    Response content is expected to be in JSON format when response_format is specified, but the model doesn't always
-    do so.
-    """
-    codeblock_re = re.compile(
-        r"```(?:json|JSON)?\s*(.*?)\s*```",
-        re.DOTALL,
-    )
-
-    def __init__(self, inner_llm: LLMClient):
-        self._inner_llm = inner_llm
-        self._structured_output_unsupported_models: set[str] = set()
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._inner_llm, name)
-
-    def extract_json_block(self, text: str) -> str:
-        """
-        If there's a ```json ...``` code block, return its payload.
-        If multiple blocks exist, pick the first that parses as JSON after cleaning.
-        Otherwise return the original text.
-        """
-        blocks = [m.group(1) for m in self.codeblock_re.finditer(text)]
-        if not blocks:
-            return text
-
-        # Prefer a block that becomes valid JSON after comment stripping.
-        for b in blocks:
-            candidate = repair_json_text(b)
-            try:
-                json.loads(candidate)
-                return candidate
-            except Exception:
-                continue
-
-        # fallback: first block raw
-        return blocks[0].strip()
-
-    def strip_js_comments(self, text: str) -> str:
-        """
-        Remove // and /* */ comments while preserving content inside strings.
-        """
-        return strip_js_comments(text)
-
-    def response_format_has_root_elements_model(self, response_format: Any) -> bool:
-        """
-        True if response_format *looks like* a Pydantic model that has an `elements` field at the root.
-
-        Supports:
-          - Pydantic v2 model class (preferred)
-          - Pydantic v1 model class (fallback)
-          - Optional[T] / Union[T, None] wrappers
-        """
-        if response_format is None:
-            return False
-
-        # Unwrap Optional/Union wrappers (e.g., Optional[MyModel])
-        origin = get_origin(response_format)
-        if origin is not None:
-            args = [a for a in get_args(response_format) if a is not type(None)]
-            if len(args) == 1:
-                response_format = args[0]
-
-        # Must be a class/type (Pydantic models are classes)
-        if not isinstance(response_format, type):
-            return False
-
-        # Pydantic v2: model_fields
-        model_fields = getattr(response_format, "model_fields", None)
-        if isinstance(model_fields, dict):
-            return "elements" in model_fields
-
-        # Pydantic v1: __fields__
-        fields = getattr(response_format, "__fields__", None)
-        if isinstance(fields, dict):
-            return "elements" in fields
-
-        return False
-
-    def _model_cache_key(self, model: str | None) -> str:
-        """Return a stable key for a model's structured-output capability."""
-
-        if model:
-            return model
-        default_model = getattr(self._inner_llm, "default_model", None)
-        return default_model if isinstance(default_model, str) and default_model else "<default>"
-
-    @staticmethod
-    def _messages_with_json_instruction(
-        messages: list[dict[str, str]], response_format: Any
-    ) -> list[dict[str, str]]:
-        """Request JSON explicitly when provider-level schema enforcement is unavailable."""
-
-        adjusted_messages = messages.copy() if messages else []
-        if hasattr(response_format, "model_json_schema"):
-            result_schema = json.dumps(response_format.model_json_schema())
-        else:
-            result_schema = str(response_format)
-        adjusted_messages.insert(
-            1,
-            {
-                "role": "system",
-                "content": f"Format results as valid JSON matching this schema:\n{result_schema}",
-            },
-        )
-        return adjusted_messages
-
-    async def create_response(
-            self,
-            *,
-            messages: list[dict[str, str]],
-            model: str | None = None,
-            function_name: str | None = None,
-            **kwargs: Any,
-    ) -> dict[str, Any]:
-        response_format = kwargs.get("response_format")
-        has_response_format = "response_format" in kwargs
-        request_messages = (
-            self._messages_with_json_instruction(messages, response_format)
-            if has_response_format
-            else messages
-        )
-        model_key = self._model_cache_key(model)
-        request_kwargs = kwargs.copy()
-        using_prompt_fallback = has_response_format and model_key in self._structured_output_unsupported_models
-        if using_prompt_fallback:
-            request_kwargs.pop("response_format")
-
-        try:
-            response = await self._inner_llm.create_response(
-                messages=request_messages,
-                model=model,
-                function_name=function_name,
-                **request_kwargs,
-            )
-        except Exception as error:
-            if not has_response_format or using_prompt_fallback or not _structured_output_is_unavailable(error):
-                raise
-
-            self._structured_output_unsupported_models.add(model_key)
-            logger.warning(
-                "Browser LLM model %s rejected structured output; retrying with prompt-directed JSON.",
-                model_key,
-            )
-            fallback_kwargs = kwargs.copy()
-            fallback_kwargs.pop("response_format")
-            response = await self._inner_llm.create_response(
-                messages=request_messages,
-                model=model,
-                function_name=function_name,
-                **fallback_kwargs,
-            )
-
-        if not has_response_format:
-            return response
-        if "choices" not in response:
-            return response
-        if not isinstance(response.choices, list):
-            return response
-        choices = response.choices
-        if not choices:
-            return response
-        for choice in choices:
-            content = choice.message.content
-            if not isinstance(content, str) or not content.strip():
-                continue
-
-            logger.info("Attempting to clean JSON: %s", content)
-            extracted = self.extract_json_block(content)
-            cleaned = repair_json_text(extracted)
-            logger.info("Cleaned JSON: %s", content)
-
-            # If it's valid JSON, replace content with a normalized JSON string
-            try:
-                obj = json.loads(cleaned)
-                if self.response_format_has_root_elements_model(response_format) and isinstance(obj, list):
-                    obj = {"elements": obj}
-            except Exception:
-                # leave as-is if we can't safely make it valid JSON
-                logger.info("Unabled to clean JSON: %s", content)
-                continue
-
-            choice.message.content = json.dumps(obj, ensure_ascii=True)
-
-        return response
-
-
 class BrowserService(EventEmitter):
     _initialized = False
 
@@ -737,7 +531,7 @@ class BrowserService(EventEmitter):
     ):
         super().__init__()
         api_key = None
-        # Stagehand internally uses litellm. so we ensure the model name is as per what is required by litellm
+        # Custom provider callbacks retain LiteLLM-compatible model identifiers.
         if provider == "bedrock":
             model = f"bedrock/{model}"
             if os.getenv("AWS_BEARER_TOKEN_BEDROCK"):
@@ -820,8 +614,6 @@ class BrowserService(EventEmitter):
 
         # Stagehand instance will be used exclusively from the dedicated event loop
         self.stagehand = Stagehand(self.stagehand_config)
-        if self.stagehand.llm:
-            self.stagehand.llm = LLMClientJSONResponsePatch(self.stagehand.llm)
 
     async def run_in_browser_loop(self, coro_factory):
         """Run a coroutine factory on the dedicated browser event loop.
@@ -1868,14 +1660,13 @@ async def browser_goto_url(url: str):
                         await browser.page.goto(url)
                     snapshot = await _save_rendered_page(browser)
 
-                    async with browser.timeout():
-                        observations = "\n".join(
-                            obs.description for obs in await browser.page.observe(
-                                    f"{url} was just opened. "
-                                    "give all important elements on the page that might be relevant to the next action. "
-                                    "observe the overall state of the page to understand the purpose of the page."
-                                )
-                        )
+                    observations = "\n".join(
+                        obs.description for obs in await browser.page.observe(
+                                f"{url} was just opened. "
+                                "give all important elements on the page that might be relevant to the next action. "
+                                "observe the overall state of the page to understand the purpose of the page."
+                            )
+                    )
                     summary = await interaction_context.summarize()
                     return f"<observations>\n{observations}\n</observations>\n{snapshot}\n{summary}"
 
@@ -2154,8 +1945,7 @@ async def browser_perform_action(
                             if attempt_number == 1
                             else _stagehand_retry_instruction(action, before_controls)
                         )
-                        async with browser.timeout():
-                            act_result = await browser.page.act(action_instruction)
+                        act_result = await browser.page.act(action_instruction)
                     except Exception as error:
                         action_error = error
                     finally:
@@ -2255,14 +2045,13 @@ async def browser_perform_action(
                         await browser.page.wait_for_load_state("networkidle", timeout=60000)
 
                 # Eagerly returning relevant observations to reduce agent tool calls
-                async with browser.timeout():
-                    observations = "\n".join(
-                        obs.description for obs in await browser.page.observe(
-                                f"`{action}` action was just performed. "
-                                "give all important elements on the page that might be relevant to the next action."
-                                "observe the overall state of the page to understand the purpose of the page."
-                            )
-                    )
+                observations = "\n".join(
+                    obs.description for obs in await browser.page.observe(
+                            f"`{action}` action was just performed. "
+                            "give all important elements on the page that might be relevant to the next action."
+                            "observe the overall state of the page to understand the purpose of the page."
+                        )
+                )
                 summary = await interaction_context.summarize()
                 receipts = await _interaction_response_receipts(interaction_context.requests)
                 har_match = re.search(r"\[Full HAR saved to ([^\]]+)\]", summary)
@@ -2317,8 +2106,7 @@ async def browser_observe_page(instruction: str | None = None) -> list[str]:
     async with get_browser() as browser:
         async def _impl():
             try:
-                async with browser.timeout():
-                    observations = await browser.page.observe(instruction)
+                observations = await browser.page.observe(instruction)
                 return [observation.description for observation in observations]
             except Exception as error:
                 if not isinstance(error, (TimeoutError, asyncio.TimeoutError)):

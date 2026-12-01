@@ -9,6 +9,8 @@ from pydantic import BaseModel, ConfigDict, ValidationError, create_model, field
 from modules.handlers.utils import sanitize_toon_value
 from modules.utils.redaction import redact
 
+MATCH_OBSERVATION_INTERVAL = 5
+
 
 class RankedLead(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -41,6 +43,12 @@ def queue_observation(context, text, source, origin, scope):
     """Collapse duplicate content while retaining its source aliases."""
     digest = hashlib.sha256(text.encode()).hexdigest()
     rows = context.state.setdefault("batch_observations", [])
+    cadence = context.state.setdefault("match_cadence", {
+        "version": 1, "seen": [row["sha256"] for row in rows], "pending": 0,
+    })
+    if digest not in cadence["seen"]:
+        cadence["seen"].append(digest)
+        cadence["pending"] += 1
     for row in rows:
         if row["sha256"] == digest:
             row["sources"] = list(dict.fromkeys([*row["sources"], source]))
@@ -72,11 +80,22 @@ def flush_matching(context):
     }
     identity = hashlib.sha256(json.dumps(packet, sort_keys=True).encode()).hexdigest()
     cached = context.state.get("batch_match", {})
-    if cached.get("identity") == identity:
+    binding = hashlib.sha256(json.dumps(
+        {key: value for key, value in packet.items() if key != "observations"}, sort_keys=True,
+    ).encode()).hexdigest()
+    cadence = context.state.setdefault("match_cadence", {
+        "version": 1, "seen": [row["sha256"] for row in observations], "pending": 0,
+    })
+    previous_binding = cached.get("binding")
+    due = (not cached or previous_binding != binding
+           or cadence["pending"] >= MATCH_OBSERVATION_INTERVAL)
+    if cached.get("identity") == identity or not due:
         aliases_changed = False
         by_digest = {row["sha256"]: row for row in observations}
         for lead in context.state["recommendations"]:
-            row = by_digest[lead["source_sha256"]]
+            row = by_digest.get(lead["source_sha256"])
+            if row is None:
+                continue
             if lead["observation_references"] != row["sources"]:
                 lead["observation_references"] = list(row["sources"])
                 lead["connections"] = [
@@ -87,8 +106,15 @@ def flush_matching(context):
                 aliases_changed = True
         if aliases_changed:
             context._save()
-        context._match_event("batch_cache_hit")
+        if cached.get("identity") == identity and previous_binding != binding:
+            cached["binding"] = binding
+            context._save()
+        context._match_event("batch_cache_hit" if cached.get("identity") == identity else "batch_deferred",
+                             pending=cadence["pending"])
         return
+    context._match_event("batch_refresh", reason=("initial" if not cached else
+                         "binding_changed" if previous_binding != binding else "interval"),
+                         pending=cadence["pending"])
     text = "\n".join(row["excerpt"] for row in observations)
     query = (context.lookup.purpose[:4000] + "\n"
              + json.dumps(context.lookup.subjects, sort_keys=True)[:4000] + "\n" + text)
@@ -173,6 +199,7 @@ def flush_matching(context):
                             for source in observation["sources"]],
         })
     context.state["recommendations"] = recommendations
-    context.state["batch_match"] = {"identity": identity, "status": status}
+    context.state["batch_match"] = {"identity": identity, "status": status, "binding": binding}
+    cadence["pending"] = 0
     context._match_event("batch_selected", leads=len(recommendations), outcome=status)
     context._save()

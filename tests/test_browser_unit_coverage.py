@@ -4,12 +4,11 @@ import logging
 from collections import deque
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
-from typing import Optional
+from types import SimpleNamespace as ActResult
 from unittest.mock import AsyncMock
 
 import pytest
 from pydantic import BaseModel
-from stagehand.schemas import ActResult
 
 from modules.tools import browser as mod
 
@@ -162,12 +161,6 @@ def test_normalize_action_result_accepts_protocol_shapes_and_rejects_malformed_r
     assert malformed.failure_reason == "unexpected_action_result"
 
 
-def test_stagehand_json_patch_removes_terminal_formatting_before_json_repair():
-    patch = mod.LLMClientJSONResponsePatch(SimpleNamespace(answer=1))
-
-    extracted = patch.extract_json_block("\x1b[32m```json\n{\"elements\": []}\n```\x1b[0m")
-
-    assert extracted == '{"elements": []}'
 
 
 @pytest.mark.parametrize(("configured_timeout", "expected_timeout"), [(None, 240_000), ("12_345", 12_345)])
@@ -842,91 +835,12 @@ class OtherModel(BaseModel):
     value: str
 
 
-def test_llm_json_patch_helpers_and_response_format_detection():
-    patch = mod.LLMClientJSONResponsePatch(SimpleNamespace(answer=1))
-
-    class V1Elements:
-        __fields__ = {"elements": object()}
-
-    class Plain:
-        pass
-
-    assert patch.answer == 1
-    assert patch.extract_json_block("```json\n{\"a\": 1}\n```") == '{"a": 1}'
-    assert patch.strip_js_comments('{"url": "http://x", /* c */ "a": 1 // tail\n}') == '{"url": "http://x",  "a": 1 \n}'
-    assert patch.response_format_has_root_elements_model(ElementsModel) is True
-    assert patch.response_format_has_root_elements_model(OtherModel) is False
-    assert patch.response_format_has_root_elements_model(None) is False
-    assert patch.response_format_has_root_elements_model(Optional[ElementsModel]) is True  # noqa: UP045
-    assert patch.response_format_has_root_elements_model(Optional[str]) is False  # noqa: UP045
-    assert patch.response_format_has_root_elements_model(42) is False
-    assert patch.response_format_has_root_elements_model(V1Elements) is True
-    assert patch.response_format_has_root_elements_model(Plain) is False
 
 
-@pytest.mark.asyncio
-async def test_llm_json_patch_create_response_without_schema_and_metadata_empty(tmp_path):
-    inner = SimpleNamespace(create_response=AsyncMock(return_value={"ok": True}))
-    patch = mod.LLMClientJSONResponsePatch(inner)
-    result = await patch.create_response(messages=[], response_format="json")
-    assert result == {"ok": True}
-    assert inner.create_response.await_args.kwargs["messages"][0]["content"].endswith("json")
-
-    service = mod.BrowserService.__new__(mod.BrowserService)
-    service.artifacts_dir = str(tmp_path)
-    service.simplify_requests_for_llm = AsyncMock(return_value="")
-    assert await service.simplify_metadata_for_llm([], [], [], []) == ""
-    service.simplify_requests_for_llm.assert_not_awaited()
 
 
-@pytest.mark.asyncio
-async def test_llm_json_patch_normalizes_valid_content_and_preserves_invalid_responses():
-    class Response(dict):
-        def __init__(self, choices):
-            super().__init__(choices=choices)
-            self.choices = choices
-
-    valid_choice = SimpleNamespace(message=SimpleNamespace(content="```json\n[\"one\"]\n```"))
-    invalid_choice = SimpleNamespace(message=SimpleNamespace(content="not json"))
-    inner = SimpleNamespace(
-        create_response=AsyncMock(return_value=Response([valid_choice, invalid_choice]))
-    )
-    patch = mod.LLMClientJSONResponsePatch(inner)
-
-    response = await patch.create_response(
-        messages=[{"role": "user", "content": "hello"}],
-        model="test",
-        response_format=ElementsModel,
-    )
-
-    assert json.loads(valid_choice.message.content) == {"elements": ["one"]}
-    assert invalid_choice.message.content == "not json"
-    assert response.choices == [valid_choice, invalid_choice]
-    assert inner.create_response.await_args.kwargs["messages"][1]["role"] == "system"
-
-    passthrough = await patch.create_response(messages=[], model="test")
-    assert passthrough is response
 
 
-@pytest.mark.asyncio
-async def test_llm_json_patch_handles_empty_and_non_list_choices_without_rewriting():
-    class Response(dict):
-        def __init__(self, choices):
-            super().__init__(choices=choices)
-            self.choices = choices
-
-    inner = SimpleNamespace(create_response=AsyncMock())
-    patch = mod.LLMClientJSONResponsePatch(inner)
-    no_choices = {}
-    non_list_choices = Response("not-a-list")
-    empty_choices = Response([])
-
-    for response in (no_choices, non_list_choices, empty_choices):
-        inner.create_response.return_value = response
-        assert await patch.create_response(messages=[], response_format=ElementsModel) is response
-
-    assert patch.extract_json_block("```json\ninvalid\n```") == "invalid"
-    assert patch.response_format_has_root_elements_model(list[ElementsModel]) is True
 
 
 @pytest.mark.asyncio
@@ -1521,3 +1435,63 @@ def test_browser_service_explicit_proxy_override(monkeypatch):
     finally:
         if service._loop:
             service._loop.call_soon_threadsafe(service._loop.stop)
+
+
+@pytest.mark.parametrize(("instruction", "category"), [
+    ("Select a country", "selection"), ("Inspect page", "other"), ("Submit form", "activation"),
+])
+def test_browser_action_categories(instruction, category):
+    assert mod._browser_action_category(instruction) == category
+
+
+@pytest.mark.parametrize(("message", "reason"), [
+    ("Failed to parse JSON", "stagehand_response_parse_error"),
+    ("JSON decode error", "stagehand_response_parse_error"),
+    ("Failed to perform act", "playwright_action_failed"),
+    ("provider unavailable", "stagehand_action_failed"),
+])
+def test_action_failure_reason_categories(message, reason):
+    assert mod._stagehand_action_failure_reason(message) == reason
+
+
+@pytest.mark.asyncio
+async def test_response_receipts_remove_query_and_skip_missing_response():
+    requests = [
+        SimpleNamespace(response=AsyncMock(return_value=None)),
+        SimpleNamespace(response=AsyncMock(return_value=SimpleNamespace(status=200)),
+                        method="GET", url="https://example.test/path?token=secret#fragment"),
+    ]
+    receipts = await mod._interaction_response_receipts(requests)
+    assert receipts == [{"method": "GET", "url": "https://example.test/path", "status": 200}]
+    mod.set_browser_interaction_receipts(receipts)
+    returned = mod.latest_browser_interaction_receipts()
+    returned[0]["status"] = 500
+    assert mod.latest_browser_interaction_receipts()[0]["status"] == 200
+
+
+def test_ipv6_proxy_without_explicit_port():
+    assert mod.resolve_browser_proxy("http://[::1]", environ={}) == {"server": "http://[::1]"}
+
+
+def test_bedrock_browser_artifact_configuration(monkeypatch, tmp_path):
+    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "fixture-token")
+    service = mod.BrowserService("bedrock", "fixture", artifacts_dir=str(tmp_path),
+                                 extra_http_headers={"X-Fixture": "yes"})
+    try:
+        assert service.model == "bedrock/fixture"
+        options = service.stagehand_config.local_browser_launch_options
+        assert options["record_har_path"].endswith("browser_network.har")
+        assert options["extra_http_headers"] == {"X-Fixture": "yes"}
+    finally:
+        service._loop.call_soon_threadsafe(service._loop.stop)
+        service._loop_thread.join(timeout=2)
+
+
+@pytest.mark.asyncio
+async def test_form_diagnostics_reject_invalid_snapshot_and_event_data():
+    page = SimpleNamespace(evaluate=AsyncMock(return_value={"unexpected": "shape"}))
+    assert await mod._safe_form_control_snapshot(page) == []
+    assert await mod._stop_form_action_event_capture(page) == []
+    page.evaluate = AsyncMock(side_effect=RuntimeError("page closed"))
+    assert await mod._start_form_action_event_capture(page) is False
+    assert await mod._stop_form_action_event_capture(page) == []

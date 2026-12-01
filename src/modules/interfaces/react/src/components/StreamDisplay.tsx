@@ -888,6 +888,8 @@ export const EventLine: React.FC<EventLineProps> = React.memo(({
 
     case 'target_availability': {
       const status = String((event as any).status || 'skip');
+      // Startup results are shown by preflight_check; routine successful probes are silent.
+      if (status === 'pass') return null;
       const target = String((event as any).target || 'unknown target');
       const attempt = Number((event as any).attempt || 1);
       const reason = String((event as any).reason || '');

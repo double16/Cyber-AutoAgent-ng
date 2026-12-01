@@ -41,7 +41,7 @@ describe('EventLine preflight rendering', () => {
   });
 });
 
-it.each(['retrying', 'unavailable', 'pass'])('renders target availability %s', async status => {
+it.each(['retrying', 'unavailable', 'skip'])('renders target availability %s', async status => {
   const {EventLine, render} = await load();
   const frame = render(React.createElement(EventLine, {
     event: {type: 'target_availability', target: 'service.test', status, attempt: 2, reason: 'probe result'},
@@ -50,4 +50,15 @@ it.each(['retrying', 'unavailable', 'pass'])('renders target availability %s', a
   expect(frame).toContain(status.toUpperCase());
   expect(frame).toContain('service.test');
   expect(frame).toContain('attempt 2/3');
+});
+
+it('hides successful periodic availability checks, including recovery attempts', async () => {
+  const {EventLine, render} = await load();
+  for (const attempt of [1, 2, 3]) {
+    const frame = render(React.createElement(EventLine, {
+      event: {type: 'target_availability', target: 'service.test', status: 'pass', attempt},
+      animationsEnabled: false,
+    })).lastFrame() || '';
+    expect(frame).toBe('');
+  }
 });

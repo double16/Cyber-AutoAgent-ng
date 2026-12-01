@@ -63,7 +63,8 @@ def test_duplicates_keep_aliases_without_extra_match_and_new_content_recomputes(
     c.flush()
     assert len(batch.calls) == 1
     assert "artifact:third" in c.recommended()[0]["observation_references"]
-    c.observe("changed content", "artifact:first")
+    for index in range(5):
+        c.observe(f"changed content {index}", f"artifact:{index}")
     c.flush()
     assert len(batch.calls) == 2
 
@@ -145,6 +146,29 @@ def test_hook_flush_before_executor_appends_recommendations(batch):
     hook.before_model(SimpleNamespace(agent=agent))
     assert len(agent.messages) == 1
     assert len(batch.calls) == 1
+
+
+@pytest.mark.parametrize("outcome", ["matched", "cached", "failed"])
+def test_hook_signals_executor_model_after_matching(batch, monkeypatch, outcome):
+    c = batch.context
+    c.observe("observation", "artifact:first")
+    if outcome == "cached":
+        c.flush()
+    events = []
+    c.service.events.callback = events.append
+    original_flush = c.flush
+
+    def flush():
+        assert not any(event["type"] == "model_invocation_start" for event in events)
+        if outcome == "failed":
+            raise ValueError("Matching unavailable")
+        original_flush()
+
+    monkeypatch.setattr(c, "flush", flush)
+    agent = SimpleNamespace(messages=[])
+    TechniqueObservationHook(c).before_model(SimpleNamespace(agent=agent))
+    assert events[-1] == {"type": "model_invocation_start", **c.event_context}
+    assert bool(agent.messages) == (outcome == "matched")
 
 
 def test_queue_promotes_shared_alias_to_subject(batch):
@@ -298,6 +322,142 @@ def test_invalid_and_empty_outcomes_are_distinct_and_diagnostics_are_safe(batch)
     assert failure["allowed_ids"]["subject_id"] == ["subject"]
     assert "private content" not in json.dumps(events)
     batch.results["matches"] = []
-    batch.context.observe("new evidence", "artifact:next")
+    for index in range(5):
+        batch.context.observe(f"new evidence {index}", f"artifact:{index}")
     batch.context.flush()
     assert batch.context.state["batch_match"]["status"] == "completed"
+
+
+@pytest.mark.parametrize("kind", ["HTTP", "network", "filesystem"])
+def test_periodic_alternating_cycles_persist(batch, kind):
+    c = batch.context
+    c.observe("initial", "initial")
+    c.flush()
+    for index in range(1, 11):
+        c.observe(f"{kind} observation {index}", str(index))
+        c.flush()
+        assert len(batch.calls) == 1 + index // 5
+        c.observe(f"{kind} observation {index}", f"alias:{index}")
+        c.flush()
+        restored = RecommendationContext(c.service, c.contexts, [], c.path)
+        restored.defer_matching = True
+        restored.lookup = c.lookup.model_copy(deep=True)
+        c = restored
+
+
+@pytest.mark.parametrize("field", ["objective", "subjects", "restrictions", "phase", "catalog"])
+def test_binding_changes_refresh_partial_batch(batch, field):
+    c = batch.context
+    c.observe("initial", "initial")
+    c.flush()
+    c.observe("pending", "pending")
+    if field == "objective":
+        c.lookup.purpose = "Changed objective"
+    elif field == "subjects":
+        c.lookup.subjects[0]["value"] = "Changed boundary"
+    elif field == "restrictions":
+        c.lookup.constraints.append("Read only")
+    elif field == "phase":
+        c.contexts.append("analysis")
+    else:
+        c.triggers[0]["when"] += " revised"
+    c.flush()
+    assert len(batch.calls) == 2
+    assert c.state["match_cadence"]["pending"] == 0
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_legacy_cache_migrates_without_suppressing_changed_input(batch, changed):
+    c = batch.context
+    c.observe("initial", "initial")
+    c.flush()
+    del c.state["match_cadence"]
+    del c.state["batch_match"]["binding"]
+    if changed:
+        c.lookup.purpose = "New assignment"
+    c.flush()
+    assert len(batch.calls) == 1 + changed
+    assert c.state["batch_match"]["binding"]
+    c.observe("initial", "alias")
+    c.flush()
+    assert c.state["match_cadence"]["pending"] == 0
+
+
+@pytest.mark.parametrize("invalid", [False, True])
+def test_empty_and_failed_decisions_consume_batch(batch, invalid):
+    c = batch.context
+    batch.results["matches"] = ([{"trigger_id": "invalid", "subject_id": "subject",
+                                  "observation_reference": "o1"}] if invalid else [])
+    c.observe("initial", "initial")
+    c.flush()
+    attempts = 2 if invalid else 1
+    for index in range(1, 6):
+        c.observe(f"new {index}", str(index))
+        c.flush()
+        assert len(batch.calls) == attempts * (1 + index // 5)
+    assert c.state["match_cadence"]["pending"] == 0
+
+
+def test_evicted_content_does_not_advance_distinct_counter(batch):
+    c = batch.context
+    for index in range(7):
+        c.observe(f"observation {index}", str(index))
+    c.flush()
+    assert all(row["excerpt"] != "observation 0" for row in c.state["batch_observations"])
+    c.observe("observation 0", "replayed")
+    c.flush()
+    assert c.state["match_cadence"]["pending"] == 0
+    assert len(batch.calls) == 1
+
+
+def test_sdk_alternation_batches_actual_tool_results(batch):
+    from strands import Agent, tool
+    from strands.models.model import Model
+
+    c = batch.context
+    events = []
+    c.service.events.callback = events.append
+    c.observe("initial", "initial")
+    c.tool_origins["capture"] = "source"
+
+    @tool
+    def capture(index: int) -> str:
+        """Capture a distinct source observation."""
+        return f"Recorded observation {index}"
+
+    class Provider(Model):
+        def __init__(self):
+            self.config = {"model_id": "fixture"}
+            self.dispatches = 0
+
+        def get_config(self):
+            return self.config
+
+        def update_config(self, **kwargs):
+            self.config.update(kwargs)
+
+        async def structured_output(self, *args, **kwargs):
+            raise AssertionError("No structured finalization expected")
+
+        async def stream(self, messages, tool_specs=None, system_prompt=None, **kwargs):
+            assert len(batch.calls) == 1 + self.dispatches // 5
+            assert events[-1]["type"] == "model_invocation_start"
+            self.dispatches += 1
+            yield {"messageStart": {"role": "assistant"}}
+            if self.dispatches <= 10:
+                yield {"contentBlockStart": {"start": {"toolUse": {
+                    "toolUseId": f"capture-{self.dispatches}", "name": "capture"}}, "contentBlockIndex": 0}}
+                yield {"contentBlockDelta": {"delta": {"toolUse": {
+                    "input": json.dumps({"index": self.dispatches})}}, "contentBlockIndex": 0}}
+                yield {"contentBlockStop": {"contentBlockIndex": 0}}
+                yield {"messageStop": {"stopReason": "tool_use"}}
+            else:
+                yield {"contentBlockDelta": {"delta": {"text": "Complete"}, "contentBlockIndex": 0}}
+                yield {"contentBlockStop": {"contentBlockIndex": 0}}
+                yield {"messageStop": {"stopReason": "end_turn"}}
+
+    model = Provider()
+    agent = Agent(model=model, tools=[capture], hooks=[TechniqueObservationHook(c)], callback_handler=None)
+    agent("Collect ten observations")
+    assert model.dispatches == 11
+    assert len(batch.calls) == 3

@@ -464,6 +464,10 @@ class TechniqueObservationHook(HookProvider):
                 event.agent.messages.append({"role": "user", "content": [{"text": rendered}]})
         except Exception:
             logger.warning("Technique matching unavailable; original executor input preserved")
+        finally:
+            # Matching runs before the executor model; its terminal activity must not
+            # leave the UI idle while the executor processes the updated input.
+            self.context.service.events.emit("model_invocation_start", **self.context.event_context)
 
     def after_tool(self, event: AfterToolCallEvent) -> None:
         try:
