@@ -62,6 +62,10 @@ _ACTION_RESULT_FIELD_MISSING = object()
 _LAST_INTERACTION_RECEIPTS: list[dict[str, Any]] = []
 
 
+class BrowserTabAmbiguity(RuntimeError):
+    """An action opened several tabs without a unique next working page."""
+
+
 def latest_browser_interaction_receipts() -> list[dict[str, Any]]:
     """Return secret-free response receipts from the most recent browser action."""
 
@@ -130,6 +134,15 @@ def _browser_action_category(action: str) -> str:
     if re.match(r"^(click|press|submit)\b", normalized_action):
         return "activation"
     return "other"
+
+
+async def _new_action_pages(context, previous_pages):
+    """Allow cross-client target notifications to settle before selecting a tab."""
+    await asyncio.sleep(1)
+    return [
+        page for page in context.pages
+        if page not in previous_pages and not page.is_closed()
+    ]
 
 
 def _stagehand_action_failure_reason(message: str) -> str:
@@ -606,6 +619,8 @@ class BrowserService(EventEmitter):
         self._active_ops_peak: int = 0
         self._active_ops_violations: int = 0
         self.recent_requests: deque[Request] = deque(maxlen=128)
+        self._bound_page = None
+        self._page_listeners = []
 
         def _loop_runner() -> None:
             loop = asyncio.new_event_loop()
@@ -761,67 +776,81 @@ class BrowserService(EventEmitter):
             logger.info("Initializing browser")
             await self.stagehand.init()
             self._initialized = True
-            self.page.on("crash", self._mark_crashed)
-
-            self.context.set_default_timeout(self.default_timeout)
-            self.context.set_default_navigation_timeout(self.default_timeout)
-
-            self.page.set_default_timeout(self.default_timeout)
-            self.page.set_default_navigation_timeout(self.default_timeout)
-
-            async def handle_dialog(dialog: Dialog):
-                """Auto accept all dialogs"""
-
-                async def _accept_and_emit():
-                    await dialog.accept()
-                    await self.emit_async("dialog", dialog)
-
-                await self.run_in_browser_loop(_accept_and_emit)
-
-            async def handle_download(download: Download):
-                """Auto-save downloads to artifacts_dir"""
-                download_path = os.path.join(
-                    self.artifacts_dir,
-                    f"download_{time.time_ns()}_{download.suggested_filename}",
-                )
-
-                async def _save_and_emit():
-                    await download.save_as(download_path)
-                    await self.emit_async("download", download_path)
-
-                await self.run_in_browser_loop(_save_and_emit)
-
-            self.page.on("dialog", handle_dialog)
-            self.page.on("download", handle_download)
-
-            def remember_request(request: Request) -> None:
-                self.recent_requests.append(request)
-
-            self.page.on("request", remember_request)
-
-            for event_name in (
-                    "request",
-                    "response",
-                    "requestfailed",
-                    "requestfinished",
-                    "console",
-            ):  # type: Any
-                self.page.on(
-                    event_name,
-                    functools.partial(
-                        lambda event, payload: self.emit_async(event, payload),
-                        event_name,
-                    ),
-                )
+            self._bind_page()
 
         await self.run_in_browser_loop(_inner)
+
+    def _bind_page(self):
+        """Attach service listeners to the selected working page."""
+        if self._bound_page is not None and not self._bound_page.is_closed():
+            for event, listener in self._page_listeners:
+                self._bound_page.remove_listener(event, listener)
+        self._bound_page = self.page
+        self._page_listeners = []
+
+        def bind(event, listener):
+            self.page.on(event, listener)
+            self._page_listeners.append((event, listener))
+
+        bind("crash", self._mark_crashed)
+
+        self.context.set_default_timeout(self.default_timeout)
+        self.context.set_default_navigation_timeout(self.default_timeout)
+
+        self.page.set_default_timeout(self.default_timeout)
+        self.page.set_default_navigation_timeout(self.default_timeout)
+
+        async def handle_dialog(dialog: Dialog):
+            """Auto accept all dialogs"""
+
+            async def _accept_and_emit():
+                await dialog.accept()
+                await self.emit_async("dialog", dialog)
+
+            await self.run_in_browser_loop(_accept_and_emit)
+
+        async def handle_download(download: Download):
+            """Auto-save downloads to artifacts_dir"""
+            download_path = os.path.join(
+                self.artifacts_dir,
+                f"download_{time.time_ns()}_{download.suggested_filename}",
+            )
+
+            async def _save_and_emit():
+                await download.save_as(download_path)
+                await self.emit_async("download", download_path)
+
+            await self.run_in_browser_loop(_save_and_emit)
+
+        bind("dialog", handle_dialog)
+        bind("download", handle_download)
+
+        def remember_request(request: Request) -> None:
+            self.recent_requests.append(request)
+
+        bind("request", remember_request)
+
+        for event_name in (
+                "request",
+                "response",
+                "requestfailed",
+                "requestfinished",
+                "console",
+        ):  # type: Any
+            bind(
+                event_name,
+                functools.partial(
+                    lambda event, payload: self.emit_async(event, payload),
+                    event_name,
+                ),
+            )
 
     def _mark_crashed(self, *_):
         """Invalidate the renderer without replaying an interrupted action."""
         self._crashed = True
         logger.error("Browser renderer crashed; explicit navigation is required for recovery")
 
-    async def reset(self):
+    async def reset(self, *, strict: bool = False):
         """Reset the Stagehand session if the browser context becomes invalid."""
 
         async def _inner_close():
@@ -831,7 +860,11 @@ class BrowserService(EventEmitter):
                         await self.stagehand.close()
                 except Exception as exc:
                     logger.warning("Browser reset encountered error while closing: %s", exc)
+                    if strict:
+                        raise
                 self._initialized = False
+                self._bound_page = None
+                self._page_listeners = []
                 self._crashed = False
 
         await self.run_in_browser_loop(_inner_close)
@@ -1338,6 +1371,12 @@ def initialize_browser(
     global _BROWSER
     _BROWSER = BrowserService(provider, model, artifacts_dir, extra_http_headers, proxy)
     return _BROWSER
+
+
+def set_browser_usage_callback(callback) -> None:
+    """Bind operation accounting without opening a browser or resetting its session."""
+    if _BROWSER is not None:
+        _BROWSER.stagehand_config.usage_callback = callback
 
 
 @asynccontextmanager
@@ -1916,6 +1955,9 @@ async def browser_perform_action(
 
     Constraints:
         - Exactly one atomic action per call.
+        - A timeout leaves the action outcome uncertain. Automatic recovery reopens
+          the last URL without replaying the action; inspect state before retrying.
+        - One new tab becomes the working page; multiple new tabs are ambiguous.
         - Allowed: one click, one input, one selection, one submit.
         - Not allowed: combined actions in one instruction.
         - Wrong: "Click login then enter password"
@@ -1972,8 +2014,48 @@ async def browser_perform_action(
                             if attempt_number == 1
                             else _stagehand_retry_instruction(action, before_controls)
                         )
+                        recovery_url = str(browser.page.url)
+                        previous_pages = set(browser.context.pages)
                         act_result = await browser.page.act(action_instruction)
+                        new_pages = await _new_action_pages(browser.context, previous_pages)
+                        if len(new_pages) == 1:
+                            await browser.stagehand.select_page(new_pages[0])
+                            browser._bind_page()
+                        elif len(new_pages) > 1:
+                            raise BrowserTabAmbiguity(
+                                "Multiple new tabs opened; action was not replayed: "
+                                + ", ".join(page.url for page in new_pages)
+                            )
+                    except (TimeoutError, builtins.TimeoutError) as error:
+                        # Cancelling the RPC wait does not stop remote execution.
+                        browser._crashed = True
+                        try:
+                            current_url = str(browser.page.url)
+                            if urlparse(current_url).scheme in {"http", "https"}:
+                                recovery_url = current_url
+                        except Exception:
+                            pass
+                        try:
+                            await browser.reset(strict=True)
+                            await browser.ensure_init()
+                            if urlparse(recovery_url).scheme not in {"http", "https"}:
+                                raise RuntimeError("No HTTP(S) recovery URL is available")
+                            await browser.page.goto(recovery_url)
+                            browser._crashed = False
+                        except Exception as recovery_error:
+                            browser._crashed = True
+                            raise RuntimeError(
+                                "Action outcome uncertain after timeout; automatic recovery failed"
+                            ) from recovery_error
+                        raise RuntimeError(
+                            "Action outcome uncertain after timeout; browser recovered without replaying action"
+                        ) from error
+                    except BrowserTabAmbiguity:
+                        raise
                     except Exception as error:
+                        if act_result is not None:
+                            # A completed action must not be repeated because tab adoption failed.
+                            raise
                         action_error = error
                     finally:
                         after_controls = await _safe_form_control_snapshot(browser.page)

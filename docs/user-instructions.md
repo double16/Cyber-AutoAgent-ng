@@ -230,6 +230,7 @@ Browser operations and typed login actions share the following timeout. Docker C
 
 | Variable | Default | Description |
 |----------|---------|-------------|
+| `BROWSER_STAGEHAND_LOG_LEVEL` | `warn` | SDK diagnostic level: off, error, warn, info, debug; secrets are redacted. |
 | `BROWSER_DEFAULT_TIMEOUT` | `240000` | Browser timeout in milliseconds, including typed login actions. |
 
 ## Operation modules
@@ -261,8 +262,8 @@ existing plaintext credential rows are migrated when that key is first configure
 the previous-key variable can be removed. Keep the active key available for every future operation that needs those
 credentials: unavailable keys fail closed rather than exposing or silently replacing a payload. When no key is
 configured, restrict access to the output directory and its backups to the assessment user. Secret values are masked
-in reports, UI events, and trace exports. Browser inference prompts and responses are logged verbatim as described
-below and may contain secrets; restrict those logs and backups to authorized users.
+in reports, UI events, and trace exports. Browser inference prompts and responses use the shared
+redaction helpers described below; other sensitive page data may remain, so restrict log access.
 
 For a concise objective, common `username=... password=...`, `email=... password=...`, `api_key=...`, and
 `oauth2_client_id=... oauth2_client_secret=...` forms are moved into the credential store before the objective is
@@ -535,3 +536,14 @@ once with a temporary profile. Existing profile locks remain untouched. Saved co
 local storage are restored from `browser_profile/session-state.json` when available, and
 session state continues to be saved there on shutdown. Other Chrome profile data, such as
 browser caches, is not copied. The temporary profile is removed when the browser closes.
+
+Browser action timeouts have uncertain outcomes. The browser automatically restarts and reopens
+the last HTTP(S) URL without replaying the action. A single new action-created tab becomes the
+working page; several new tabs produce an ambiguity error. Tab discovery waits one second
+for cross-client target notifications to settle and ignores tabs already closed during that window.
+After a timeout, the tool still reports an uncertain action outcome even when recovery succeeds.
+Inspect the recovered page before deciding whether another action is needed.
+
+SDK diagnostics use `BROWSER_STAGEHAND_LOG_LEVEL` (default `warn`). Messages and structured
+metadata pass through shared redaction before logging; the SDK's raw stderr rendering is bypassed.
+Provider responses also retain available token usage and completion reasons for Stagehand.

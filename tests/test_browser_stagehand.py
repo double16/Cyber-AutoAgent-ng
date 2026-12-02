@@ -136,7 +136,10 @@ async def test_litellm_callback(monkeypatch):
 @pytest.mark.parametrize("fail", [False, True, "missing_target"])
 @pytest.mark.parametrize("native", [False, True])
 @pytest.mark.parametrize("locked", [False, True])
-async def test_browser_session_lifecycle(monkeypatch, fail, native, locked, tmp_path):
+@pytest.mark.parametrize("mode", ["default", "minimal", "har", "invalid_log"])
+async def test_browser_session_lifecycle(monkeypatch, fail, native, locked, tmp_path, mode):
+    from unittest.mock import Mock
+
     from modules.tools.browser_stagehand import BrowserSession, StagehandConfig
 
     page = SimpleNamespace(set_viewport_size=AsyncMock())
@@ -148,7 +151,7 @@ async def test_browser_session_lifecycle(monkeypatch, fail, native, locked, tmp_
         pages=[] if fail == "missing_target" else [page],
         new_page=AsyncMock(return_value=page),
         new_cdp_session=AsyncMock(return_value=cdp),
-        close=AsyncMock(),
+        close=AsyncMock(), on=Mock(), remove_listener=Mock(),
     )
     connection = SimpleNamespace(new_context=AsyncMock(), contexts=[context])
     playwright = SimpleNamespace(
@@ -174,7 +177,7 @@ async def test_browser_session_lifecycle(monkeypatch, fail, native, locked, tmp_
     (tmp_path / "session-state.json").write_text("{}")
     launch = AsyncMock(
         side_effect=[RuntimeError("Chrome exited before its debugging port was ready with code 21"), browser]
-        if locked
+        if locked and mode != "minimal"
         else None,
         return_value=browser,
     )
@@ -185,26 +188,37 @@ async def test_browser_session_lifecycle(monkeypatch, fail, native, locked, tmp_
     )
     if native:
         monkeypatch.setenv("OPENAI_API_KEY", "fixture-key")
+    monkeypatch.setenv("BROWSER_STAGEHAND_LOG_LEVEL", "invalid" if mode == "invalid_log" else "warn")
+    options = {"args": [], "user_data_dir": str(tmp_path)}
+    if mode == "minimal":
+        options.pop("user_data_dir")
+    if mode == "har":
+        options["record_har_path"] = str(tmp_path / "network.har")
+        options["downloads_path"] = str(tmp_path / "downloads")
     session = BrowserSession(
         StagehandConfig(
-            modelName="openai/test" if native else "ollama/test",
-            localBrowserLaunchOptions={"args": [], "user_data_dir": str(tmp_path)},
+            modelName="openai/test" if native else "ollama/test", selfHeal=False,
+            localBrowserLaunchOptions=options,
         )
     )
-    if fail:
-        with pytest.raises(RuntimeError):
+    if fail or mode == "invalid_log":
+        with pytest.raises(ValueError if mode == "invalid_log" else RuntimeError):
             await session.init()
     else:
         await session.init()
+        from modules.tools.browser_stagehand import Stagehand
+
+        assert Stagehand.create.call_args.kwargs["self_heal"] is False
+        assert launch.call_args.kwargs["downloads_path"] == options.get("downloads_path")
         assert await page.act("click") == {"success": True}
         assert await page.observe() == []
         await session.close()
-    assert launch.await_count == (2 if locked else 1)
+    assert launch.await_count == (2 if locked and mode != "minimal" else 1)
     assert lock.is_symlink()
     connection.new_context.assert_not_awaited()
-    if not fail:
+    if not fail and mode not in {"minimal", "invalid_log"}:
         context.set_storage_state.assert_awaited_once_with(str(tmp_path / "session-state.json"))
-    if locked:
+    if locked and mode != "minimal":
         from pathlib import Path
 
         assert launch.call_args.kwargs["user_data_dir"] != str(tmp_path)
@@ -495,3 +509,301 @@ async def test_shared_context_close_flushes_before_browser_teardown(tmp_path):
     session.stagehand.close.assert_awaited_once()
     session.browser.close.assert_awaited_once()
     session.playwright.stop.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_sdk_logs_redacted_before_stderr(caplog, capsys):
+    from modules.tools.browser_stagehand import RedactedStagehand
+
+    notification = SimpleNamespace(
+        level=SimpleNamespace(value="warn"),
+        model_dump=lambda **kwargs: {"api_key": "private-fixture-value", "message": "locator failed"},
+    )
+    with caplog.at_level("WARNING"):
+        await RedactedStagehand._handle_stagehand_notification(
+            SimpleNamespace(_create_config=SimpleNamespace(logging=SimpleNamespace(level="warn"))), notification
+        )
+    assert "private-fixture-value" not in caplog.text
+    assert "locator failed" in caplog.text
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("matches", [0, 1, 2])
+async def test_select_page_requires_unique_target(matches):
+    from modules.tools.browser_stagehand import BrowserSession, StagehandConfig
+
+    session = BrowserSession(StagehandConfig(modelName="ollama/test"))
+    cdp = SimpleNamespace(
+        send=AsyncMock(return_value={"targetInfo": {"targetId": "new"}}), detach=AsyncMock()
+    )
+    session.context = SimpleNamespace(new_cdp_session=AsyncMock(return_value=cdp))
+    pages = [SimpleNamespace(page_id="new") for _ in range(matches)]
+    context = SimpleNamespace(pages=AsyncMock(return_value=pages), set_active_page=AsyncMock())
+    session.browser = SimpleNamespace(context=context)
+    page = SimpleNamespace()
+    if matches == 1:
+        await session.select_page(page)
+        assert session.page is page
+        assert session.sdk_page is pages[0]
+        context.set_active_page.assert_awaited_once_with(pages[0])
+    else:
+        with pytest.raises(RuntimeError, match="unique Stagehand"):
+            await session.select_page(page)
+        context.set_active_page.assert_not_awaited()
+    cdp.detach.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_ollama_usage_metadata(monkeypatch):
+    import ollama
+
+    response = ollama.ChatResponse(
+        message={"role": "assistant", "content": '{"ok":true}'},
+        done=True, done_reason="stop", prompt_eval_count=12, eval_count=4,
+    )
+    monkeypatch.setattr(
+        "modules.tools.browser_stagehand.ollama.AsyncClient",
+        lambda **kwargs: SimpleNamespace(chat=AsyncMock(return_value=response), close=AsyncMock()),
+    )
+    result = await GenerateCallback("ollama/test")(request())
+    assert result.usage.input_tokens == 12
+    assert result.usage.output_tokens == 4
+    assert result.usage.total_tokens == 16
+    assert result.stop_reason == "stop"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("level", ["off", "error", "warn", "info", "debug"])
+async def test_sdk_log_filter(level, caplog, capsys):
+    from modules.tools.browser_stagehand import RedactedStagehand
+
+    client = SimpleNamespace(_create_config=SimpleNamespace(logging=SimpleNamespace(level=level)))
+    notification = SimpleNamespace(
+        level=SimpleNamespace(value="info"), model_dump=lambda **kwargs: {"message": "diagnostic marker"}
+    )
+    with caplog.at_level("DEBUG"):
+        await RedactedStagehand._handle_stagehand_notification(client, notification)
+    assert ("diagnostic marker" in caplog.text) is (level in {"debug", "info"})
+    assert not capsys.readouterr().err
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["ollama", "openai", "google"])
+@pytest.mark.parametrize("usage", [True, False])
+async def test_provider_metadata_optional(monkeypatch, provider, usage):
+    import litellm
+    import ollama
+
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    if provider == "ollama":
+        response = ollama.ChatResponse(
+            message={"role": "assistant", "content": '{"ok":true}'}, done=True, done_reason="stop",
+            **({"prompt_eval_count": 8, "eval_count": 2} if usage else {}),
+        )
+        monkeypatch.setattr(
+            "modules.tools.browser_stagehand.ollama.AsyncClient",
+            lambda **kwargs: SimpleNamespace(chat=AsyncMock(return_value=response), close=AsyncMock()),
+        )
+    else:
+        response = litellm.ModelResponse(
+            choices=[{"message": {"role": "assistant", "content": '{"ok":true}'}, "finish_reason": "stop"}],
+            usage={"prompt_tokens": 8, "completion_tokens": 2, "total_tokens": 10} if usage else None,
+        )
+        if not usage:
+            response.usage = None
+        monkeypatch.setattr("modules.tools.browser_stagehand.litellm.acompletion", AsyncMock(return_value=response))
+    result = await GenerateCallback(f"{provider}/test")(request())
+    assert result.stop_reason == "stop"
+    assert (result.usage is not None) is usage
+    if usage:
+        assert result.usage.total_tokens == 10
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["storage", "stagehand", "browser", "playwright", "none"])
+async def test_close_always_releases_owned_resources(stage, tmp_path):
+    import asyncio
+    from unittest.mock import Mock
+
+    from modules.tools.browser_stagehand import BrowserSession, StagehandConfig
+
+    session = BrowserSession(StagehandConfig(modelName="ollama/test"))
+    failure = RuntimeError("cleanup failed")
+    session.context = SimpleNamespace(
+        remove_listener=Mock(), storage_state=AsyncMock(side_effect=failure if stage == "storage" else None)
+    )
+    session.state_path = str(tmp_path / "state.json")
+    session.har_path = str(tmp_path / "network.har")
+    session.har_tasks.add(asyncio.create_task(asyncio.sleep(0)))
+    session.stagehand = SimpleNamespace(close=AsyncMock(side_effect=failure if stage == "stagehand" else None))
+    session.browser = SimpleNamespace(close=AsyncMock(side_effect=failure if stage == "browser" else None))
+    session.playwright = SimpleNamespace(stop=AsyncMock(side_effect=failure if stage == "playwright" else None))
+    session.temporary_profile = SimpleNamespace(cleanup=Mock())
+    if stage == "none":
+        await session.close()
+    else:
+        with pytest.raises(RuntimeError, match="cleanup failed"):
+            await session.close()
+    session.browser.close.assert_awaited_once()
+    session.playwright.stop.assert_awaited_once()
+    session.temporary_profile.cleanup.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_har_get_without_body_or_output_path():
+    from modules.tools.browser_stagehand import BrowserSession, StagehandConfig
+
+    session = BrowserSession(StagehandConfig(modelName="ollama/test"))
+    req = SimpleNamespace(
+        method="GET", url="https://example.test/", post_data_buffer=None, failure="offline",
+        all_headers=AsyncMock(return_value={}), response=AsyncMock(return_value=None),
+    )
+    await session._capture_request(req)
+    assert "postData" not in session.har_entries[0]["request"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rpc_raises", [True, False])
+async def test_inference_timeout_identity_survives_rpc(rpc_raises):
+    from modules.tools.browser_stagehand import BrowserSession, StagehandConfig, StagehandOperationTimeout
+
+    session = BrowserSession(StagehandConfig(modelName="ollama/test"))
+    session.sdk_page = object()
+
+    async def operation(*args, **kwargs):
+        session.callback.inference_timed_out = True
+        if rpc_raises:
+            raise RuntimeError("remote callback failed")
+        return SimpleNamespace(data={"success": False})
+
+    session.stagehand = SimpleNamespace(act=operation)
+    with pytest.raises(StagehandOperationTimeout) as error:
+        await session.act("submit")
+    assert error.value.source == "inference"
+    assert session.callback.deadline is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", ['{"ok": true}', '{"ok": "invalid"}'])
+async def test_provider_usage_recorded_before_validation(monkeypatch, text):
+    from unittest.mock import Mock
+
+    import ollama
+
+    response = ollama.ChatResponse(
+        message={"role": "assistant", "content": text}, prompt_eval_count=12, eval_count=4,
+    )
+    monkeypatch.setattr(
+        "modules.tools.browser_stagehand.ollama.AsyncClient",
+        lambda **kw: SimpleNamespace(chat=AsyncMock(return_value=response), close=AsyncMock()),
+    )
+    sink = Mock()
+    callback = GenerateCallback("ollama/test", sink)
+    if "invalid" in text:
+        with pytest.raises(jsonschema.ValidationError):
+            await callback(request())
+    else:
+        await callback(request())
+    sink.assert_called_once()
+    assert sink.call_args.args[0]["input_tokens"] == 12
+    assert sink.call_args.args[0]["output_tokens"] == 4
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("counts", [{}, {"prompt_eval_count": 8}, {"eval_count": 3}])
+async def test_partial_provider_usage_and_broken_accounting_sink(monkeypatch, counts):
+    from unittest.mock import Mock
+
+    import ollama
+
+    response = ollama.ChatResponse(message={"role": "assistant", "content": '{"ok": true}'}, **counts)
+    monkeypatch.setattr(
+        "modules.tools.browser_stagehand.ollama.AsyncClient",
+        lambda **kw: SimpleNamespace(chat=AsyncMock(return_value=response), close=AsyncMock()),
+    )
+    sink = Mock()
+    await GenerateCallback("ollama/test", sink)(request())
+    assert sink.call_args.args[0]["input_tokens"] == counts.get("prompt_eval_count", 0)
+    assert sink.call_args.args[0]["output_tokens"] == counts.get("eval_count", 0)
+    sink.side_effect = RuntimeError("sensitive accounting error")
+    await GenerateCallback("ollama/test", sink)(request())
+
+
+@pytest.mark.asyncio
+async def test_litellm_usage_includes_cache_tokens(monkeypatch):
+    from unittest.mock import Mock
+
+    import litellm
+
+    response = litellm.ModelResponse(
+        choices=[{"message": {"role": "assistant", "content": '{"ok": true}'}}],
+        usage={"prompt_tokens": 20, "completion_tokens": 5, "total_tokens": 25,
+               "prompt_tokens_details": {"cached_tokens": 8}, "cache_creation_input_tokens": 2},
+    )
+    monkeypatch.setattr(litellm, "acompletion", AsyncMock(return_value=response))
+    sink = Mock()
+    await GenerateCallback("openai/browser", sink)(request())
+    assert sink.call_args.args[0]["cache_read_tokens"] == 8
+    assert sink.call_args.args[0]["cache_write_tokens"] == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [RuntimeError("provider failed"), TimeoutError("inference timeout")])
+async def test_provider_failure_has_no_estimated_usage(monkeypatch, error):
+    from unittest.mock import Mock
+
+    monkeypatch.setattr(
+        "modules.tools.browser_stagehand.ollama.AsyncClient",
+        lambda **kw: SimpleNamespace(chat=AsyncMock(side_effect=error), close=AsyncMock()),
+    )
+    sink = Mock()
+    with pytest.raises(type(error)):
+        await GenerateCallback("ollama/test", sink)(request())
+    sink.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_usage_for_structured_fallback_and_json_repair(monkeypatch):
+    from unittest.mock import Mock
+
+    import ollama
+
+    chat = AsyncMock(side_effect=[
+        RuntimeError("structured output format unsupported"),
+        ollama.ChatResponse(message={"role": "assistant", "content": '```json\n{"ok": true}\n```'},
+                            prompt_eval_count=7, eval_count=3),
+    ])
+    monkeypatch.setattr(
+        "modules.tools.browser_stagehand.ollama.AsyncClient",
+        lambda **kw: SimpleNamespace(chat=chat, close=AsyncMock()),
+    )
+    sink = Mock()
+    await GenerateCallback("ollama/test", sink)(request())
+    assert chat.await_count == 2
+    sink.assert_called_once()
+    assert sink.call_args.args[0]["input_tokens"] == 7
+
+
+def test_browser_usage_binding_replaced_and_reset(monkeypatch, tmp_path):
+    from unittest.mock import Mock
+
+    from modules.tools import browser
+    from modules.tools.browser_stagehand import BrowserSession
+
+    monkeypatch.setattr(browser, "_BROWSER", None)
+    browser.set_browser_usage_callback(Mock())
+    service = browser.initialize_browser("ollama", "test", str(tmp_path))
+    first, second = Mock(), Mock()
+    browser.set_browser_usage_callback(first)
+    session = BrowserSession(service.stagehand_config)
+    session.callback.usage_callback({"input_tokens": 1})
+    first.assert_called_once()
+    browser.set_browser_usage_callback(second)
+    session.callback.usage_callback({"input_tokens": 2})
+    second.assert_called_once()
+    # A recovered session receives the same operation callback.
+    BrowserSession(service.stagehand_config).callback.usage_callback({"input_tokens": 3})
+    assert second.call_count == 2
+    new_service = browser.initialize_browser("ollama", "test", str(tmp_path))
+    assert new_service.stagehand_config.usage_callback is None

@@ -654,6 +654,8 @@ class AgentEventHandler(PrintingCallbackHandler):
         # Track SDK metrics as authoritative source
         # THREAD SAFETY: Use the state lock to protect counters accessed by the metrics thread
         self._metrics_lock = self._state_lock
+        self._external_usage_ids: set[str] = set()
+        self._external_usage_totals: dict[tuple[str, str], _AgentUsageEntry] = {}
         self._sdk_input_tokens = 0
         self._sdk_output_tokens = 0
         # Cache token metrics for prompt caching (Bedrock/Anthropic)
@@ -1333,6 +1335,35 @@ class AgentEventHandler(PrintingCallbackHandler):
             "cost": float(usage.cost),
             "inference_time_ms": float(usage.inference_time_ms),
         }
+
+    def record_external_model_usage(self, usage: dict[str, Any]) -> None:
+        """Accumulate one provider response outside the agent model stream."""
+        with self._metrics_lock:
+            identity = str(usage["inference_id"])
+            if identity in self._external_usage_ids:
+                return
+            provider, model = str(usage["provider"]), str(usage["model"])
+            entry = self._external_usage_totals.setdefault((provider, model), _AgentUsageEntry())
+            inputs = max(0, int(usage.get("input_tokens") or 0))
+            outputs = max(0, int(usage.get("output_tokens") or 0))
+            reads = max(0, int(usage.get("cache_read_tokens") or 0))
+            writes = max(0, int(usage.get("cache_write_tokens") or 0))
+            cost = self._compute_cost_from_metrics(
+                inputs, outputs, reads, writes, provider_override=provider, model_id_override=model,
+            )
+            self._external_usage_ids.add(identity)
+            entry.input_tokens += inputs
+            entry.cache_read_tokens += reads
+            entry.cache_write_tokens += writes
+            entry.output_tokens += outputs
+            entry.inference_time_ms += float(usage.get("inference_time_ms") or 0)
+            entry.cost += cost
+            self.coordinator.update_usage(
+                f"external:{self.operation_id}:{provider}:{model}", _AgentUsageEntry(**vars(entry)),
+                provider_id=provider, model_id=model,
+            )
+            self.coordinator.record_model_call(provider, model)
+        self._emit_estimated_metrics(force=True)
 
     def _record_evaluation_usage(self, usage: dict[str, Any]) -> None:
         """Publish cumulative evaluation usage into the operation metrics total."""
@@ -3053,12 +3084,12 @@ class AgentEventHandler(PrintingCallbackHandler):
             return cost
 
         pricing_agent = agent or self._last_agent
-        if pricing_agent:
-            provider = get_provider_from_agent(pricing_agent)
-            model_id = get_model_id_from_agent(pricing_agent)
-        elif model_id_override:
+        if model_id_override:
             provider = provider_override
             model_id = model_id_override
+        elif pricing_agent:
+            provider = get_provider_from_agent(pricing_agent)
+            model_id = get_model_id_from_agent(pricing_agent)
         else:
             provider = self.provider_id
             model_id = self.model_id

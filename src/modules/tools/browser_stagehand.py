@@ -6,6 +6,7 @@ import logging
 import os
 import tempfile
 import time
+import uuid
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -49,6 +50,31 @@ def get_browser_llm_timeout(model: str) -> float | None:
     return timeout if timeout > 0 else None
 
 
+class StagehandOperationTimeout(TimeoutError):
+    """A Stagehand RPC ended without establishing whether browser work stopped."""
+
+    def __init__(self, source):
+        self.source = source
+        super().__init__(f"Stagehand {source} timeout; operation outcome is uncertain")
+
+
+class RedactedStagehand(Stagehand):
+    """Intercept v4 log notifications before the SDK writes raw data to stderr."""
+
+    async def _handle_stagehand_notification(self, notification):
+        level = notification.level.value
+        levels = {"debug": logging.DEBUG, "info": logging.INFO, "warn": logging.WARNING,
+                  "error": logging.ERROR, "off": logging.CRITICAL + 1}
+        if levels[level] < levels[self._create_config.logging.level]:
+            return
+        logger = logging.getLogger(__name__)
+        logger.log(
+            levels[level],
+            "Stagehand SDK %s",
+            json.dumps(_redacted_diagnostic(notification.model_dump(mode="json")), default=str),
+        )
+
+
 class BrowserDeadline:
     """Count only time outside provider inference, including across RPC callback tasks."""
 
@@ -76,12 +102,14 @@ class BrowserDeadline:
 class GenerateCallback:
     """Adapt existing provider configuration to Stagehand's structured protocol."""
 
-    def __init__(self, model: str):
+    def __init__(self, model: str, usage_callback=None):
+        self.usage_callback = usage_callback
         self.model = model
         self.unsupported = False
         self.deadline = None
         self.operation = "unknown"
         self.request_count = 0
+        self.inference_timed_out = False
 
     async def __call__(self, params: LLMGenerateInput) -> LLMStructuredGenerateResult:
         self.request_count += 1
@@ -125,7 +153,10 @@ class GenerateCallback:
             json.dumps(_redacted_diagnostic(messages), ensure_ascii=False, default=str),
         )
 
+        response_metadata = {}
+
         async def provider_generate(structured, attempt):
+            nonlocal response_metadata
             provider_started = time.perf_counter()
             try:
                 if self.model.startswith("ollama/"):
@@ -146,6 +177,13 @@ class GenerateCallback:
                     finally:
                         await client.close()
                     text = response.message.content
+                    response_metadata = {
+                        "stop_reason": response.done_reason,
+                        **({"usage": {"input_tokens": response.prompt_eval_count or 0,
+                                     "output_tokens": response.eval_count or 0,
+                                     "total_tokens": (response.prompt_eval_count or 0) + (response.eval_count or 0)}}
+                           if response.prompt_eval_count is not None or response.eval_count is not None else {}),
+                    } if isinstance(response, ollama.ChatResponse) else {}
                 else:
                     kwargs = (
                         {
@@ -177,6 +215,13 @@ class GenerateCallback:
                         **kwargs,
                     )
                     text = response.choices[0].message.content
+                    response_metadata = {
+                        "stop_reason": response.choices[0].finish_reason,
+                        **({"usage": {"input_tokens": response.usage.prompt_tokens or 0,
+                                     "output_tokens": response.usage.completion_tokens or 0,
+                                     "total_tokens": response.usage.total_tokens}}
+                           if response.usage else {}),
+                    } if isinstance(response, litellm.ModelResponse) else {}
             except Exception as error:
                 logger.warning(
                     "Stagehand LLM provider request failed request_id=%s operation=%s provider=%s model=%s "
@@ -205,6 +250,28 @@ class GenerateCallback:
                 len(text) if isinstance(text, str) else -1,
                 json.dumps(_redacted_diagnostic(text), ensure_ascii=False, default=str),
             )
+            if self.usage_callback is not None:
+                usage = response_metadata.get("usage", {})
+                try:
+                    cache_read = cache_write = 0
+                    if isinstance(response, litellm.ModelResponse) and response.usage:
+                        raw_usage = response.usage.model_dump()
+                        details = raw_usage.get("prompt_tokens_details") or {}
+                        cache_read = raw_usage.get("cache_read_input_tokens") or details.get("cached_tokens") or 0
+                        cache_write = (raw_usage.get("cache_creation_input_tokens")
+                                       or details.get("cache_creation_tokens") or 0)
+                    self.usage_callback({
+                        "inference_id": str(uuid.uuid4()),
+                        "provider": provider,
+                        "model": self.model.removeprefix("ollama/"),
+                        "input_tokens": usage.get("input_tokens") or 0,
+                        "output_tokens": usage.get("output_tokens") or 0,
+                        "cache_read_tokens": cache_read,
+                        "cache_write_tokens": cache_write,
+                        "inference_time_ms": (time.perf_counter() - provider_started) * 1000,
+                    })
+                except Exception:
+                    logger.warning("Stagehand usage accounting failed", exc_info=False)
             return text
 
         async def generate(structured, attempt):
@@ -274,6 +341,7 @@ class GenerateCallback:
                 "content": {"type": "text", "text": json.dumps(value)},
                 "output_format": "json_schema",
                 "structured_content": value,
+                **response_metadata,
             }
         )
         logger.info(
@@ -292,16 +360,25 @@ class GenerateCallback:
 
     @asynccontextmanager
     async def inference_deadline(self):
-        async with asyncio.timeout(get_browser_llm_timeout(self.model)):
-            if self.deadline is None:
-                yield
-            else:
-                async with self.deadline.inference():
+        timer = asyncio.timeout(get_browser_llm_timeout(self.model))
+        try:
+            async with timer:
+                if self.deadline is None:
                     yield
+                else:
+                    async with self.deadline.inference():
+                        yield
+        except TimeoutError:
+            if timer.expired():
+                self.inference_timed_out = True
+            raise
 
 
 class StagehandConfig(SimpleNamespace):
     """Internal browser configuration retained at the service boundary."""
+
+    def __init__(self, *, selfHeal=True, usage_callback=None, **kwargs):
+        super().__init__(selfHeal=selfHeal, usage_callback=usage_callback, **kwargs)
 
     @property
     def local_browser_launch_options(self):
@@ -319,7 +396,8 @@ class BrowserSession:
         self.stagehand = None
         self.state_path = None
         self.temporary_profile = None
-        self.callback = GenerateCallback(config.modelName)
+        self.callback = GenerateCallback(config.modelName, lambda usage: config.usage_callback(usage)
+                                         if config.usage_callback is not None else None)
         self.har_tasks = set()
         self.har_entries = []
         self.har_path = None
@@ -333,6 +411,7 @@ class BrowserSession:
                 "executable_path": self.playwright.chromium.executable_path,
                 "args": options["args"],
                 "user_data_dir": options.get("user_data_dir"),
+                "downloads_path": options.get("downloads_path"),
                 "ignore_https_errors": True,
                 **{f"proxy_{key}": value for key, value in options.get("proxy", {}).items()},
             }
@@ -350,7 +429,13 @@ class BrowserSession:
                 )
                 launch_options["user_data_dir"] = self.temporary_profile.name
                 self.browser = await local_browser.launch(**launch_options)
-            self.stagehand = await Stagehand.create(browser=self.browser, model=self.callback, logging={"level": "off"})
+            level = os.getenv("BROWSER_STAGEHAND_LOG_LEVEL", "") or "warn"
+            if level not in {"off", "error", "warn", "info", "debug"}:
+                raise ValueError("Invalid BROWSER_STAGEHAND_LOG_LEVEL")
+            self.stagehand = await RedactedStagehand.create(
+                browser=self.browser, model=self.callback,
+                self_heal=self.config.selfHeal, logging={"level": level},
+            )
             self.sdk_page = await self.browser.context.new_page()
             self.connection = await self.playwright.chromium.connect_over_cdp(self.browser.cdp_url)
             matches = []
@@ -381,6 +466,22 @@ class BrowserSession:
         except BaseException:
             await self.close()
             raise
+
+    async def select_page(self, page):
+        """Select the same Chromium target in Stagehand and Playwright."""
+        cdp = await self.context.new_cdp_session(page)
+        try:
+            target = (await cdp.send("Target.getTargetInfo"))["targetInfo"]["targetId"]
+        finally:
+            await cdp.detach()
+        matches = [item for item in await self.browser.context.pages() if item.page_id == target]
+        if len(matches) != 1:
+            raise RuntimeError("Cannot match new tab to a unique Stagehand target")
+        await self.browser.context.set_active_page(matches[0])
+        self.sdk_page = matches[0]
+        self.page = page
+        self.page.act = self.act
+        self.page.observe = self.observe
 
     def _record_request(self, request):
         task = asyncio.create_task(self._capture_request(request))
@@ -438,18 +539,30 @@ class BrowserSession:
     async def _operation(self, operation, instruction):
         timeout = float(os.getenv("BROWSER_DEFAULT_TIMEOUT", "") or "240000") / 1000
         deadline = BrowserDeadline(timeout)
+        self.callback.inference_timed_out = False
         self.callback.deadline = deadline
         self.callback.operation = getattr(operation, "__name__", "stagehand")
         try:
             # Omit the SDK's wall-clock timeout: Python owns the pausable deadline.
             async with deadline.timer:
-                return (await operation(instruction, page=self.sdk_page)).data
+                result = await operation(instruction, page=self.sdk_page)
+                if self.callback.inference_timed_out:
+                    raise StagehandOperationTimeout("inference")
+                return result.data
+        except Exception as error:
+            if self.callback.inference_timed_out or isinstance(error, TimeoutError):
+                source = "inference" if self.callback.inference_timed_out else "browser"
+                raise StagehandOperationTimeout(source) from error
+            raise
         finally:
             self.callback.deadline = None
             self.callback.operation = "unknown"
             deadline.closed = True
-            for task in deadline.inferences:
+            tasks = list(deadline.inferences)
+            for task in tasks:
                 task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
 
     async def close(self):
         try:
@@ -466,7 +579,8 @@ class BrowserSession:
             try:
                 try:
                     if self.stagehand:
-                        await self.stagehand.close()
+                        async with asyncio.timeout(5):
+                            await self.stagehand.close()
                 finally:
                     if self.browser:
                         await self.browser.close()

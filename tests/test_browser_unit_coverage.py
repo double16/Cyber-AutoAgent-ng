@@ -109,6 +109,7 @@ async def test_browser_action_waits_for_page_change_and_reports_result(monkeypat
     class FakeBrowser:
         def __init__(self):
             self.page = FakePage()
+            self.context = SimpleNamespace(pages=[])
             self.page_domain = "example.test"
 
         async def __aenter__(self):
@@ -230,6 +231,7 @@ async def test_browser_action_retries_once_when_failed_attempt_has_no_side_effec
     class FakeBrowser:
         def __init__(self):
             self.page = FakePage()
+            self.context = SimpleNamespace(pages=[])
             self.page_domain = "example.test"
 
         async def __aenter__(self):
@@ -295,6 +297,7 @@ async def test_browser_action_does_not_retry_after_form_event(monkeypatch):
     class FakeBrowser:
         def __init__(self):
             self.page = FakePage()
+            self.context = SimpleNamespace(pages=[])
             self.page_domain = "example.test"
 
         async def __aenter__(self):
@@ -362,6 +365,7 @@ async def test_browser_action_logs_secret_safe_form_state_change(monkeypatch, ca
     class FakeBrowser:
         def __init__(self):
             self.page = FakePage()
+            self.context = SimpleNamespace(pages=[])
             self.page_domain = "example.test"
 
         async def __aenter__(self):
@@ -433,6 +437,7 @@ async def test_browser_action_warns_when_input_does_not_change_form_state(monkey
     class FakeBrowser:
         def __init__(self):
             self.page = FakePage()
+            self.context = SimpleNamespace(pages=[])
             self.page_domain = "example.test"
 
         async def __aenter__(self):
@@ -505,6 +510,7 @@ async def test_browser_action_raises_when_stagehand_reports_failure(monkeypatch,
     class FakeBrowser:
         def __init__(self):
             self.page = FakePage()
+            self.context = SimpleNamespace(pages=[])
             self.page_domain = "example.test"
 
         async def __aenter__(self):
@@ -571,6 +577,7 @@ async def test_browser_action_diagnostics_failure_does_not_fail_action(monkeypat
     class FakeBrowser:
         def __init__(self):
             self.page = FakePage()
+            self.context = SimpleNamespace(pages=[])
             self.page_domain = "example.test"
 
         async def __aenter__(self):
@@ -1024,6 +1031,8 @@ async def test_browser_ensure_init_configures_stagehand_and_registers_events(tmp
     )
     service = mod.BrowserService.__new__(mod.BrowserService)
     service._initialized = False
+    service._bound_page = None
+    service._page_listeners = []
     service.stagehand = stagehand
     service.default_timeout = 50.0
     service.artifacts_dir = str(tmp_path)
@@ -1506,3 +1515,174 @@ def test_renderer_crash_invalidates_service():
     assert "Page crashed" in _BROWSER_RETRIABLE_ERRORS
     assert "Target crashed" in _BROWSER_RETRIABLE_ERRORS
     assert "unrelated failure" not in _BROWSER_RETRIABLE_ERRORS
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recovery_fails", [False, True])
+@pytest.mark.parametrize("valid_url", [False, True])
+async def test_action_timeout_recovers_without_replay(monkeypatch, recovery_fails, valid_url):
+    from contextlib import asynccontextmanager
+
+    from modules.tools import browser as mod
+
+    page = SimpleNamespace(
+        url="https://example.test/form" if valid_url else "about:blank",
+        act=AsyncMock(side_effect=TimeoutError()),
+        goto=AsyncMock(side_effect=RuntimeError("navigation failed") if recovery_fails else None),
+    )
+    browser = SimpleNamespace(
+        page=page, page_domain="example.test", context=SimpleNamespace(pages=[]),
+        reset=AsyncMock(), ensure_init=AsyncMock(), _crashed=False,
+    )
+
+    @asynccontextmanager
+    async def capture(**kwargs):
+        yield SimpleNamespace(requests=[])
+
+    @asynccontextmanager
+    async def get_browser():
+        yield browser
+
+    async def run(function):
+        return await function()
+
+    browser.interaction_context_capture = capture
+    browser.run_in_browser_loop = run
+    monkeypatch.setattr(mod, "get_browser", get_browser)
+    monkeypatch.setattr(mod, "_safe_form_control_snapshot", AsyncMock(return_value=[]))
+    monkeypatch.setattr(mod, "_start_form_action_event_capture", AsyncMock(return_value=False))
+    with pytest.raises(RuntimeError, match="outcome uncertain"):
+        await mod.browser_perform_action("Submit form")
+    page.act.assert_awaited_once()
+    browser.reset.assert_awaited_once_with(strict=True)
+    if valid_url:
+        page.goto.assert_awaited_once_with("https://example.test/form")
+    else:
+        page.goto.assert_not_awaited()
+    assert browser._crashed is (recovery_fails or not valid_url)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tabs", [0, 1, 2])
+@pytest.mark.parametrize("selection_fails", [False, True])
+async def test_action_tab_policy_never_replays_completed_action(monkeypatch, tabs, selection_fails):
+    from unittest.mock import Mock
+
+    page = Mock()
+    page.url = "https://example.test/start"
+    page.wait_for_load_state = AsyncMock()
+    page.observe = AsyncMock(return_value=[])
+    new_pages = [Mock() for _ in range(tabs)]
+    for item in new_pages:
+        item.url = "https://example.test/new"
+        item.is_closed.return_value = False
+        item.wait_for_load_state = AsyncMock()
+        item.observe = AsyncMock(return_value=[])
+    context = SimpleNamespace(pages=[page])
+    browser = SimpleNamespace(
+        page=page, context=context, page_domain="example.test", _bind_page=Mock(),
+    )
+
+    async def act(instruction):
+        context.pages.extend(new_pages)
+        return {"success": True}
+
+    async def select(selected):
+        if selection_fails:
+            raise RuntimeError("target match failed")
+        browser.page = selected
+
+    page.act = AsyncMock(side_effect=act)
+    browser.stagehand = SimpleNamespace(select_page=AsyncMock(side_effect=select))
+
+    @asynccontextmanager
+    async def capture(**kwargs):
+        yield SimpleNamespace(
+            requests=[], logs=[], dialogs=[], downloads=[], summarize=AsyncMock(return_value="summary")
+        )
+
+    @asynccontextmanager
+    async def get_browser():
+        yield browser
+
+    async def run(function):
+        return await function()
+
+    browser.run_in_browser_loop = run
+    browser.interaction_context_capture = capture
+    monkeypatch.setattr(mod, "get_browser", get_browser)
+    monkeypatch.setattr(mod, "_safe_form_control_snapshot", AsyncMock(return_value=[]))
+    monkeypatch.setattr(mod, "_start_form_action_event_capture", AsyncMock(return_value=False))
+    if tabs == 2 or (tabs == 1 and selection_fails):
+        with pytest.raises(RuntimeError, match="Multiple new tabs|target match failed"):
+            await mod.browser_perform_action("Click link")
+    else:
+        await mod.browser_perform_action("Click link")
+    page.act.assert_awaited_once()
+    assert browser.page is (new_pages[0] if tabs == 1 and not selection_fails else page)
+    assert browser._bind_page.call_count == (1 if tabs == 1 and not selection_fails else 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("old_closed", [False, True])
+async def test_page_binding_removes_only_owned_listeners(old_closed):
+    from unittest.mock import Mock
+
+    service = mod.BrowserService.__new__(mod.BrowserService)
+    old = Mock()
+    old.is_closed.return_value = old_closed
+    callback = Mock()
+    service._bound_page = old
+    service._page_listeners = [("request", callback)]
+    service.stagehand = SimpleNamespace(page=Mock(), context=Mock())
+    service.default_timeout = 100
+    service._bind_page()
+    if old_closed:
+        old.remove_listener.assert_not_called()
+    else:
+        old.remove_listener.assert_called_once_with("request", callback)
+    assert service._bound_page is service.page
+    first_callbacks = list(service._page_listeners)
+    service.page.is_closed.return_value = False
+    service._bind_page()
+    assert service.page.remove_listener.call_count == len(first_callbacks)
+    assert len(service._page_listeners) == len(first_callbacks)
+
+
+@pytest.mark.asyncio
+async def test_strict_reset_propagates_teardown_failure():
+    service = mod.BrowserService.__new__(mod.BrowserService)
+    service._initialized = True
+    service.stagehand = SimpleNamespace(close=AsyncMock(side_effect=RuntimeError("close failed")))
+    service.run_in_browser_loop = lambda function: function()
+    with pytest.raises(RuntimeError, match="close failed"):
+        await service.reset(strict=True)
+    assert service._initialized is True
+
+
+@pytest.mark.asyncio
+async def test_tab_discovery_ignores_closed_popup_and_observes_delayed_target():
+    from unittest.mock import Mock
+
+    original, closed, delayed = Mock(), Mock(), Mock()
+    closed.is_closed.return_value = True
+    delayed.is_closed.return_value = False
+    context = SimpleNamespace(pages=[original, closed])
+
+    async def publish():
+        await asyncio.sleep(0)
+        context.pages.append(delayed)
+
+    task = asyncio.create_task(publish())
+    assert await mod._new_action_pages(context, {original}) == [delayed]
+    await task
+
+
+def test_runtime_action_contract_explains_uncertain_recovery_and_tab_policy():
+    spec = mod.browser_perform_action.tool_spec
+    assert "one atomic action" in spec["description"]
+    assert "without replaying the action" in spec["description"]
+    assert "multiple new tabs are ambiguous" in spec["description"]
+    schema = spec["inputSchema"]["json"]
+    assert schema["properties"]["action"]["type"] == "string"
+    assert schema["properties"]["wait_for_page_change"]["type"] == "boolean"

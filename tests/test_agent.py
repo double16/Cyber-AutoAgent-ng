@@ -1107,10 +1107,14 @@ def test_create_agent_runtime_resources_builds_integrated_runtime_with_module_fa
     import modules.handlers.react.agent_event_handler as event_handler_module
     import modules.handlers.react.hooks as hooks_module
 
+    FakeCallback.record_external_model_usage = Mock()
+    browser_usage_binding = Mock()
+    monkeypatch.setattr("modules.tools.browser.set_browser_usage_callback", browser_usage_binding)
     monkeypatch.setattr(event_handler_module, "AgentEventHandler", FakeCallback)
     monkeypatch.setattr(hooks_module, "ReactHooks", FakeHooks)
 
     runtime = cyber_agent_module.create_agent_runtime_resources("example.test", "assess", config)
+    browser_usage_binding.assert_called_once_with(runtime.callback_handler.record_external_model_usage)
 
     assert runtime.operation_id == "OP_INTEGRATED"
     assert runtime.provider_capture_directory == tmp_path / "diagnostics" / "provider_responses"
@@ -1232,10 +1236,14 @@ def test_create_agent_runtime_resources_handles_degraded_integrations(monkeypatc
     import modules.handlers.react.agent_event_handler as event_handler_module
     import modules.handlers.react.hooks as hooks_module
 
+    FakeCallback.record_external_model_usage = Mock()
+    browser_usage_binding = Mock()
+    monkeypatch.setattr("modules.tools.browser.set_browser_usage_callback", browser_usage_binding)
     monkeypatch.setattr(event_handler_module, "AgentEventHandler", FakeCallback)
     monkeypatch.setattr(hooks_module, "ReactHooks", FakeHooks)
 
     runtime = cyber_agent_module.create_agent_runtime_resources("example.test", "assess", config)
+    browser_usage_binding.assert_called_once_with(runtime.callback_handler.record_external_model_usage)
 
     assert runtime.config.model_id == "chosen-model"
     assert runtime.config.region_name == "explicit-region"
