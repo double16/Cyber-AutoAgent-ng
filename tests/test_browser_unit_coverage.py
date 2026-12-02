@@ -107,6 +107,7 @@ async def test_browser_action_waits_for_page_change_and_reports_result(monkeypat
             return None
 
     class FakeBrowser:
+        stagehand = None
         def __init__(self):
             self.page = FakePage()
             self.context = SimpleNamespace(pages=[])
@@ -229,6 +230,7 @@ async def test_browser_action_retries_once_when_failed_attempt_has_no_side_effec
             return None
 
     class FakeBrowser:
+        stagehand = None
         def __init__(self):
             self.page = FakePage()
             self.context = SimpleNamespace(pages=[])
@@ -295,6 +297,7 @@ async def test_browser_action_does_not_retry_after_form_event(monkeypatch):
             return None
 
     class FakeBrowser:
+        stagehand = None
         def __init__(self):
             self.page = FakePage()
             self.context = SimpleNamespace(pages=[])
@@ -363,6 +366,7 @@ async def test_browser_action_logs_secret_safe_form_state_change(monkeypatch, ca
             return None
 
     class FakeBrowser:
+        stagehand = None
         def __init__(self):
             self.page = FakePage()
             self.context = SimpleNamespace(pages=[])
@@ -435,6 +439,7 @@ async def test_browser_action_warns_when_input_does_not_change_form_state(monkey
             return None
 
     class FakeBrowser:
+        stagehand = None
         def __init__(self):
             self.page = FakePage()
             self.context = SimpleNamespace(pages=[])
@@ -508,6 +513,7 @@ async def test_browser_action_raises_when_stagehand_reports_failure(monkeypatch,
             return None
 
     class FakeBrowser:
+        stagehand = None
         def __init__(self):
             self.page = FakePage()
             self.context = SimpleNamespace(pages=[])
@@ -575,6 +581,7 @@ async def test_browser_action_diagnostics_failure_does_not_fail_action(monkeypat
             raise RuntimeError("diagnostics unavailable")
 
     class FakeBrowser:
+        stagehand = None
         def __init__(self):
             self.page = FakePage()
             self.context = SimpleNamespace(pages=[])
@@ -641,6 +648,7 @@ async def test_browser_observation_timeout_returns_safe_dom_fallback(monkeypatch
             return None
 
     class FakeBrowser:
+        stagehand = None
         page = FakePage()
 
         async def __aenter__(self):
@@ -763,6 +771,7 @@ async def test_browser_tool_wrappers_use_fake_browser(monkeypatch, tmp_path):
                 artifact.write(b"png")
 
     class FakeBrowser:
+        stagehand = None
         def __init__(self):
             self.context = FakeBrowserContext()
             self.page = FakePage()
@@ -810,6 +819,7 @@ async def test_browser_take_screenshot_reports_missing_artifact_without_returnin
             return None
 
     class FakeBrowser:
+        stagehand = None
         artifacts_dir = str(tmp_path)
         page = MissingArtifactPage()
 
@@ -1112,9 +1122,10 @@ async def test_reset_authentication_browser_session_clears_state_without_closing
     assert browser.page.navigations == ["about:blank"]
 
 
+@pytest.mark.parametrize("status", [200, 301, 302, 303, 304, 307, 308])
 @pytest.mark.parametrize("body_result", ["success", "empty", "timeout", "missing", "protocol", "unexpected"])
 @pytest.mark.asyncio
-async def test_simplify_requests_for_llm_writes_har_and_network_summary(tmp_path, caplog, body_result):
+async def test_simplify_requests_for_llm_writes_har_and_network_summary(tmp_path, caplog, body_result, status):
     service = mod.BrowserService.__new__(mod.BrowserService)
     service.artifacts_dir = str(tmp_path)
     service.stagehand = SimpleNamespace(
@@ -1127,7 +1138,7 @@ async def test_simplify_requests_for_llm_writes_har_and_network_summary(tmp_path
     )
 
     class FakeResponse:
-        status = 302
+        status = 200
         status_text = "Found"
 
         async def all_headers(self):
@@ -1147,6 +1158,8 @@ async def test_simplify_requests_for_llm_writes_har_and_network_summary(tmp_path
             if body_result == "unexpected":
                 raise RuntimeError("unexpected body failure")
             return b"" if body_result == "empty" else b"<html>redirect</html>"
+
+    FakeResponse.status = status
 
     class FakeRequest:
         method = "POST"
@@ -1178,6 +1191,7 @@ async def test_simplify_requests_for_llm_writes_har_and_network_summary(tmp_path
     class HealthyRequest(FakeRequest):
         async def response(self):
             response = FakeResponse()
+            response.status = 200
             response.body = AsyncMock(return_value=b"second response")
             return response
 
@@ -1186,7 +1200,7 @@ async def test_simplify_requests_for_llm_writes_har_and_network_summary(tmp_path
 
     assert "network_calls[2]" in summary
     assert "`POST` `https://example.com/login?next=%2Fadmin`" in summary
-    assert "Status Code: `302`" in summary
+    assert f"Status Code: `{status}`" in summary
     har_files = list(tmp_path.glob("network_calls_*.har"))
     assert har_files
     har = json.loads(har_files[0].read_text())
@@ -1198,18 +1212,21 @@ async def test_simplify_requests_for_llm_writes_har_and_network_summary(tmp_path
     expected = "available" if body_result in {"success", "empty"} else (
         "timeout" if body_result == "timeout" else "unavailable"
     )
+    if status in {301, 302, 303, 307, 308}:
+        expected = "redirect"
     assert entry["response"]["_body_capture_status"] == expected
     assert f"Body Capture: `{expected}`" in summary
     assert 'har-entry-index="0"' in summary and 'har-entry-index="1"' in summary
     assert len(har["log"]["entries"]) == 2
     assert entry["response"]["bodySize"] == (
-        len(b"<html>redirect</html>") if body_result == "success" else 0 if body_result == "empty" else -1
+        len(b"<html>redirect</html>") if expected == "available" and body_result == "success"
+        else 0 if expected == "available" else -1
     )
     assert ("content" in entry["response"]) is (expected == "available")
     assert har["log"]["entries"][1]["response"]["_body_capture_status"] == "available"
     assert har["log"]["entries"][1]["response"]["bodySize"] == len(b"second response")
     errors = [record for record in caplog.records if record.levelname == "ERROR"]
-    assert bool(errors) is (body_result in {"protocol", "unexpected"})
+    assert bool(errors) is (expected != "redirect" and body_result in {"protocol", "unexpected"})
 
 
 @pytest.mark.asyncio

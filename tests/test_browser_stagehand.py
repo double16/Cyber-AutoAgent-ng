@@ -807,3 +807,90 @@ def test_browser_usage_binding_replaced_and_reset(monkeypatch, tmp_path):
     assert second.call_count == 2
     new_service = browser.initialize_browser("ollama", "test", str(tmp_path))
     assert new_service.stagehand_config.usage_callback is None
+
+def test_redirect_status_policy():
+    from modules.tools.browser_stagehand import REDIRECT_STATUSES
+
+    assert {301, 302, 303, 307, 308} == REDIRECT_STATUSES
+    assert 304 not in REDIRECT_STATUSES
+    assert 200 not in REDIRECT_STATUSES
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [200, 301, 302, 303, 304, 307, 308])
+async def test_redirect_capture_skips_body(tmp_path, status):
+    from modules.tools.browser_stagehand import BrowserSession, StagehandConfig
+
+    session = BrowserSession(StagehandConfig(modelName="ollama/test"))
+    session.har_path = str(tmp_path / "network.har")
+    response = SimpleNamespace(
+        status=status, status_text="status",
+        all_headers=AsyncMock(return_value={"location": "/next", "set-cookie": "id=test"}),
+        body=AsyncMock(return_value=b"body"),
+    )
+    req = SimpleNamespace(
+        method="GET", url="https://example.test/", post_data_buffer=None,
+        all_headers=AsyncMock(return_value={}), response=AsyncMock(return_value=response),
+    )
+    await session._capture_request(req)
+    entry = session.har_entries[0]["response"]
+    assert entry["status"] == status
+    assert entry["redirectURL"] == "/next"
+    if status in {301, 302, 303, 307, 308}:
+        response.body.assert_not_awaited()
+        assert entry["_body_capture_status"] == "redirect"
+        assert entry["bodySize"] == -1
+        assert "content" not in entry
+    else:
+        response.body.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["act", "observe"])
+@pytest.mark.parametrize("selection", [None, {"elementId": "2-1", "description": "Sign in password=SELECTION_SENTINEL", "method": "click"}])
+async def test_action_selection_instructions_and_diagnostics(monkeypatch, operation, selection):
+    import json
+
+    chat = AsyncMock(return_value=SimpleNamespace(
+        message=SimpleNamespace(content=json.dumps({"action": selection})),
+    ))
+    monkeypatch.setattr(
+        "modules.tools.browser_stagehand.ollama.AsyncClient",
+        lambda **kw: SimpleNamespace(chat=chat, close=AsyncMock()),
+    )
+    data = request().model_dump(mode="json", by_alias=True)
+    data["response_format"]["schema"] = {"type": "object"}
+    params = LLMStructuredGenerateParams.model_validate(data)
+    callback = GenerateCallback("ollama/test")
+    callback.operation = operation
+    await callback(params)
+    prompt = str(chat.call_args.kwargs["messages"])
+    assert ("Never substitute a similar control" in prompt) is (operation == "act")
+    if operation == "act":
+        assert callback.action_selections[-1]["selection_null"] is (selection is None)
+        assert "arguments" not in callback.action_selections[-1]
+        assert "SELECTION_SENTINEL" not in str(callback.action_selections)
+    else:
+        assert callback.action_selections == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sdk_failure", [False, True])
+async def test_null_selection_is_no_actionable_element_and_resets(sdk_failure):
+    from modules.tools.browser_stagehand import BrowserSession, StagehandConfig
+
+    session = BrowserSession(StagehandConfig(modelName="ollama/test"))
+    session.sdk_page = object()
+    session.callback.action_selections = [{"selection_null": False, "request_id": "stale"}]
+
+    async def act(instruction, page):
+        assert session.callback.action_selections == []
+        session.callback.action_selections.append({"selection_null": True})
+        if sdk_failure:
+            raise RuntimeError("SDK failed after null selection")
+        return SimpleNamespace(data=SimpleNamespace(success=True))
+
+    with pytest.raises(RuntimeError, match="No observe results"):
+        await session._operation(act, "Click the absent control")
+    assert session.callback.operation == "unknown"
+    assert session.callback.deadline is None

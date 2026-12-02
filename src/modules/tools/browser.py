@@ -37,8 +37,8 @@ from strands import tool
 from tldextract import tldextract
 
 from modules import __version__
+from modules.tools.browser_stagehand import REDIRECT_STATUSES, StagehandConfig
 from modules.tools.browser_stagehand import BrowserSession as Stagehand
-from modules.tools.browser_stagehand import StagehandConfig
 
 StagehandPage = Page
 StagehandContext = BrowserContext
@@ -1129,12 +1129,15 @@ class BrowserService(EventEmitter):
 
                     har_entry_response["_body_capture_status"] = "unavailable"
                     try:
-                        async with asyncio.timeout(60):
-                            content = await response.body()
-                        har_entry_response["bodySize"] = len(content)
-                        content_type = all_response_headers.get("content-type", "")
-                        har_entry_response["content"] = form_har_body(content_type, content)
-                        har_entry_response["_body_capture_status"] = "available"
+                        if response.status in REDIRECT_STATUSES:
+                            har_entry_response["_body_capture_status"] = "redirect"
+                        else:
+                            async with asyncio.timeout(60):
+                                content = await response.body()
+                            har_entry_response["bodySize"] = len(content)
+                            content_type = all_response_headers.get("content-type", "")
+                            har_entry_response["content"] = form_har_body(content_type, content)
+                            har_entry_response["_body_capture_status"] = "available"
                     except builtins.TimeoutError:
                         har_entry_response["_body_capture_status"] = "timeout"
                     except PlaywrightError as error:
@@ -1955,6 +1958,8 @@ async def browser_perform_action(
 
     Constraints:
         - Exactly one atomic action per call.
+        - Inspect the current page before requesting a control from another page.
+        - Execution success does not prove workflow success; verify the resulting state.
         - A timeout leaves the action outcome uncertain. Automatic recovery reopens
           the last URL without replaying the action; inspect state before retrying.
         - One new tab becomes the working page; multiple new tabs are ambiguous.
@@ -2001,6 +2006,7 @@ async def browser_perform_action(
             ) as interaction_context:
                 before_content = await browser.page.content() if wait_for_page_change else ""
                 attempt_diagnostics = []
+                action_selections = []
                 normalized_action_result: _NormalizedActionResult | None = None
                 for attempt_number in range(1, 3):
                     before_controls = await _safe_form_control_snapshot(browser.page)
@@ -2064,6 +2070,8 @@ async def browser_perform_action(
                             if event_capture_started
                             else []
                         )
+                    if isinstance(browser.stagehand, Stagehand):
+                        action_selections.extend(browser.stagehand.callback.action_selections)
                     control_changes = _form_control_change_summary(before_controls, after_controls)
                     normalized_action_result = _normalize_action_result(act_result)
                     if action_error is not None:
@@ -2094,6 +2102,8 @@ async def browser_perform_action(
                     **normalized_action_result.diagnostic(),
                     "attempt_count": len(attempt_diagnostics),
                     "attempts": attempt_diagnostics,
+                    "action_selections": action_selections,
+
                     "form_controls": control_changes,
                     "form_event_count": len(action_events),
                     "form_events": action_events,

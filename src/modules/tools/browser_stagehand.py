@@ -9,6 +9,7 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from http.cookies import SimpleCookie
 from types import SimpleNamespace
 
 import jsonschema
@@ -99,6 +100,9 @@ class BrowserDeadline:
                 self.timer.reschedule(asyncio.get_running_loop().time() + self.remaining)
 
 
+REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+
+
 class GenerateCallback:
     """Adapt existing provider configuration to Stagehand's structured protocol."""
 
@@ -109,6 +113,7 @@ class GenerateCallback:
         self.deadline = None
         self.operation = "unknown"
         self.request_count = 0
+        self.action_selections = []
         self.inference_timed_out = False
 
     async def __call__(self, params: LLMGenerateInput) -> LLMStructuredGenerateResult:
@@ -143,6 +148,12 @@ class GenerateCallback:
                 raise ValueError("Browser callback requires text messages")
             messages.append({"role": message.role, "content": "\n".join(block.text for block in blocks)})
         messages.insert(0, {"role": "system", "content": f"Return JSON matching this schema: {json.dumps(schema)}"})
+        if self.operation == "act":
+            messages.insert(1, {"role": "system", "content": (
+                "Preserve distinguishing qualifiers in the requested control. "
+                "Never substitute a similar control. If the requested control is absent from the "
+                "current accessibility tree, return action: null. Do not navigate or guess."
+            )})
         temperature = request.temperature if request.temperature is not None else 0
         logger.info(
             "Stagehand LLM prompt request_id=%s operation=%s provider=%s model=%s messages=%s",
@@ -335,6 +346,14 @@ class GenerateCallback:
                 json.dumps(_redacted_diagnostic(value), ensure_ascii=False, default=str),
             )
             raise
+        if self.operation == "act":
+            selected = value.get("action")
+            self.action_selections.append(_redacted_diagnostic({
+                "request_id": request_id,
+                "selection_null": selected is None,
+                **({key: selected.get(key) for key in ("elementId", "description", "method")}
+                   if isinstance(selected, dict) else {}),
+            }))
         result = LLMStructuredGenerateResult.model_validate(
             {
                 "role": "assistant",
@@ -513,6 +532,18 @@ class BrowserSession:
                     headers = await response.all_headers()
                     entry["response"].update(status=response.status, statusText=response.status_text)
                     entry["response"]["headers"] = [{"name": key, "value": value} for key, value in headers.items()]
+                    entry["response"]["redirectURL"] = headers.get("location", "")
+                    cookies = SimpleCookie()
+                    cookies.load(headers.get("set-cookie", ""))
+                    entry["response"]["cookies"] = [
+                        {"name": name, "value": cookie.value} for name, cookie in cookies.items()
+                    ]
+                    if response.status in REDIRECT_STATUSES:
+                        entry["response"].pop("content", None)
+                        entry["response"]["_body_capture_status"] = "redirect"
+                        self.har_entries.append(entry)
+                        self._flush_har()
+                        return
                     body = await response.body()
                     entry["response"]["content"] = {
                         **form_har_body(headers.get("content-type", ""), body), "size": len(body)
@@ -539,6 +570,7 @@ class BrowserSession:
     async def _operation(self, operation, instruction):
         timeout = float(os.getenv("BROWSER_DEFAULT_TIMEOUT", "") or "240000") / 1000
         deadline = BrowserDeadline(timeout)
+        self.callback.action_selections = []
         self.callback.inference_timed_out = False
         self.callback.deadline = deadline
         self.callback.operation = getattr(operation, "__name__", "stagehand")
@@ -548,8 +580,12 @@ class BrowserSession:
                 result = await operation(instruction, page=self.sdk_page)
                 if self.callback.inference_timed_out:
                     raise StagehandOperationTimeout("inference")
+                if self.callback.action_selections and self.callback.action_selections[-1]["selection_null"]:
+                    raise RuntimeError("No observe results: no matching action element")
                 return result.data
         except Exception as error:
+            if self.callback.action_selections and self.callback.action_selections[-1]["selection_null"]:
+                raise RuntimeError("No observe results: no matching action element") from error
             if self.callback.inference_timed_out or isinstance(error, TimeoutError):
                 source = "inference" if self.callback.inference_timed_out else "browser"
                 raise StagehandOperationTimeout(source) from error
