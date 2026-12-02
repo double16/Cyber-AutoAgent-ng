@@ -51,6 +51,8 @@ _BROWSER_RETRIABLE_ERRORS = (
     "Most likely because of a navigation",
     "browser has been closed",
     "Target closed",
+    "Page crashed",
+    "Target crashed",
 )
 _PAGE_CHANGE_POLL_INTERVAL_SECONDS = 0.25
 _MAX_PAGE_CHANGE_TIMEOUT_SECONDS = 60
@@ -549,6 +551,7 @@ class BrowserService(EventEmitter):
             "args": [
                 "--disable-blink-features=AutomationControlled",
                 "--disable-smooth-scrolling",
+                "--disable-dev-shm-usage",
                 "--ignore-certificate-errors",
             ],
             "ignoreHTTPSErrors": True,
@@ -562,6 +565,10 @@ class BrowserService(EventEmitter):
             launch_options["extra_http_headers"] = extra_http_headers
 
         if self.artifacts_dir:
+            launch_options["args"].extend([
+                "--enable-logging",
+                f"--log-file={os.path.join(self.artifacts_dir, 'browser-chromium.log')}",
+            ])
             launch_options["downloads_path"] = os.path.join(
                 self.artifacts_dir, "browser_downloads"
             )
@@ -630,6 +637,9 @@ class BrowserService(EventEmitter):
             depth = _BROWSER_OP_DEPTH.get()
             token = _BROWSER_OP_DEPTH.set(depth + 1)
             try:
+                if getattr(self, "_crashed", False) and coro_factory.__name__ not in ("_inner_close", "_inner"):
+                    raise RuntimeError("Browser renderer crashed; navigate again before interacting. "
+                                       "Any interrupted action has an uncertain outcome and was not replayed.")
                 logger.debug("[BROWSER] begin coroutine %s", coro_factory.__qualname__)
                 return await coro_factory()
             finally:
@@ -664,7 +674,12 @@ class BrowserService(EventEmitter):
                         self._active_ops_violations,
                     )
                 try:
-                    return await _run_with_depth()
+                    try:
+                        return await _run_with_depth()
+                    except Exception as error:
+                        if any(marker in str(error) for marker in ("Page crashed", "Target crashed")):
+                            self._mark_crashed()
+                        raise
                 finally:
                     logger.debug(
                         "[BROWSER] released op_lock (depth=%d) %s",
@@ -746,6 +761,7 @@ class BrowserService(EventEmitter):
             logger.info("Initializing browser")
             await self.stagehand.init()
             self._initialized = True
+            self.page.on("crash", self._mark_crashed)
 
             self.context.set_default_timeout(self.default_timeout)
             self.context.set_default_navigation_timeout(self.default_timeout)
@@ -800,16 +816,23 @@ class BrowserService(EventEmitter):
 
         await self.run_in_browser_loop(_inner)
 
+    def _mark_crashed(self, *_):
+        """Invalidate the renderer without replaying an interrupted action."""
+        self._crashed = True
+        logger.error("Browser renderer crashed; explicit navigation is required for recovery")
+
     async def reset(self):
         """Reset the Stagehand session if the browser context becomes invalid."""
 
         async def _inner_close():
             if self._initialized:
                 try:
-                    await self.stagehand.close()
+                    async with asyncio.timeout(10):
+                        await self.stagehand.close()
                 except Exception as exc:
                     logger.warning("Browser reset encountered error while closing: %s", exc)
                 self._initialized = False
+                self._crashed = False
 
         await self.run_in_browser_loop(_inner_close)
 
@@ -1650,6 +1673,10 @@ async def browser_goto_url(url: str):
                 return f"{banner}\n{toon}"
 
             return await browser.run_in_browser_loop(_impl)
+
+        if getattr(browser, "_crashed", False):
+            await browser.reset()
+            await browser.ensure_init()
 
         async def _perform_navigation():
             async def _impl() -> str:

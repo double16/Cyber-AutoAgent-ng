@@ -21,6 +21,7 @@
 
 ### Fixes
 
+- Include Chromium process logs in the forensics skill's browser failure investigation playbook.
 - Record controller-owned execution receipts for authenticated HTTP requests so successful,
   subject-matched requests with valid task-local artifacts can satisfy execution requirements.
 - Migrate built-in tools to the current Strands SDK, preserving HTTP execution receipts in

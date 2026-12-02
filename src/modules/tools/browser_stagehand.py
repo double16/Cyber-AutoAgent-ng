@@ -5,7 +5,9 @@ import json
 import logging
 import os
 import tempfile
+import time
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import jsonschema
@@ -23,6 +25,17 @@ from stagehand import (
 from modules.config.providers.ollama_config import get_ollama_timeout
 from modules.config.system.env_reader import EnvironmentReader
 from modules.utils.json_repair import repair_json_text
+from modules.utils.redaction import redact, redact_text
+
+
+def _redacted_diagnostic(value):
+    """Redact structured secrets and sensitive text before it reaches the operation log."""
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError:
+            return redact_text(value)
+    return redact(value)
 
 
 def get_browser_llm_timeout(model: str) -> float | None:
@@ -67,10 +80,29 @@ class GenerateCallback:
         self.model = model
         self.unsupported = False
         self.deadline = None
+        self.operation = "unknown"
+        self.request_count = 0
 
     async def __call__(self, params: LLMGenerateInput) -> LLMStructuredGenerateResult:
+        self.request_count += 1
+        request_id = self.request_count
+        started = time.perf_counter()
+        provider = "ollama" if self.model.startswith("ollama/") else "litellm"
+        logger = logging.getLogger(__name__)
+        logger.info(
+            "Stagehand LLM request started request_id=%s operation=%s provider=%s model=%s",
+            request_id,
+            self.operation,
+            provider,
+            self.model.removeprefix("ollama/"),
+        )
         request = params.root if hasattr(params, "root") else params
         if not isinstance(request, LLMStructuredGenerateParams):
+            logger.warning(
+                "Stagehand LLM request rejected request_id=%s operation=%s reason=invalid_request_type",
+                request_id,
+                self.operation,
+            )
             raise ValueError("Browser callback requires a structured-output request")
         schema = request.response_format.model_dump(mode="json", by_alias=True)["schema"]
         messages = []
@@ -84,59 +116,103 @@ class GenerateCallback:
             messages.append({"role": message.role, "content": "\n".join(block.text for block in blocks)})
         messages.insert(0, {"role": "system", "content": f"Return JSON matching this schema: {json.dumps(schema)}"})
         temperature = request.temperature if request.temperature is not None else 0
+        logger.info(
+            "Stagehand LLM prompt request_id=%s operation=%s provider=%s model=%s messages=%s",
+            request_id,
+            self.operation,
+            provider,
+            self.model.removeprefix("ollama/"),
+            json.dumps(_redacted_diagnostic(messages), ensure_ascii=False, default=str),
+        )
 
-        async def provider_generate(structured):
-            if self.model.startswith("ollama/"):
-                client = ollama.AsyncClient(host=os.getenv("OLLAMA_HOST"), timeout=get_browser_llm_timeout(self.model))
-                try:
-                    response = await client.chat(
-                        model=self.model.removeprefix("ollama/"),
-                        messages=messages,
-                        format=schema if structured else None,
-                        stream=False,
-                        options={
-                            "temperature": temperature,
-                            **({"stop": request.stop_sequences} if request.stop_sequences else {}),
-                        },
+        async def provider_generate(structured, attempt):
+            provider_started = time.perf_counter()
+            try:
+                if self.model.startswith("ollama/"):
+                    client = ollama.AsyncClient(
+                        host=os.getenv("OLLAMA_HOST"), timeout=get_browser_llm_timeout(self.model)
                     )
-                    return response.message.content
-                finally:
-                    await client.close()
-            kwargs = (
-                {
-                    "response_format": {
-                        "type": "json_schema",
-                        "json_schema": {
-                            "name": request.response_format.name,
-                            "schema": schema,
-                            "strict": True,
-                        },
-                    }
-                }
-                if structured
-                else {}
+                    try:
+                        response = await client.chat(
+                            model=self.model.removeprefix("ollama/"),
+                            messages=messages,
+                            format=schema if structured else None,
+                            stream=False,
+                            options={
+                                "temperature": temperature,
+                                **({"stop": request.stop_sequences} if request.stop_sequences else {}),
+                            },
+                        )
+                    finally:
+                        await client.close()
+                    text = response.message.content
+                else:
+                    kwargs = (
+                        {
+                            "response_format": {
+                                "type": "json_schema",
+                                "json_schema": {
+                                    "name": request.response_format.name,
+                                    "schema": schema,
+                                    "strict": True,
+                                },
+                            }
+                        }
+                        if structured
+                        else {}
+                    )
+                    response = await litellm.acompletion(
+                        model=self.model.replace("google/", "gemini/", 1)
+                        if self.model.startswith("google/")
+                        else self.model,
+                        **(
+                            {"api_key": os.environ["GOOGLE_API_KEY"]}
+                            if self.model.startswith("google/") and os.getenv("GOOGLE_API_KEY")
+                            else {}
+                        ),
+                        timeout=get_browser_llm_timeout(self.model),
+                        messages=messages,
+                        temperature=temperature,
+                        **({"stop": request.stop_sequences} if request.stop_sequences else {}),
+                        **kwargs,
+                    )
+                    text = response.choices[0].message.content
+            except Exception as error:
+                logger.warning(
+                    "Stagehand LLM provider request failed request_id=%s operation=%s provider=%s model=%s "
+                    "attempt=%s structured_output=%s duration_ms=%.1f exception_type=%s error=%s",
+                    request_id,
+                    self.operation,
+                    provider,
+                    self.model.removeprefix("ollama/"),
+                    attempt,
+                    structured,
+                    (time.perf_counter() - provider_started) * 1000,
+                    type(error).__name__,
+                    json.dumps(redact_text(str(error)), ensure_ascii=False),
+                )
+                raise
+            logger.info(
+                "Stagehand LLM provider response received request_id=%s operation=%s provider=%s model=%s "
+                "attempt=%s structured_output=%s duration_ms=%.1f response_chars=%s response=%s",
+                request_id,
+                self.operation,
+                provider,
+                self.model.removeprefix("ollama/"),
+                attempt,
+                structured,
+                (time.perf_counter() - provider_started) * 1000,
+                len(text) if isinstance(text, str) else -1,
+                json.dumps(_redacted_diagnostic(text), ensure_ascii=False, default=str),
             )
-            response = await litellm.acompletion(
-                model=self.model.replace("google/", "gemini/", 1) if self.model.startswith("google/") else self.model,
-                **(
-                    {"api_key": os.environ["GOOGLE_API_KEY"]}
-                    if self.model.startswith("google/") and os.getenv("GOOGLE_API_KEY")
-                    else {}
-                ),
-                timeout=get_browser_llm_timeout(self.model),
-                messages=messages,
-                temperature=temperature,
-                **({"stop": request.stop_sequences} if request.stop_sequences else {}),
-                **kwargs,
-            )
-            return response.choices[0].message.content
+            return text
 
-        async def generate(structured):
+        async def generate(structured, attempt):
             async with self.inference_deadline():
-                return await provider_generate(structured)
+                return await provider_generate(structured, attempt)
 
         try:
-            text = await generate(not self.unsupported)
+            text = await generate(not self.unsupported, 1)
         except Exception as error:
             message = str(error).lower()
             if (
@@ -146,15 +222,53 @@ class GenerateCallback:
                 )
                 or not any(term in message for term in ("structured output", "format", "json_schema"))
             ):
+                logger.warning(
+                    "Stagehand LLM request failed request_id=%s operation=%s duration_ms=%.1f "
+                    "exception_type=%s error=%s",
+                    request_id,
+                    self.operation,
+                    (time.perf_counter() - started) * 1000,
+                    type(error).__name__,
+                    json.dumps(redact_text(str(error)), ensure_ascii=False),
+                )
                 raise
             self.unsupported = True
-            text = await generate(False)
+            logger.warning(
+                "Stagehand LLM structured output unsupported; retrying request_id=%s operation=%s "
+                "provider=%s model=%s reason=%s",
+                request_id,
+                self.operation,
+                provider,
+                self.model.removeprefix("ollama/"),
+                json.dumps(redact_text(str(error)), ensure_ascii=False),
+            )
+            text = await generate(False, 2)
         try:
             value = json.loads(text)
+            repaired = False
         except json.JSONDecodeError:
+            logger.warning(
+                "Stagehand LLM response requires JSON repair request_id=%s operation=%s response_chars=%s",
+                request_id,
+                self.operation,
+                len(text) if isinstance(text, str) else -1,
+            )
             value = json.loads(repair_json_text(text))
-        jsonschema.validate(value, schema)
-        return LLMStructuredGenerateResult.model_validate(
+            repaired = True
+        try:
+            jsonschema.validate(value, schema)
+        except jsonschema.ValidationError as error:
+            logger.warning(
+                "Stagehand LLM response failed schema validation request_id=%s operation=%s "
+                "exception_type=%s error=%s response=%s",
+                request_id,
+                self.operation,
+                type(error).__name__,
+                json.dumps(redact_text(str(error)), ensure_ascii=False),
+                json.dumps(_redacted_diagnostic(value), ensure_ascii=False, default=str),
+            )
+            raise
+        result = LLMStructuredGenerateResult.model_validate(
             {
                 "role": "assistant",
                 "content": {"type": "text", "text": json.dumps(value)},
@@ -162,6 +276,19 @@ class GenerateCallback:
                 "structured_content": value,
             }
         )
+        logger.info(
+            "Stagehand LLM request completed request_id=%s operation=%s provider=%s model=%s "
+            "duration_ms=%.1f structured_output=%s json_repaired=%s schema_validated=true response=%s",
+            request_id,
+            self.operation,
+            provider,
+            self.model.removeprefix("ollama/"),
+            (time.perf_counter() - started) * 1000,
+            not self.unsupported,
+            repaired,
+            json.dumps(_redacted_diagnostic(value), ensure_ascii=False, default=str),
+        )
+        return result
 
     @asynccontextmanager
     async def inference_deadline(self):
@@ -182,7 +309,7 @@ class StagehandConfig(SimpleNamespace):
 
 
 class BrowserSession:
-    """Own a v4 browser and a Playwright context sharing its CDP connection."""
+    """Own a v4 browser and attach Playwright to its working page."""
 
     def __init__(self, config):
         self.config = config
@@ -193,6 +320,9 @@ class BrowserSession:
         self.state_path = None
         self.temporary_profile = None
         self.callback = GenerateCallback(config.modelName)
+        self.har_tasks = set()
+        self.har_entries = []
+        self.har_path = None
 
     async def init(self):
         options = self.config.localBrowserLaunchOptions
@@ -220,28 +350,84 @@ class BrowserSession:
                 )
                 launch_options["user_data_dir"] = self.temporary_profile.name
                 self.browser = await local_browser.launch(**launch_options)
+            self.stagehand = await Stagehand.create(browser=self.browser, model=self.callback, logging={"level": "off"})
+            self.sdk_page = await self.browser.context.new_page()
             self.connection = await self.playwright.chromium.connect_over_cdp(self.browser.cdp_url)
+            matches = []
+            for context in self.connection.contexts:
+                for page in context.pages:
+                    cdp = await context.new_cdp_session(page)
+                    try:
+                        target = (await cdp.send("Target.getTargetInfo"))["targetInfo"]["targetId"]
+                        if target == self.sdk_page.page_id:
+                            matches.append((context, page))
+                    finally:
+                        await cdp.detach()
+            if len(matches) != 1:
+                raise RuntimeError(f"Expected one Playwright page for Stagehand target; found {len(matches)}")
+            self.context, self.page = matches[0]
             profile = options.get("user_data_dir")
             self.state_path = os.path.join(profile, "session-state.json") if profile else None
-            self.context = await self.connection.new_context(
-                storage_state=self.state_path if self.state_path and os.path.isfile(self.state_path) else None,
-                ignore_https_errors=True,
-                viewport={"width": 1280, "height": 720},
-                extra_http_headers=options.get("extra_http_headers"),
-                **{key: value for key, value in options.items() if key.startswith("record_har_")},
-            )
-            self.page = await self.context.new_page()
-            self.stagehand = await Stagehand.create(browser=self.browser, model=self.callback, logging={"level": "off"})
-            cdp = await self.context.new_cdp_session(self.page)
-            target = (await cdp.send("Target.getTargetInfo"))["targetInfo"]["targetId"]
-            await cdp.detach()
-            pages = await self.browser.context.pages()
-            self.sdk_page = next(page for page in pages if page.page_id == target)
+            if self.state_path and os.path.isfile(self.state_path):
+                await self.context.set_storage_state(self.state_path)
+            await self.context.set_extra_http_headers(options.get("extra_http_headers") or {})
+            await self.page.set_viewport_size({"width": 1280, "height": 720})
+            self.har_path = options.get("record_har_path")
+            if self.har_path:
+                self.context.on("requestfinished", self._record_request)
+                self.context.on("requestfailed", self._record_request)
             self.page.act = self.act
             self.page.observe = self.observe
         except BaseException:
             await self.close()
             raise
+
+    def _record_request(self, request):
+        task = asyncio.create_task(self._capture_request(request))
+        self.har_tasks.add(task)
+        task.add_done_callback(self.har_tasks.discard)
+
+    async def _capture_request(self, request):
+        from modules.tools.browser import form_har_body
+
+        entry = {
+            "startedDateTime": datetime.now(UTC).isoformat(), "time": 0,
+            "request": {"method": request.method, "url": request.url, "httpVersion": "HTTP/1.1",
+                        "headers": [], "queryString": [], "cookies": [], "headersSize": -1, "bodySize": -1},
+            "response": {"status": 0, "statusText": "", "httpVersion": "HTTP/1.1", "headers": [],
+                         "cookies": [], "content": {"size": 0, "mimeType": ""}, "redirectURL": "",
+                         "headersSize": -1, "bodySize": -1},
+            "cache": {}, "timings": {"send": 0, "wait": 0, "receive": 0},
+        }
+        try:
+            async with asyncio.timeout(10):
+                headers = await request.all_headers()
+                entry["request"]["headers"] = [{"name": key, "value": value} for key, value in headers.items()]
+                if request.post_data_buffer is not None:
+                    entry["request"]["postData"] = form_har_body(
+                        headers.get("content-type", ""), request.post_data_buffer
+                    )
+                response = await request.response()
+                if response:
+                    headers = await response.all_headers()
+                    entry["response"].update(status=response.status, statusText=response.status_text)
+                    entry["response"]["headers"] = [{"name": key, "value": value} for key, value in headers.items()]
+                    body = await response.body()
+                    entry["response"]["content"] = {
+                        **form_har_body(headers.get("content-type", ""), body), "size": len(body)
+                    }
+                else:
+                    entry["response"]["_failure"] = request.failure
+        except Exception as error:
+            entry["response"]["_body_capture_status"] = type(error).__name__
+        self.har_entries.append(entry)
+        self._flush_har()
+
+    def _flush_har(self):
+        if self.har_path:
+            with open(self.har_path, "w", encoding="utf-8") as stream:
+                json.dump({"log": {"version": "1.2", "creator": {"name": "Cyber-AutoAgent", "version": "1"},
+                                   "entries": self.har_entries}}, stream, ensure_ascii=False)
 
     async def act(self, instruction):
         return await self._operation(self.stagehand.act, instruction)
@@ -253,24 +439,29 @@ class BrowserSession:
         timeout = float(os.getenv("BROWSER_DEFAULT_TIMEOUT", "") or "240000") / 1000
         deadline = BrowserDeadline(timeout)
         self.callback.deadline = deadline
+        self.callback.operation = getattr(operation, "__name__", "stagehand")
         try:
             # Omit the SDK's wall-clock timeout: Python owns the pausable deadline.
             async with deadline.timer:
                 return (await operation(instruction, page=self.sdk_page)).data
         finally:
             self.callback.deadline = None
+            self.callback.operation = "unknown"
             deadline.closed = True
             for task in deadline.inferences:
                 task.cancel()
 
     async def close(self):
         try:
+            if self.context and self.har_path:
+                self.context.remove_listener("requestfinished", self._record_request)
+                self.context.remove_listener("requestfailed", self._record_request)
+            if self.har_tasks:
+                await asyncio.gather(*self.har_tasks, return_exceptions=True)
+            self._flush_har()
             if self.context:
-                try:
-                    if self.state_path:
-                        await self.context.storage_state(path=self.state_path)
-                finally:
-                    await self.context.close()
+                if self.state_path:
+                    await self.context.storage_state(path=self.state_path)
         finally:
             try:
                 try:

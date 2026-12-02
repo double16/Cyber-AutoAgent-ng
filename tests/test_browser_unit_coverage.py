@@ -1036,7 +1036,7 @@ async def test_browser_ensure_init_configures_stagehand_and_registers_events(tmp
     stagehand.init.assert_awaited_once()
     assert service._initialized is True
     assert [item[1] for item in events if item[0] == "on"] == [
-        "dialog", "download", "request", "request", "response", "requestfailed", "requestfinished", "console"
+        "crash", "dialog", "download", "request", "request", "response", "requestfailed", "requestfinished", "console"
     ]
 
 
@@ -1495,3 +1495,14 @@ async def test_form_diagnostics_reject_invalid_snapshot_and_event_data():
     page.evaluate = AsyncMock(side_effect=RuntimeError("page closed"))
     assert await mod._start_form_action_event_capture(page) is False
     assert await mod._stop_form_action_event_capture(page) == []
+
+
+def test_renderer_crash_invalidates_service():
+    from modules.tools.browser import _BROWSER_RETRIABLE_ERRORS, BrowserService
+
+    service = object.__new__(BrowserService)
+    service._mark_crashed()
+    assert service._crashed is True
+    assert "Page crashed" in _BROWSER_RETRIABLE_ERRORS
+    assert "Target crashed" in _BROWSER_RETRIABLE_ERRORS
+    assert "unrelated failure" not in _BROWSER_RETRIABLE_ERRORS

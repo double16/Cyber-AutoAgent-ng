@@ -261,8 +261,8 @@ existing plaintext credential rows are migrated when that key is first configure
 the previous-key variable can be removed. Keep the active key available for every future operation that needs those
 credentials: unavailable keys fail closed rather than exposing or silently replacing a payload. When no key is
 configured, restrict access to the output directory and its backups to the assessment user. Secret values are masked
-in reports, logs, UI events, and trace exports, but must not be committed to source control or copied into task
-artifacts.
+in reports, UI events, and trace exports. Browser inference prompts and responses are logged verbatim as described
+below and may contain secrets; restrict those logs and backups to authorized users.
 
 For a concise objective, common `username=... password=...`, `email=... password=...`, `api_key=...`, and
 `oauth2_client_id=... oauth2_client_secret=...` forms are moved into the credential store before the objective is
@@ -507,6 +507,11 @@ do not trigger this fallback. Existing provider credentials and `OLLAMA_HOST` ap
 
 Browser provider callbacks use these optional standard provider keys. Providers configured
 through LiteLLM continue to use their existing credential and endpoint settings.
+
+For browser inference diagnosis, operation logs include Stagehand prompts, raw provider responses,
+validated structured responses, and provider error details after applying the shared redaction helpers.
+Recognized credential patterns and registered runtime secrets are masked. Other sensitive page data may
+remain visible, so restrict access to operation logs and their backups accordingly.
 
 | Variable | Default | Browser provider |
 |----------|---------|------------------|
