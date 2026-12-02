@@ -853,3 +853,28 @@ def test_semantic_cache_includes_assigned_objective(scripted_service, tmp_path):
         assert objective in prompts[-1]
         context.observe("Shared source observation", "artifact:shared.txt")
         assert context.state["semantic_calls"] == 1
+
+
+@pytest.mark.parametrize("prefix", [
+    b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"GIF87a", b"GIF89a", b"%PDF-",
+    b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08", b"\x1f\x8b", b"RIFF0000WEBP",
+])
+def test_binary_capture_preserves_success_without_warning(scripted_service, tmp_path, monkeypatch, prefix):
+    scripted_service.publish()
+    capture = tmp_path / "extensionless"
+    capture.write_bytes(prefix + b"\xff\x00")
+    monkeypatch.setattr("modules.tools.artifact.resolve_operation_artifact_path", lambda ref: str(capture))
+    context = RecommendationContext(
+        scripted_service.service, ["hypothesis_generation"], [], tmp_path / "binary.json"
+    )
+    observed = []
+    monkeypatch.setattr(context, "observe", lambda text, *args, **kwargs: observed.append(text))
+    result = {"status": "success", "content": [{"text": "Screenshot saved to artifact: artifact:extensionless"}]}
+    original = json.loads(json.dumps(result))
+    TechniqueObservationHook(context).after_tool(SimpleNamespace(
+        tool_use={"name": "browser_take_screenshot", "toolUseId": "capture", "input": {}}, result=result,
+    ))
+    assert result == original
+    assert "Capture unavailable" not in context.render()
+    assert all("\ufffd" not in text for text in observed)
+    assert len(observed) == 2  # Tool input and output only; binary contents are not observed.
