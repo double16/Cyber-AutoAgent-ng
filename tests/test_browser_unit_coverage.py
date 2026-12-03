@@ -4,12 +4,11 @@ import logging
 from collections import deque
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
-from typing import Optional
+from types import SimpleNamespace as ActResult
 from unittest.mock import AsyncMock
 
 import pytest
 from pydantic import BaseModel
-from stagehand.schemas import ActResult
 
 from modules.tools import browser as mod
 
@@ -108,8 +107,10 @@ async def test_browser_action_waits_for_page_change_and_reports_result(monkeypat
             return None
 
     class FakeBrowser:
+        stagehand = None
         def __init__(self):
             self.page = FakePage()
+            self.context = SimpleNamespace(pages=[])
             self.page_domain = "example.test"
 
         async def __aenter__(self):
@@ -162,12 +163,6 @@ def test_normalize_action_result_accepts_protocol_shapes_and_rejects_malformed_r
     assert malformed.failure_reason == "unexpected_action_result"
 
 
-def test_stagehand_json_patch_removes_terminal_formatting_before_json_repair():
-    patch = mod.LLMClientJSONResponsePatch(SimpleNamespace(answer=1))
-
-    extracted = patch.extract_json_block("\x1b[32m```json\n{\"elements\": []}\n```\x1b[0m")
-
-    assert extracted == '{"elements": []}'
 
 
 @pytest.mark.parametrize(("configured_timeout", "expected_timeout"), [(None, 240_000), ("12_345", 12_345)])
@@ -235,8 +230,10 @@ async def test_browser_action_retries_once_when_failed_attempt_has_no_side_effec
             return None
 
     class FakeBrowser:
+        stagehand = None
         def __init__(self):
             self.page = FakePage()
+            self.context = SimpleNamespace(pages=[])
             self.page_domain = "example.test"
 
         async def __aenter__(self):
@@ -300,8 +297,10 @@ async def test_browser_action_does_not_retry_after_form_event(monkeypatch):
             return None
 
     class FakeBrowser:
+        stagehand = None
         def __init__(self):
             self.page = FakePage()
+            self.context = SimpleNamespace(pages=[])
             self.page_domain = "example.test"
 
         async def __aenter__(self):
@@ -367,8 +366,10 @@ async def test_browser_action_logs_secret_safe_form_state_change(monkeypatch, ca
             return None
 
     class FakeBrowser:
+        stagehand = None
         def __init__(self):
             self.page = FakePage()
+            self.context = SimpleNamespace(pages=[])
             self.page_domain = "example.test"
 
         async def __aenter__(self):
@@ -438,8 +439,10 @@ async def test_browser_action_warns_when_input_does_not_change_form_state(monkey
             return None
 
     class FakeBrowser:
+        stagehand = None
         def __init__(self):
             self.page = FakePage()
+            self.context = SimpleNamespace(pages=[])
             self.page_domain = "example.test"
 
         async def __aenter__(self):
@@ -510,8 +513,10 @@ async def test_browser_action_raises_when_stagehand_reports_failure(monkeypatch,
             return None
 
     class FakeBrowser:
+        stagehand = None
         def __init__(self):
             self.page = FakePage()
+            self.context = SimpleNamespace(pages=[])
             self.page_domain = "example.test"
 
         async def __aenter__(self):
@@ -576,8 +581,10 @@ async def test_browser_action_diagnostics_failure_does_not_fail_action(monkeypat
             raise RuntimeError("diagnostics unavailable")
 
     class FakeBrowser:
+        stagehand = None
         def __init__(self):
             self.page = FakePage()
+            self.context = SimpleNamespace(pages=[])
             self.page_domain = "example.test"
 
         async def __aenter__(self):
@@ -641,6 +648,7 @@ async def test_browser_observation_timeout_returns_safe_dom_fallback(monkeypatch
             return None
 
     class FakeBrowser:
+        stagehand = None
         page = FakePage()
 
         async def __aenter__(self):
@@ -763,6 +771,7 @@ async def test_browser_tool_wrappers_use_fake_browser(monkeypatch, tmp_path):
                 artifact.write(b"png")
 
     class FakeBrowser:
+        stagehand = None
         def __init__(self):
             self.context = FakeBrowserContext()
             self.page = FakePage()
@@ -810,6 +819,7 @@ async def test_browser_take_screenshot_reports_missing_artifact_without_returnin
             return None
 
     class FakeBrowser:
+        stagehand = None
         artifacts_dir = str(tmp_path)
         page = MissingArtifactPage()
 
@@ -842,91 +852,12 @@ class OtherModel(BaseModel):
     value: str
 
 
-def test_llm_json_patch_helpers_and_response_format_detection():
-    patch = mod.LLMClientJSONResponsePatch(SimpleNamespace(answer=1))
-
-    class V1Elements:
-        __fields__ = {"elements": object()}
-
-    class Plain:
-        pass
-
-    assert patch.answer == 1
-    assert patch.extract_json_block("```json\n{\"a\": 1}\n```") == '{"a": 1}'
-    assert patch.strip_js_comments('{"url": "http://x", /* c */ "a": 1 // tail\n}') == '{"url": "http://x",  "a": 1 \n}'
-    assert patch.response_format_has_root_elements_model(ElementsModel) is True
-    assert patch.response_format_has_root_elements_model(OtherModel) is False
-    assert patch.response_format_has_root_elements_model(None) is False
-    assert patch.response_format_has_root_elements_model(Optional[ElementsModel]) is True  # noqa: UP045
-    assert patch.response_format_has_root_elements_model(Optional[str]) is False  # noqa: UP045
-    assert patch.response_format_has_root_elements_model(42) is False
-    assert patch.response_format_has_root_elements_model(V1Elements) is True
-    assert patch.response_format_has_root_elements_model(Plain) is False
 
 
-@pytest.mark.asyncio
-async def test_llm_json_patch_create_response_without_schema_and_metadata_empty(tmp_path):
-    inner = SimpleNamespace(create_response=AsyncMock(return_value={"ok": True}))
-    patch = mod.LLMClientJSONResponsePatch(inner)
-    result = await patch.create_response(messages=[], response_format="json")
-    assert result == {"ok": True}
-    assert inner.create_response.await_args.kwargs["messages"][0]["content"].endswith("json")
-
-    service = mod.BrowserService.__new__(mod.BrowserService)
-    service.artifacts_dir = str(tmp_path)
-    service.simplify_requests_for_llm = AsyncMock(return_value="")
-    assert await service.simplify_metadata_for_llm([], [], [], []) == ""
-    service.simplify_requests_for_llm.assert_not_awaited()
 
 
-@pytest.mark.asyncio
-async def test_llm_json_patch_normalizes_valid_content_and_preserves_invalid_responses():
-    class Response(dict):
-        def __init__(self, choices):
-            super().__init__(choices=choices)
-            self.choices = choices
-
-    valid_choice = SimpleNamespace(message=SimpleNamespace(content="```json\n[\"one\"]\n```"))
-    invalid_choice = SimpleNamespace(message=SimpleNamespace(content="not json"))
-    inner = SimpleNamespace(
-        create_response=AsyncMock(return_value=Response([valid_choice, invalid_choice]))
-    )
-    patch = mod.LLMClientJSONResponsePatch(inner)
-
-    response = await patch.create_response(
-        messages=[{"role": "user", "content": "hello"}],
-        model="test",
-        response_format=ElementsModel,
-    )
-
-    assert json.loads(valid_choice.message.content) == {"elements": ["one"]}
-    assert invalid_choice.message.content == "not json"
-    assert response.choices == [valid_choice, invalid_choice]
-    assert inner.create_response.await_args.kwargs["messages"][1]["role"] == "system"
-
-    passthrough = await patch.create_response(messages=[], model="test")
-    assert passthrough is response
 
 
-@pytest.mark.asyncio
-async def test_llm_json_patch_handles_empty_and_non_list_choices_without_rewriting():
-    class Response(dict):
-        def __init__(self, choices):
-            super().__init__(choices=choices)
-            self.choices = choices
-
-    inner = SimpleNamespace(create_response=AsyncMock())
-    patch = mod.LLMClientJSONResponsePatch(inner)
-    no_choices = {}
-    non_list_choices = Response("not-a-list")
-    empty_choices = Response([])
-
-    for response in (no_choices, non_list_choices, empty_choices):
-        inner.create_response.return_value = response
-        assert await patch.create_response(messages=[], response_format=ElementsModel) is response
-
-    assert patch.extract_json_block("```json\ninvalid\n```") == "invalid"
-    assert patch.response_format_has_root_elements_model(list[ElementsModel]) is True
 
 
 @pytest.mark.asyncio
@@ -1110,6 +1041,8 @@ async def test_browser_ensure_init_configures_stagehand_and_registers_events(tmp
     )
     service = mod.BrowserService.__new__(mod.BrowserService)
     service._initialized = False
+    service._bound_page = None
+    service._page_listeners = []
     service.stagehand = stagehand
     service.default_timeout = 50.0
     service.artifacts_dir = str(tmp_path)
@@ -1122,7 +1055,7 @@ async def test_browser_ensure_init_configures_stagehand_and_registers_events(tmp
     stagehand.init.assert_awaited_once()
     assert service._initialized is True
     assert [item[1] for item in events if item[0] == "on"] == [
-        "dialog", "download", "request", "request", "response", "requestfailed", "requestfinished", "console"
+        "crash", "dialog", "download", "request", "request", "response", "requestfailed", "requestfinished", "console"
     ]
 
 
@@ -1189,9 +1122,10 @@ async def test_reset_authentication_browser_session_clears_state_without_closing
     assert browser.page.navigations == ["about:blank"]
 
 
+@pytest.mark.parametrize("status", [200, 301, 302, 303, 304, 307, 308])
 @pytest.mark.parametrize("body_result", ["success", "empty", "timeout", "missing", "protocol", "unexpected"])
 @pytest.mark.asyncio
-async def test_simplify_requests_for_llm_writes_har_and_network_summary(tmp_path, caplog, body_result):
+async def test_simplify_requests_for_llm_writes_har_and_network_summary(tmp_path, caplog, body_result, status):
     service = mod.BrowserService.__new__(mod.BrowserService)
     service.artifacts_dir = str(tmp_path)
     service.stagehand = SimpleNamespace(
@@ -1204,7 +1138,7 @@ async def test_simplify_requests_for_llm_writes_har_and_network_summary(tmp_path
     )
 
     class FakeResponse:
-        status = 302
+        status = 200
         status_text = "Found"
 
         async def all_headers(self):
@@ -1224,6 +1158,8 @@ async def test_simplify_requests_for_llm_writes_har_and_network_summary(tmp_path
             if body_result == "unexpected":
                 raise RuntimeError("unexpected body failure")
             return b"" if body_result == "empty" else b"<html>redirect</html>"
+
+    FakeResponse.status = status
 
     class FakeRequest:
         method = "POST"
@@ -1255,6 +1191,7 @@ async def test_simplify_requests_for_llm_writes_har_and_network_summary(tmp_path
     class HealthyRequest(FakeRequest):
         async def response(self):
             response = FakeResponse()
+            response.status = 200
             response.body = AsyncMock(return_value=b"second response")
             return response
 
@@ -1263,7 +1200,7 @@ async def test_simplify_requests_for_llm_writes_har_and_network_summary(tmp_path
 
     assert "network_calls[2]" in summary
     assert "`POST` `https://example.com/login?next=%2Fadmin`" in summary
-    assert "Status Code: `302`" in summary
+    assert f"Status Code: `{status}`" in summary
     har_files = list(tmp_path.glob("network_calls_*.har"))
     assert har_files
     har = json.loads(har_files[0].read_text())
@@ -1275,18 +1212,21 @@ async def test_simplify_requests_for_llm_writes_har_and_network_summary(tmp_path
     expected = "available" if body_result in {"success", "empty"} else (
         "timeout" if body_result == "timeout" else "unavailable"
     )
+    if status in {301, 302, 303, 307, 308}:
+        expected = "redirect"
     assert entry["response"]["_body_capture_status"] == expected
     assert f"Body Capture: `{expected}`" in summary
     assert 'har-entry-index="0"' in summary and 'har-entry-index="1"' in summary
     assert len(har["log"]["entries"]) == 2
     assert entry["response"]["bodySize"] == (
-        len(b"<html>redirect</html>") if body_result == "success" else 0 if body_result == "empty" else -1
+        len(b"<html>redirect</html>") if expected == "available" and body_result == "success"
+        else 0 if expected == "available" else -1
     )
     assert ("content" in entry["response"]) is (expected == "available")
     assert har["log"]["entries"][1]["response"]["_body_capture_status"] == "available"
     assert har["log"]["entries"][1]["response"]["bodySize"] == len(b"second response")
     errors = [record for record in caplog.records if record.levelname == "ERROR"]
-    assert bool(errors) is (body_result in {"protocol", "unexpected"})
+    assert bool(errors) is (expected != "redirect" and body_result in {"protocol", "unexpected"})
 
 
 @pytest.mark.asyncio
@@ -1521,3 +1461,245 @@ def test_browser_service_explicit_proxy_override(monkeypatch):
     finally:
         if service._loop:
             service._loop.call_soon_threadsafe(service._loop.stop)
+
+
+@pytest.mark.parametrize(("instruction", "category"), [
+    ("Select a country", "selection"), ("Inspect page", "other"), ("Submit form", "activation"),
+])
+def test_browser_action_categories(instruction, category):
+    assert mod._browser_action_category(instruction) == category
+
+
+@pytest.mark.parametrize(("message", "reason"), [
+    ("Failed to parse JSON", "stagehand_response_parse_error"),
+    ("JSON decode error", "stagehand_response_parse_error"),
+    ("Failed to perform act", "playwright_action_failed"),
+    ("provider unavailable", "stagehand_action_failed"),
+])
+def test_action_failure_reason_categories(message, reason):
+    assert mod._stagehand_action_failure_reason(message) == reason
+
+
+@pytest.mark.asyncio
+async def test_response_receipts_remove_query_and_skip_missing_response():
+    requests = [
+        SimpleNamespace(response=AsyncMock(return_value=None)),
+        SimpleNamespace(response=AsyncMock(return_value=SimpleNamespace(status=200)),
+                        method="GET", url="https://example.test/path?token=secret#fragment"),
+    ]
+    receipts = await mod._interaction_response_receipts(requests)
+    assert receipts == [{"method": "GET", "url": "https://example.test/path", "status": 200}]
+    mod.set_browser_interaction_receipts(receipts)
+    returned = mod.latest_browser_interaction_receipts()
+    returned[0]["status"] = 500
+    assert mod.latest_browser_interaction_receipts()[0]["status"] == 200
+
+
+def test_ipv6_proxy_without_explicit_port():
+    assert mod.resolve_browser_proxy("http://[::1]", environ={}) == {"server": "http://[::1]"}
+
+
+def test_bedrock_browser_artifact_configuration(monkeypatch, tmp_path):
+    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "fixture-token")
+    service = mod.BrowserService("bedrock", "fixture", artifacts_dir=str(tmp_path),
+                                 extra_http_headers={"X-Fixture": "yes"})
+    try:
+        assert service.model == "bedrock/fixture"
+        options = service.stagehand_config.local_browser_launch_options
+        assert options["record_har_path"].endswith("browser_network.har")
+        assert options["extra_http_headers"] == {"X-Fixture": "yes"}
+    finally:
+        service._loop.call_soon_threadsafe(service._loop.stop)
+        service._loop_thread.join(timeout=2)
+
+
+@pytest.mark.asyncio
+async def test_form_diagnostics_reject_invalid_snapshot_and_event_data():
+    page = SimpleNamespace(evaluate=AsyncMock(return_value={"unexpected": "shape"}))
+    assert await mod._safe_form_control_snapshot(page) == []
+    assert await mod._stop_form_action_event_capture(page) == []
+    page.evaluate = AsyncMock(side_effect=RuntimeError("page closed"))
+    assert await mod._start_form_action_event_capture(page) is False
+    assert await mod._stop_form_action_event_capture(page) == []
+
+
+def test_renderer_crash_invalidates_service():
+    from modules.tools.browser import _BROWSER_RETRIABLE_ERRORS, BrowserService
+
+    service = object.__new__(BrowserService)
+    service._mark_crashed()
+    assert service._crashed is True
+    assert "Page crashed" in _BROWSER_RETRIABLE_ERRORS
+    assert "Target crashed" in _BROWSER_RETRIABLE_ERRORS
+    assert "unrelated failure" not in _BROWSER_RETRIABLE_ERRORS
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recovery_fails", [False, True])
+@pytest.mark.parametrize("valid_url", [False, True])
+async def test_action_timeout_recovers_without_replay(monkeypatch, recovery_fails, valid_url):
+    from contextlib import asynccontextmanager
+
+    from modules.tools import browser as mod
+
+    page = SimpleNamespace(
+        url="https://example.test/form" if valid_url else "about:blank",
+        act=AsyncMock(side_effect=TimeoutError()),
+        goto=AsyncMock(side_effect=RuntimeError("navigation failed") if recovery_fails else None),
+    )
+    browser = SimpleNamespace(
+        page=page, page_domain="example.test", context=SimpleNamespace(pages=[]),
+        reset=AsyncMock(), ensure_init=AsyncMock(), _crashed=False,
+    )
+
+    @asynccontextmanager
+    async def capture(**kwargs):
+        yield SimpleNamespace(requests=[])
+
+    @asynccontextmanager
+    async def get_browser():
+        yield browser
+
+    async def run(function):
+        return await function()
+
+    browser.interaction_context_capture = capture
+    browser.run_in_browser_loop = run
+    monkeypatch.setattr(mod, "get_browser", get_browser)
+    monkeypatch.setattr(mod, "_safe_form_control_snapshot", AsyncMock(return_value=[]))
+    monkeypatch.setattr(mod, "_start_form_action_event_capture", AsyncMock(return_value=False))
+    with pytest.raises(RuntimeError, match="outcome uncertain"):
+        await mod.browser_perform_action("Submit form")
+    page.act.assert_awaited_once()
+    browser.reset.assert_awaited_once_with(strict=True)
+    if valid_url:
+        page.goto.assert_awaited_once_with("https://example.test/form")
+    else:
+        page.goto.assert_not_awaited()
+    assert browser._crashed is (recovery_fails or not valid_url)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tabs", [0, 1, 2])
+@pytest.mark.parametrize("selection_fails", [False, True])
+async def test_action_tab_policy_never_replays_completed_action(monkeypatch, tabs, selection_fails):
+    from unittest.mock import Mock
+
+    page = Mock()
+    page.url = "https://example.test/start"
+    page.wait_for_load_state = AsyncMock()
+    page.observe = AsyncMock(return_value=[])
+    new_pages = [Mock() for _ in range(tabs)]
+    for item in new_pages:
+        item.url = "https://example.test/new"
+        item.is_closed.return_value = False
+        item.wait_for_load_state = AsyncMock()
+        item.observe = AsyncMock(return_value=[])
+    context = SimpleNamespace(pages=[page])
+    browser = SimpleNamespace(
+        page=page, context=context, page_domain="example.test", _bind_page=Mock(),
+    )
+
+    async def act(instruction):
+        context.pages.extend(new_pages)
+        return {"success": True}
+
+    async def select(selected):
+        if selection_fails:
+            raise RuntimeError("target match failed")
+        browser.page = selected
+
+    page.act = AsyncMock(side_effect=act)
+    browser.stagehand = SimpleNamespace(select_page=AsyncMock(side_effect=select))
+
+    @asynccontextmanager
+    async def capture(**kwargs):
+        yield SimpleNamespace(
+            requests=[], logs=[], dialogs=[], downloads=[], summarize=AsyncMock(return_value="summary")
+        )
+
+    @asynccontextmanager
+    async def get_browser():
+        yield browser
+
+    async def run(function):
+        return await function()
+
+    browser.run_in_browser_loop = run
+    browser.interaction_context_capture = capture
+    monkeypatch.setattr(mod, "get_browser", get_browser)
+    monkeypatch.setattr(mod, "_safe_form_control_snapshot", AsyncMock(return_value=[]))
+    monkeypatch.setattr(mod, "_start_form_action_event_capture", AsyncMock(return_value=False))
+    if tabs == 2 or (tabs == 1 and selection_fails):
+        with pytest.raises(RuntimeError, match="Multiple new tabs|target match failed"):
+            await mod.browser_perform_action("Click link")
+    else:
+        await mod.browser_perform_action("Click link")
+    page.act.assert_awaited_once()
+    assert browser.page is (new_pages[0] if tabs == 1 and not selection_fails else page)
+    assert browser._bind_page.call_count == (1 if tabs == 1 and not selection_fails else 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("old_closed", [False, True])
+async def test_page_binding_removes_only_owned_listeners(old_closed):
+    from unittest.mock import Mock
+
+    service = mod.BrowserService.__new__(mod.BrowserService)
+    old = Mock()
+    old.is_closed.return_value = old_closed
+    callback = Mock()
+    service._bound_page = old
+    service._page_listeners = [("request", callback)]
+    service.stagehand = SimpleNamespace(page=Mock(), context=Mock())
+    service.default_timeout = 100
+    service._bind_page()
+    if old_closed:
+        old.remove_listener.assert_not_called()
+    else:
+        old.remove_listener.assert_called_once_with("request", callback)
+    assert service._bound_page is service.page
+    first_callbacks = list(service._page_listeners)
+    service.page.is_closed.return_value = False
+    service._bind_page()
+    assert service.page.remove_listener.call_count == len(first_callbacks)
+    assert len(service._page_listeners) == len(first_callbacks)
+
+
+@pytest.mark.asyncio
+async def test_strict_reset_propagates_teardown_failure():
+    service = mod.BrowserService.__new__(mod.BrowserService)
+    service._initialized = True
+    service.stagehand = SimpleNamespace(close=AsyncMock(side_effect=RuntimeError("close failed")))
+    service.run_in_browser_loop = lambda function: function()
+    with pytest.raises(RuntimeError, match="close failed"):
+        await service.reset(strict=True)
+    assert service._initialized is True
+
+
+@pytest.mark.asyncio
+async def test_tab_discovery_ignores_closed_popup_and_observes_delayed_target():
+    from unittest.mock import Mock
+
+    original, closed, delayed = Mock(), Mock(), Mock()
+    closed.is_closed.return_value = True
+    delayed.is_closed.return_value = False
+    context = SimpleNamespace(pages=[original, closed])
+
+    async def publish():
+        await asyncio.sleep(0)
+        context.pages.append(delayed)
+
+    task = asyncio.create_task(publish())
+    assert await mod._new_action_pages(context, {original}) == [delayed]
+    await task
+
+
+def test_runtime_action_contract_explains_uncertain_recovery_and_tab_policy():
+    spec = mod.browser_perform_action.tool_spec
+    assert "one atomic action" in spec["description"]
+    assert "without replaying the action" in spec["description"]
+    assert "multiple new tabs are ambiguous" in spec["description"]
+    schema = spec["inputSchema"]["json"]
+    assert schema["properties"]["action"]["type"] == "string"
+    assert schema["properties"]["wait_for_page_change"]["type"] == "boolean"

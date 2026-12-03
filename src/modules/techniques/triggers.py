@@ -343,6 +343,13 @@ class RecommendationContext:
             return
         try:
             path = Path(resolve_operation_artifact_path(reference))
+            with path.open("rb") as capture:
+                prefix = capture.read(12)
+            if prefix.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"GIF87a", b"GIF89a",
+                                  b"%PDF-", b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08", b"\x1f\x8b")):
+                return
+            if prefix.startswith(b"RIFF") and prefix[8:12] == b"WEBP":
+                return
             if path.stat().st_size > 16_000_000:
                 raise ValueError("Capture exceeds the 16 MB inspection limit")
             self.observe(path.read_text(encoding="utf-8"), reference,
@@ -464,6 +471,10 @@ class TechniqueObservationHook(HookProvider):
                 event.agent.messages.append({"role": "user", "content": [{"text": rendered}]})
         except Exception:
             logger.warning("Technique matching unavailable; original executor input preserved")
+        finally:
+            # Matching runs before the executor model; its terminal activity must not
+            # leave the UI idle while the executor processes the updated input.
+            self.context.service.events.emit("model_invocation_start", **self.context.event_context)
 
     def after_tool(self, event: AfterToolCallEvent) -> None:
         try:

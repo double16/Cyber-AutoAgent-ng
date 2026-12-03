@@ -831,6 +831,9 @@ For all tools that make HTTP requests, include these bug bounty traffic HTTP hea
             "ui_mode": config_manager.getenv("CYBER_UI_MODE", "cli").lower(),
         },
     )
+    from modules.tools import browser as browser_tools
+
+    browser_tools.set_browser_usage_callback(callback_handler.record_external_model_usage)
     set_memory_event_emitter(callback_handler.emit_ui_event)
     technique_service.events.callback = callback_handler.emit_ui_event
     technique_service.events.private_values = technique_service.private_values

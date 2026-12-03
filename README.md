@@ -812,6 +812,11 @@ uv run pytest --cov=src --cov-branch --cov-fail-under=80 --cov-report=json:cover
 uv run python .github/scripts/check-python-coverage-floor.py coverage.json \
   --min 80 --branch-min 80 --changed-from origin/main
 
+# Run Stagehand smoke tests with real Chromium (opt-in; no Ollama server or API key needed)
+UV_CACHE_DIR="$PWD/.uv-cache" uv run playwright install chromium
+KMP_DUPLICATE_LIB_OK=TRUE UV_CACHE_DIR="$PWD/.uv-cache" uv run pytest \
+  tests/test_browser_stagehand_smoke.py -m browser --browser -v
+
 # Run opt-in Ollama taxonomy compatibility tests (requires an installed local model)
 uv run pytest -m ollama tests/test_taxonomy_ollama.py -v
 ```

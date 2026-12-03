@@ -82,6 +82,8 @@ def make_handler():
     handler._stop_metrics_event = threading.Event()
     handler._last_agent = None
     handler._metrics_lock = handler._state_lock
+    handler._external_usage_ids = set()
+    handler._external_usage_totals = {}
     handler._sdk_input_tokens = 0
     handler._sdk_output_tokens = 0
     handler._sdk_cache_read_tokens = 0
@@ -2338,3 +2340,69 @@ def test_report_pricing_falls_back_after_provider_lookup_failure():
 
     assert cost == 5.0
     assert client.get_pricing.call_count == 2
+
+
+def test_external_usage_ledger_combines_agent_usage_deduplicates_and_prices_browser():
+    handler = make_handler()
+    handler._emit_estimated_metrics = Mock()
+    handler._last_agent = SimpleNamespace(model=SimpleNamespace(config={"model_id": "wrong"}))
+    handler.models_client = SimpleNamespace(get_pricing=Mock(return_value=SimpleNamespace(
+        input=3, output=6, cache_read=1, cache_write=2,
+    )))
+    handler.coordinator.update_usage("agent", rb._AgentUsageEntry(input_tokens=100), "litellm", "main")
+    usage = dict(inference_id="one", provider="litellm", model="browser", input_tokens=20,
+                 output_tokens=10, cache_read_tokens=4, cache_write_tokens=2, inference_time_ms=50)
+    handler.record_external_model_usage(usage)
+    handler.record_external_model_usage(usage)
+    handler.models_client.get_pricing.assert_called_with("browser")
+    totals = handler.coordinator.current_usage()
+    assert (totals.input_tokens, totals.output_tokens, totals.cache_read_tokens, totals.cache_write_tokens) == (120, 10, 4, 2)
+    assert totals.cost == pytest.approx(128 / 1_000_000)
+    assert totals.inference_time_ms == 50
+    row = next(row for row in handler.model_usage() if row["model"] == "browser")
+    assert row["model_calls"] == 1
+    assert row["total_tokens"] == 30
+    snapshot = handler.coordinator._handler_usage["external:OP_TEST:litellm:browser"][2]
+    handler.record_external_model_usage({**usage, "inference_id": "two"})
+    assert snapshot.input_tokens == 20
+    assert handler.coordinator.current_usage().input_tokens == 140
+    # An ordinary agent update cannot overwrite external usage.
+    handler.coordinator.update_usage("agent", rb._AgentUsageEntry(input_tokens=200), "litellm", "main")
+    assert handler._operation_usage_totals()["input_tokens"] >= 240
+
+
+def test_external_usage_concurrent_and_operation_isolation():
+    from concurrent.futures import ThreadPoolExecutor
+
+    handler = make_handler()
+    handler._emit_estimated_metrics = Mock()
+    usage = dict(provider="ollama", model="local", input_tokens=2, output_tokens=1)
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        list(executor.map(lambda index: handler.record_external_model_usage(
+            {**usage, "inference_id": str(index % 10)}), range(40)))
+    assert handler.coordinator.current_usage().input_tokens == 20
+    other = make_handler()
+    other._emit_estimated_metrics = Mock()
+    other.record_external_model_usage({**usage, "inference_id": "0"})
+    assert other.coordinator.current_usage().input_tokens == 2
+    handler._pricing_override_configured = True
+    handler.record_external_model_usage({**usage, "inference_id": "override"})
+    assert handler.coordinator.current_usage().cost > 0
+
+
+def test_external_usage_budget_and_persisted_report_rows():
+    handler = make_handler()
+    baseline = handler._budgeted_usage_totals()["total_tokens"]
+    handler.record_external_model_usage(dict(
+        inference_id="snapshot", provider="litellm", model="browser", input_tokens=300, output_tokens=100,
+    ))
+    handler.budget_max_duration = None
+    handler.budget_max_tokens = 200
+    assert handler._budgeted_usage_totals()["total_tokens"] == baseline + 400
+    assert handler.get_budget_progress() >= 100
+    with patch("modules.tools.memory.persist_operation_model_metrics") as persist:
+        handler.emit_model_usage_snapshot()
+    rows = persist.call_args.args[0]
+    browser_row = next(row for row in rows if row["model"] == "browser")
+    assert browser_row["total_tokens"] == 400
+    assert browser_row["cost"] == pytest.approx(0.0005)

@@ -461,7 +461,7 @@ const runAutoAssessment = async () => {
           if (message) loggingService.info(message);
         }
         else if (event.type === 'target_availability') {
-          const message = `Target availability ${event.status} ${event.target}: ${event.reason || ''}`;
+          const message = `🎯 Target availability ${event.status} ${event.target}: ${event.reason || ''}`;
           if (event.status === 'unavailable') loggingService.error(message);
           else if (event.status === 'retrying') loggingService.warn(message);
           else loggingService.info(message);

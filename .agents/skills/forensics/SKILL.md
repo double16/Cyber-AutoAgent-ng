@@ -126,6 +126,21 @@ sed -n '1250,1270p' <log_path>
 ```
 *Preserve exact line numbers when reporting findings.*
 
+### "Inspect browser failures"
+
+For browser navigation or action failures, inspect `artifacts/browser-chromium.log` inside the selected
+operation directory, alongside `cyber_operations.log` and relevant LLM traces. This log contains Chromium
+process output and may explain browser startup, disconnection, or crash symptoms.
+
+```bash
+rg -n -i "error|fatal|crash|signal|disconnect|timeout" <operation_path>/artifacts/browser-chromium.log
+```
+
+Read surrounding lines and correlate timestamps with the failed browser call in the operation log.
+Distinguish routine Chromium warnings from evidence of a process exit or crash; an action timeout alone
+does not establish that Chromium crashed. If the file is missing or empty, report that limitation and
+continue with other evidence.
+
 ### "Query the operation database"
 
 Use the SQLite database for structured workflow state when it is available. This is an optional source: a

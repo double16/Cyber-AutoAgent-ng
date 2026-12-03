@@ -333,25 +333,39 @@ def test_unbound_lookup_leaves_operation_attribution_to_the_operation_handler(sc
 
 
 @pytest.mark.parametrize("invalid", [False, True])
-def test_role_call_diagnostics_correlate_success_and_failure(scripted_service, invalid):
+@pytest.mark.parametrize("role", ["technique_judge", "technique_trigger_matcher"])
+def test_role_call_diagnostics_correlate_success_and_failure(scripted_service, invalid, role):
     from modules.techniques.service import Feedback
 
     service = scripted_service.service
     events = []
     service.events.callback = events.append
-    service.runner = lambda *_: "invalid" if invalid else '{"score": 1, "reason": "Useful"}'
+    def runner(*_):
+        if role == "technique_trigger_matcher":
+            assert events[-1]["type"] == "workflow_activity"
+            assert events[-1]["status"] == "started"
+        return "invalid" if invalid else '{"score": 1, "reason": "Useful"}'
+
+    service.runner = runner
     with service.events.scope(
         component_id="method", stage="source_selection", requirement_id="r1", correction_attempt=1
     ):
         if invalid:
             with pytest.raises(ValueError):
-                service._json("technique_judge", "Review", Feedback)
+                service._json(role, "Review", Feedback)
         else:
-            assert service._json("technique_judge", "Review", Feedback).score == 1
-    assert len(events) == 1
-    event = events[0]
+            assert service._json(role, "Review", Feedback).score == 1
+    assert len(events) == (3 if role == "technique_trigger_matcher" else 1)
+    event = events[-1]
     assert event["type"] == "technique_model_call"
     assert event["status"] == ("failed" if invalid else "completed")
     assert event["role_calls"] == 1 and event["elapsed_seconds"] >= 0
     assert event["component_id"] == "method" and event["requirement_id"] == "r1"
     assert event["correction_attempt"] == 1 and event["expected_schema"] == "Feedback"
+    if role == "technique_trigger_matcher":
+        start, finish = events[:2]
+        assert start["call_id"] == finish["call_id"] == event["call_id"]
+        assert finish["status"] == event["status"]
+        assert start["label"] == "Technique matching"
+        assert start["action"] == role
+        assert start["component_id"] == finish["component_id"] == "method"
