@@ -26,6 +26,9 @@ AUTHORING_ADDITIONS = (
 )
 
 REVIEW_GUIDANCE = (
+    "Do not invent fixture-only restrictions. Conventional bounded read-only system-file probes "
+    "are valid examples for scoped file-read testing unless explicit restrictions prohibit them. "
+    "Prefer fixtures when available; distinguish file reads from executable inclusion and modification. "
     "Judge completeness against the supplied request, requirements and applicable restrictions. "
     "Do not turn author enrichment preferences into additional rejection criteria. "
     "Use model knowledge and reasoning to synthesize original procedures from "
@@ -79,7 +82,11 @@ class PreservationReview(BaseModel):
     subject_preserved: StrictBool
     mechanisms_preserved: StrictBool
     deliverables_preserved: StrictBool
-    additions: list[str] = Field(max_length=16)
+    additions: list[str] = Field(
+        max_length=16, description="Unrelated mandatory deliverables or invented restrictions only. "
+        "Put compatible phase framing, controls and examples in allowed_clarifications.",
+    )
+    allowed_clarifications: list[str] = Field(default_factory=list, max_length=16)
     omissions: list[str] = Field(max_length=16)
     references: list[Literal[
         "original_request", "component_request", "requirements", "phase_contexts", "constraints",
@@ -100,7 +107,9 @@ PRESERVATION_RULES = (
     "obligations or prohibitions, including converting optional content into forbidden content. "
     "Operation terminal dispositions and completed target execution are not reusable "
     "methodology deliverables. Preserve explicitly requested CVEs and legitimate restrictions. "
-    "Report subject, mechanism and deliverable preservation, additions and omissions. "
+    "Report subject, mechanism and deliverable preservation, prohibited additions and omissions. "
+    "Record compatible phase framing, examples, controls and evidence requirements in "
+    "allowed_clarifications, never additions. "
     "Python derives approval from these findings; do not return a separate approval decision. "
     "Clarifying phase framing and abstracting incidental target details are allowed when requested "
     "methods and deliverables remain intact. "
@@ -113,7 +122,7 @@ PRESERVATION_RULES = (
 def emit_preservation_review(service, review):
     """Expose semantic findings without leaking generated secrets in nested lifecycle fields."""
     findings = review.model_dump()
-    for key in ("additions", "omissions"):
+    for key in ("additions", "omissions", "allowed_clarifications"):
         findings[key] = [service._safe_feedback(value) for value in findings[key]]
     findings["reason"] = service._safe_feedback(review.reason)
     service.events.emit("technique_request_review", findings=findings)

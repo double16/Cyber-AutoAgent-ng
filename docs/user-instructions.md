@@ -230,6 +230,7 @@ Browser operations and typed login actions share the following timeout. Docker C
 
 | Variable | Default | Description |
 |----------|---------|-------------|
+| `BROWSER_STAGEHAND_LOG_LEVEL` | `warn` | SDK diagnostic level: off, error, warn, info, debug; secrets are redacted. |
 | `BROWSER_DEFAULT_TIMEOUT` | `240000` | Browser timeout in milliseconds, including typed login actions. |
 
 ## Operation modules
@@ -261,8 +262,8 @@ existing plaintext credential rows are migrated when that key is first configure
 the previous-key variable can be removed. Keep the active key available for every future operation that needs those
 credentials: unavailable keys fail closed rather than exposing or silently replacing a payload. When no key is
 configured, restrict access to the output directory and its backups to the assessment user. Secret values are masked
-in reports, logs, UI events, and trace exports, but must not be committed to source control or copied into task
-artifacts.
+in reports, UI events, and trace exports. Browser inference prompts and responses use the shared
+redaction helpers described below; other sensitive page data may remain, so restrict log access.
 
 For a concise objective, common `username=... password=...`, `email=... password=...`, `api_key=...`, and
 `oauth2_client_id=... oauth2_client_secret=...` forms are moved into the credential store before the objective is
@@ -489,3 +490,60 @@ New tool calls and role results wait while retries are unresolved. Already-runni
 before cleanup; their results are discarded on confirmed failure. Resume explicitly with continuation
 after restoring the target. Checks preserve startup semantics;
 DNS or route success does not establish application health.
+
+### Browser model integration
+
+Browser tools require Stagehand `>=4.5.0,<5` and Playwright Chromium. Install the browser
+with `uv run playwright install chromium` after synchronizing Python dependencies. Docker
+installs Chromium during its build. Browser operations share one CDP browser session;
+Playwright retains network evidence, HAR, screenshots, dialogs, cookies, and downloads.
+
+Browser inference uses a Python provider callback with structured output.
+Ollama receives the requested JSON Schema through its native `format` parameter; other
+configured providers use LiteLLM schema output. Explicit unsupported-format errors trigger
+one retry using a schema instruction, and subsequent requests in that browser session use
+the fallback. Responses are parsed, repaired when necessary, and validated against the
+requested schema before Stagehand receives them. Connection and authentication errors
+do not trigger this fallback. Existing provider credentials and `OLLAMA_HOST` apply.
+
+Browser provider callbacks use these optional standard provider keys. Providers configured
+through LiteLLM continue to use their existing credential and endpoint settings.
+
+For browser inference diagnosis, operation logs include Stagehand prompts, raw provider responses,
+validated structured responses, and provider error details after applying the shared redaction helpers.
+Recognized credential patterns and registered runtime secrets are masked. Other sensitive page data may
+remain visible, so restrict access to operation logs and their backups accordingly.
+
+| Variable | Default | Browser provider |
+|----------|---------|------------------|
+| `OPENAI_API_KEY` | Unset | OpenAI |
+| `ANTHROPIC_API_KEY` | Unset | Anthropic |
+| `GOOGLE_API_KEY` | Unset | Google |
+| `GROQ_API_KEY` | Unset | Groq |
+| `CEREBRAS_API_KEY` | Unset | Cerebras |
+
+Navigation and Stagehand browser processing use `BROWSER_DEFAULT_TIMEOUT` (milliseconds).
+During actions and observations, this clock pauses only while a provider inference request
+is running, then resumes with its remaining time. Each inference request, including an
+unsupported-structured-output retry, has its own configured provider deadline:
+`OLLAMA_TIMEOUT` (seconds, default 120), `LITELLM_TIMEOUT` (seconds, default 600), or
+Bedrock's 1200 seconds. All providers use Python callbacks so inference can be timed separately
+from DOM processing and RPC waits. Google model names and `GOOGLE_API_KEY` are forwarded
+through LiteLLM's Gemini provider.
+
+When Chrome reports that the operation's browser profile is in use, browser startup retries
+once with a temporary profile. Existing profile locks remain untouched. Saved cookies and
+local storage are restored from `browser_profile/session-state.json` when available, and
+session state continues to be saved there on shutdown. Other Chrome profile data, such as
+browser caches, is not copied. The temporary profile is removed when the browser closes.
+
+Browser action timeouts have uncertain outcomes. The browser automatically restarts and reopens
+the last HTTP(S) URL without replaying the action. A single new action-created tab becomes the
+working page; several new tabs produce an ambiguity error. Tab discovery waits one second
+for cross-client target notifications to settle and ignores tabs already closed during that window.
+After a timeout, the tool still reports an uncertain action outcome even when recovery succeeds.
+Inspect the recovered page before deciding whether another action is needed.
+
+SDK diagnostics use `BROWSER_STAGEHAND_LOG_LEVEL` (default `warn`). Messages and structured
+metadata pass through shared redaction before logging; the SDK's raw stderr rendering is bypassed.
+Provider responses also retain available token usage and completion reasons for Stagehand.

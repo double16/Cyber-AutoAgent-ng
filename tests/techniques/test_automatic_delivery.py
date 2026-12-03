@@ -328,6 +328,34 @@ def test_sdk_delivers_after_fitting_and_persists_before_provider_dispatch(prepar
     assert len(model.calls) == 1
 
 
+def test_periodic_matching_preserves_task_delivery_limit(prepared, monkeypatch):
+    p = prepared
+    c = p.context
+    c.defer_matching = True
+    c.lookup.subjects = [{"id": "subject"}]
+    matches = []
+
+    def match(role, prompt, schema):
+        matches.append(role)
+        return schema.model_validate({"matches": [{
+            "trigger_id": "t1", "subject_id": "subject", "observation_reference": "o1",
+        }]})
+
+    monkeypatch.setattr(p.service, "_json", match)
+    c.observe("initial", "initial")
+    c.flush()
+    hook = delivery.AutomaticGuidanceHook(c)
+    hook.before_model(p.event)
+    for index in range(10):
+        c.observe(f"new source {index}", str(index))
+        c.flush()
+        hook.before_model(p.event)
+    assert len(matches) == 3
+    assert p.select.call_count == 1
+    assert len(delivery.task_uses(p.service, "op", "task")) == 1
+    assert len(p.agent.messages[0]["content"]) == 2
+
+
 def test_obsolete_generation_not_replayed_but_historical_delivery_retained(prepared):
     p = prepared
     delivery.AutomaticGuidanceHook(p.context).before_model(p.event)

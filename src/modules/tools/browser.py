@@ -17,7 +17,7 @@ from collections.abc import Mapping
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from http.cookies import SimpleCookie
-from typing import Any, get_args, get_origin
+from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse, urlsplit, urlunsplit
 
 from playwright.async_api import (
@@ -33,14 +33,15 @@ from playwright.async_api import (
 from playwright.async_api import Error as PlaywrightError
 from pymitter import EventEmitter
 from six import StringIO
-from stagehand import Stagehand, StagehandConfig, StagehandPage
-from stagehand.context import StagehandContext
-from stagehand.llm.client import LLMClient
 from strands import tool
 from tldextract import tldextract
 
 from modules import __version__
-from modules.utils.json_repair import repair_json_text, strip_js_comments
+from modules.tools.browser_stagehand import REDIRECT_STATUSES, StagehandConfig
+from modules.tools.browser_stagehand import BrowserSession as Stagehand
+
+StagehandPage = Page
+StagehandContext = BrowserContext
 
 logger = logging.getLogger(__name__)
 _BROWSER_OP_DEPTH = contextvars.ContextVar("browser_op_depth", default=0)
@@ -50,6 +51,8 @@ _BROWSER_RETRIABLE_ERRORS = (
     "Most likely because of a navigation",
     "browser has been closed",
     "Target closed",
+    "Page crashed",
+    "Target crashed",
 )
 _PAGE_CHANGE_POLL_INTERVAL_SECONDS = 0.25
 _MAX_PAGE_CHANGE_TIMEOUT_SECONDS = 60
@@ -57,6 +60,10 @@ _FORM_CONTROL_DIAGNOSTIC_LIMIT = 100
 _FORM_ACTION_EVENT_CAPTURE_KEY = "__cyber_autoagent_form_action_events__"
 _ACTION_RESULT_FIELD_MISSING = object()
 _LAST_INTERACTION_RECEIPTS: list[dict[str, Any]] = []
+
+
+class BrowserTabAmbiguity(RuntimeError):
+    """An action opened several tabs without a unique next working page."""
 
 
 def latest_browser_interaction_receipts() -> list[dict[str, Any]]:
@@ -93,25 +100,6 @@ async def _interaction_response_receipts(requests: list[Request]) -> list[dict[s
     return receipts
 
 
-def _structured_output_is_unavailable(error: BaseException) -> bool:
-    """Return whether an LLM provider rejected a structured-output request."""
-
-    pending: list[BaseException | None] = [error]
-    seen: set[int] = set()
-    while pending:
-        current = pending.pop()
-        if current is None or id(current) in seen:
-            continue
-        seen.add(id(current))
-        message = str(current).lower()
-        if "structured output" in message and (
-            "unavailable" in message or "not supported" in message
-        ):
-            return True
-        pending.extend((current.__cause__, current.__context__))
-    return False
-
-
 def _normalized_page_content(content: str) -> str:
     """Return a stable, compact representation for rendered-page comparisons."""
 
@@ -146,6 +134,15 @@ def _browser_action_category(action: str) -> str:
     if re.match(r"^(click|press|submit)\b", normalized_action):
         return "activation"
     return "other"
+
+
+async def _new_action_pages(context, previous_pages):
+    """Allow cross-client target notifications to settle before selecting a tab."""
+    await asyncio.sleep(1)
+    return [
+        page for page in context.pages
+        if page not in previous_pages and not page.is_closed()
+    ]
 
 
 def _stagehand_action_failure_reason(message: str) -> str:
@@ -528,194 +525,6 @@ class InteractionCollector:
         )
 
 
-class LLMClientJSONResponsePatch(LLMClient):
-    """
-    Response content is expected to be in JSON format when response_format is specified, but the model doesn't always
-    do so.
-    """
-    codeblock_re = re.compile(
-        r"```(?:json|JSON)?\s*(.*?)\s*```",
-        re.DOTALL,
-    )
-
-    def __init__(self, inner_llm: LLMClient):
-        self._inner_llm = inner_llm
-        self._structured_output_unsupported_models: set[str] = set()
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._inner_llm, name)
-
-    def extract_json_block(self, text: str) -> str:
-        """
-        If there's a ```json ...``` code block, return its payload.
-        If multiple blocks exist, pick the first that parses as JSON after cleaning.
-        Otherwise return the original text.
-        """
-        blocks = [m.group(1) for m in self.codeblock_re.finditer(text)]
-        if not blocks:
-            return text
-
-        # Prefer a block that becomes valid JSON after comment stripping.
-        for b in blocks:
-            candidate = repair_json_text(b)
-            try:
-                json.loads(candidate)
-                return candidate
-            except Exception:
-                continue
-
-        # fallback: first block raw
-        return blocks[0].strip()
-
-    def strip_js_comments(self, text: str) -> str:
-        """
-        Remove // and /* */ comments while preserving content inside strings.
-        """
-        return strip_js_comments(text)
-
-    def response_format_has_root_elements_model(self, response_format: Any) -> bool:
-        """
-        True if response_format *looks like* a Pydantic model that has an `elements` field at the root.
-
-        Supports:
-          - Pydantic v2 model class (preferred)
-          - Pydantic v1 model class (fallback)
-          - Optional[T] / Union[T, None] wrappers
-        """
-        if response_format is None:
-            return False
-
-        # Unwrap Optional/Union wrappers (e.g., Optional[MyModel])
-        origin = get_origin(response_format)
-        if origin is not None:
-            args = [a for a in get_args(response_format) if a is not type(None)]
-            if len(args) == 1:
-                response_format = args[0]
-
-        # Must be a class/type (Pydantic models are classes)
-        if not isinstance(response_format, type):
-            return False
-
-        # Pydantic v2: model_fields
-        model_fields = getattr(response_format, "model_fields", None)
-        if isinstance(model_fields, dict):
-            return "elements" in model_fields
-
-        # Pydantic v1: __fields__
-        fields = getattr(response_format, "__fields__", None)
-        if isinstance(fields, dict):
-            return "elements" in fields
-
-        return False
-
-    def _model_cache_key(self, model: str | None) -> str:
-        """Return a stable key for a model's structured-output capability."""
-
-        if model:
-            return model
-        default_model = getattr(self._inner_llm, "default_model", None)
-        return default_model if isinstance(default_model, str) and default_model else "<default>"
-
-    @staticmethod
-    def _messages_with_json_instruction(
-        messages: list[dict[str, str]], response_format: Any
-    ) -> list[dict[str, str]]:
-        """Request JSON explicitly when provider-level schema enforcement is unavailable."""
-
-        adjusted_messages = messages.copy() if messages else []
-        if hasattr(response_format, "model_json_schema"):
-            result_schema = json.dumps(response_format.model_json_schema())
-        else:
-            result_schema = str(response_format)
-        adjusted_messages.insert(
-            1,
-            {
-                "role": "system",
-                "content": f"Format results as valid JSON matching this schema:\n{result_schema}",
-            },
-        )
-        return adjusted_messages
-
-    async def create_response(
-            self,
-            *,
-            messages: list[dict[str, str]],
-            model: str | None = None,
-            function_name: str | None = None,
-            **kwargs: Any,
-    ) -> dict[str, Any]:
-        response_format = kwargs.get("response_format")
-        has_response_format = "response_format" in kwargs
-        request_messages = (
-            self._messages_with_json_instruction(messages, response_format)
-            if has_response_format
-            else messages
-        )
-        model_key = self._model_cache_key(model)
-        request_kwargs = kwargs.copy()
-        using_prompt_fallback = has_response_format and model_key in self._structured_output_unsupported_models
-        if using_prompt_fallback:
-            request_kwargs.pop("response_format")
-
-        try:
-            response = await self._inner_llm.create_response(
-                messages=request_messages,
-                model=model,
-                function_name=function_name,
-                **request_kwargs,
-            )
-        except Exception as error:
-            if not has_response_format or using_prompt_fallback or not _structured_output_is_unavailable(error):
-                raise
-
-            self._structured_output_unsupported_models.add(model_key)
-            logger.warning(
-                "Browser LLM model %s rejected structured output; retrying with prompt-directed JSON.",
-                model_key,
-            )
-            fallback_kwargs = kwargs.copy()
-            fallback_kwargs.pop("response_format")
-            response = await self._inner_llm.create_response(
-                messages=request_messages,
-                model=model,
-                function_name=function_name,
-                **fallback_kwargs,
-            )
-
-        if not has_response_format:
-            return response
-        if "choices" not in response:
-            return response
-        if not isinstance(response.choices, list):
-            return response
-        choices = response.choices
-        if not choices:
-            return response
-        for choice in choices:
-            content = choice.message.content
-            if not isinstance(content, str) or not content.strip():
-                continue
-
-            logger.info("Attempting to clean JSON: %s", content)
-            extracted = self.extract_json_block(content)
-            cleaned = repair_json_text(extracted)
-            logger.info("Cleaned JSON: %s", content)
-
-            # If it's valid JSON, replace content with a normalized JSON string
-            try:
-                obj = json.loads(cleaned)
-                if self.response_format_has_root_elements_model(response_format) and isinstance(obj, list):
-                    obj = {"elements": obj}
-            except Exception:
-                # leave as-is if we can't safely make it valid JSON
-                logger.info("Unabled to clean JSON: %s", content)
-                continue
-
-            choice.message.content = json.dumps(obj, ensure_ascii=True)
-
-        return response
-
-
 class BrowserService(EventEmitter):
     _initialized = False
 
@@ -737,7 +546,7 @@ class BrowserService(EventEmitter):
     ):
         super().__init__()
         api_key = None
-        # Stagehand internally uses litellm. so we ensure the model name is as per what is required by litellm
+        # Custom provider callbacks retain LiteLLM-compatible model identifiers.
         if provider == "bedrock":
             model = f"bedrock/{model}"
             if os.getenv("AWS_BEARER_TOKEN_BEDROCK"):
@@ -755,6 +564,7 @@ class BrowserService(EventEmitter):
             "args": [
                 "--disable-blink-features=AutomationControlled",
                 "--disable-smooth-scrolling",
+                "--disable-dev-shm-usage",
                 "--ignore-certificate-errors",
             ],
             "ignoreHTTPSErrors": True,
@@ -768,6 +578,10 @@ class BrowserService(EventEmitter):
             launch_options["extra_http_headers"] = extra_http_headers
 
         if self.artifacts_dir:
+            launch_options["args"].extend([
+                "--enable-logging",
+                f"--log-file={os.path.join(self.artifacts_dir, 'browser-chromium.log')}",
+            ])
             launch_options["downloads_path"] = os.path.join(
                 self.artifacts_dir, "browser_downloads"
             )
@@ -805,6 +619,8 @@ class BrowserService(EventEmitter):
         self._active_ops_peak: int = 0
         self._active_ops_violations: int = 0
         self.recent_requests: deque[Request] = deque(maxlen=128)
+        self._bound_page = None
+        self._page_listeners = []
 
         def _loop_runner() -> None:
             loop = asyncio.new_event_loop()
@@ -820,8 +636,6 @@ class BrowserService(EventEmitter):
 
         # Stagehand instance will be used exclusively from the dedicated event loop
         self.stagehand = Stagehand(self.stagehand_config)
-        if self.stagehand.llm:
-            self.stagehand.llm = LLMClientJSONResponsePatch(self.stagehand.llm)
 
     async def run_in_browser_loop(self, coro_factory):
         """Run a coroutine factory on the dedicated browser event loop.
@@ -838,6 +652,9 @@ class BrowserService(EventEmitter):
             depth = _BROWSER_OP_DEPTH.get()
             token = _BROWSER_OP_DEPTH.set(depth + 1)
             try:
+                if getattr(self, "_crashed", False) and coro_factory.__name__ not in ("_inner_close", "_inner"):
+                    raise RuntimeError("Browser renderer crashed; navigate again before interacting. "
+                                       "Any interrupted action has an uncertain outcome and was not replayed.")
                 logger.debug("[BROWSER] begin coroutine %s", coro_factory.__qualname__)
                 return await coro_factory()
             finally:
@@ -872,7 +689,12 @@ class BrowserService(EventEmitter):
                         self._active_ops_violations,
                     )
                 try:
-                    return await _run_with_depth()
+                    try:
+                        return await _run_with_depth()
+                    except Exception as error:
+                        if any(marker in str(error) for marker in ("Page crashed", "Target crashed")):
+                            self._mark_crashed()
+                        raise
                 finally:
                     logger.debug(
                         "[BROWSER] released op_lock (depth=%d) %s",
@@ -954,70 +776,96 @@ class BrowserService(EventEmitter):
             logger.info("Initializing browser")
             await self.stagehand.init()
             self._initialized = True
-
-            self.context.set_default_timeout(self.default_timeout)
-            self.context.set_default_navigation_timeout(self.default_timeout)
-
-            self.page.set_default_timeout(self.default_timeout)
-            self.page.set_default_navigation_timeout(self.default_timeout)
-
-            async def handle_dialog(dialog: Dialog):
-                """Auto accept all dialogs"""
-
-                async def _accept_and_emit():
-                    await dialog.accept()
-                    await self.emit_async("dialog", dialog)
-
-                await self.run_in_browser_loop(_accept_and_emit)
-
-            async def handle_download(download: Download):
-                """Auto-save downloads to artifacts_dir"""
-                download_path = os.path.join(
-                    self.artifacts_dir,
-                    f"download_{time.time_ns()}_{download.suggested_filename}",
-                )
-
-                async def _save_and_emit():
-                    await download.save_as(download_path)
-                    await self.emit_async("download", download_path)
-
-                await self.run_in_browser_loop(_save_and_emit)
-
-            self.page.on("dialog", handle_dialog)
-            self.page.on("download", handle_download)
-
-            def remember_request(request: Request) -> None:
-                self.recent_requests.append(request)
-
-            self.page.on("request", remember_request)
-
-            for event_name in (
-                    "request",
-                    "response",
-                    "requestfailed",
-                    "requestfinished",
-                    "console",
-            ):  # type: Any
-                self.page.on(
-                    event_name,
-                    functools.partial(
-                        lambda event, payload: self.emit_async(event, payload),
-                        event_name,
-                    ),
-                )
+            self._bind_page()
 
         await self.run_in_browser_loop(_inner)
 
-    async def reset(self):
+    def _bind_page(self):
+        """Attach service listeners to the selected working page."""
+        if self._bound_page is not None and not self._bound_page.is_closed():
+            for event, listener in self._page_listeners:
+                self._bound_page.remove_listener(event, listener)
+        self._bound_page = self.page
+        self._page_listeners = []
+
+        def bind(event, listener):
+            self.page.on(event, listener)
+            self._page_listeners.append((event, listener))
+
+        bind("crash", self._mark_crashed)
+
+        self.context.set_default_timeout(self.default_timeout)
+        self.context.set_default_navigation_timeout(self.default_timeout)
+
+        self.page.set_default_timeout(self.default_timeout)
+        self.page.set_default_navigation_timeout(self.default_timeout)
+
+        async def handle_dialog(dialog: Dialog):
+            """Auto accept all dialogs"""
+
+            async def _accept_and_emit():
+                await dialog.accept()
+                await self.emit_async("dialog", dialog)
+
+            await self.run_in_browser_loop(_accept_and_emit)
+
+        async def handle_download(download: Download):
+            """Auto-save downloads to artifacts_dir"""
+            download_path = os.path.join(
+                self.artifacts_dir,
+                f"download_{time.time_ns()}_{download.suggested_filename}",
+            )
+
+            async def _save_and_emit():
+                await download.save_as(download_path)
+                await self.emit_async("download", download_path)
+
+            await self.run_in_browser_loop(_save_and_emit)
+
+        bind("dialog", handle_dialog)
+        bind("download", handle_download)
+
+        def remember_request(request: Request) -> None:
+            self.recent_requests.append(request)
+
+        bind("request", remember_request)
+
+        for event_name in (
+                "request",
+                "response",
+                "requestfailed",
+                "requestfinished",
+                "console",
+        ):  # type: Any
+            bind(
+                event_name,
+                functools.partial(
+                    lambda event, payload: self.emit_async(event, payload),
+                    event_name,
+                ),
+            )
+
+    def _mark_crashed(self, *_):
+        """Invalidate the renderer without replaying an interrupted action."""
+        self._crashed = True
+        logger.error("Browser renderer crashed; explicit navigation is required for recovery")
+
+    async def reset(self, *, strict: bool = False):
         """Reset the Stagehand session if the browser context becomes invalid."""
 
         async def _inner_close():
             if self._initialized:
                 try:
-                    await self.stagehand.close()
+                    async with asyncio.timeout(10):
+                        await self.stagehand.close()
                 except Exception as exc:
                     logger.warning("Browser reset encountered error while closing: %s", exc)
+                    if strict:
+                        raise
                 self._initialized = False
+                self._bound_page = None
+                self._page_listeners = []
+                self._crashed = False
 
         await self.run_in_browser_loop(_inner_close)
 
@@ -1281,12 +1129,15 @@ class BrowserService(EventEmitter):
 
                     har_entry_response["_body_capture_status"] = "unavailable"
                     try:
-                        async with asyncio.timeout(60):
-                            content = await response.body()
-                        har_entry_response["bodySize"] = len(content)
-                        content_type = all_response_headers.get("content-type", "")
-                        har_entry_response["content"] = form_har_body(content_type, content)
-                        har_entry_response["_body_capture_status"] = "available"
+                        if response.status in REDIRECT_STATUSES:
+                            har_entry_response["_body_capture_status"] = "redirect"
+                        else:
+                            async with asyncio.timeout(60):
+                                content = await response.body()
+                            har_entry_response["bodySize"] = len(content)
+                            content_type = all_response_headers.get("content-type", "")
+                            har_entry_response["content"] = form_har_body(content_type, content)
+                            har_entry_response["_body_capture_status"] = "available"
                     except builtins.TimeoutError:
                         har_entry_response["_body_capture_status"] = "timeout"
                     except PlaywrightError as error:
@@ -1523,6 +1374,12 @@ def initialize_browser(
     global _BROWSER
     _BROWSER = BrowserService(provider, model, artifacts_dir, extra_http_headers, proxy)
     return _BROWSER
+
+
+def set_browser_usage_callback(callback) -> None:
+    """Bind operation accounting without opening a browser or resetting its session."""
+    if _BROWSER is not None:
+        _BROWSER.stagehand_config.usage_callback = callback
 
 
 @asynccontextmanager
@@ -1859,6 +1716,10 @@ async def browser_goto_url(url: str):
 
             return await browser.run_in_browser_loop(_impl)
 
+        if getattr(browser, "_crashed", False):
+            await browser.reset()
+            await browser.ensure_init()
+
         async def _perform_navigation():
             async def _impl() -> str:
                 async with browser.interaction_context_capture(
@@ -1868,14 +1729,13 @@ async def browser_goto_url(url: str):
                         await browser.page.goto(url)
                     snapshot = await _save_rendered_page(browser)
 
-                    async with browser.timeout():
-                        observations = "\n".join(
-                            obs.description for obs in await browser.page.observe(
-                                    f"{url} was just opened. "
-                                    "give all important elements on the page that might be relevant to the next action. "
-                                    "observe the overall state of the page to understand the purpose of the page."
-                                )
-                        )
+                    observations = "\n".join(
+                        obs.description for obs in await browser.page.observe(
+                                f"{url} was just opened. "
+                                "give all important elements on the page that might be relevant to the next action. "
+                                "observe the overall state of the page to understand the purpose of the page."
+                            )
+                    )
                     summary = await interaction_context.summarize()
                     return f"<observations>\n{observations}\n</observations>\n{snapshot}\n{summary}"
 
@@ -2098,6 +1958,11 @@ async def browser_perform_action(
 
     Constraints:
         - Exactly one atomic action per call.
+        - Inspect the current page before requesting a control from another page.
+        - Execution success does not prove workflow success; verify the resulting state.
+        - A timeout leaves the action outcome uncertain. Automatic recovery reopens
+          the last URL without replaying the action; inspect state before retrying.
+        - One new tab becomes the working page; multiple new tabs are ambiguous.
         - Allowed: one click, one input, one selection, one submit.
         - Not allowed: combined actions in one instruction.
         - Wrong: "Click login then enter password"
@@ -2141,6 +2006,7 @@ async def browser_perform_action(
             ) as interaction_context:
                 before_content = await browser.page.content() if wait_for_page_change else ""
                 attempt_diagnostics = []
+                action_selections = []
                 normalized_action_result: _NormalizedActionResult | None = None
                 for attempt_number in range(1, 3):
                     before_controls = await _safe_form_control_snapshot(browser.page)
@@ -2154,9 +2020,48 @@ async def browser_perform_action(
                             if attempt_number == 1
                             else _stagehand_retry_instruction(action, before_controls)
                         )
-                        async with browser.timeout():
-                            act_result = await browser.page.act(action_instruction)
+                        recovery_url = str(browser.page.url)
+                        previous_pages = set(browser.context.pages)
+                        act_result = await browser.page.act(action_instruction)
+                        new_pages = await _new_action_pages(browser.context, previous_pages)
+                        if len(new_pages) == 1:
+                            await browser.stagehand.select_page(new_pages[0])
+                            browser._bind_page()
+                        elif len(new_pages) > 1:
+                            raise BrowserTabAmbiguity(
+                                "Multiple new tabs opened; action was not replayed: "
+                                + ", ".join(page.url for page in new_pages)
+                            )
+                    except (TimeoutError, builtins.TimeoutError) as error:
+                        # Cancelling the RPC wait does not stop remote execution.
+                        browser._crashed = True
+                        try:
+                            current_url = str(browser.page.url)
+                            if urlparse(current_url).scheme in {"http", "https"}:
+                                recovery_url = current_url
+                        except Exception:
+                            pass
+                        try:
+                            await browser.reset(strict=True)
+                            await browser.ensure_init()
+                            if urlparse(recovery_url).scheme not in {"http", "https"}:
+                                raise RuntimeError("No HTTP(S) recovery URL is available")
+                            await browser.page.goto(recovery_url)
+                            browser._crashed = False
+                        except Exception as recovery_error:
+                            browser._crashed = True
+                            raise RuntimeError(
+                                "Action outcome uncertain after timeout; automatic recovery failed"
+                            ) from recovery_error
+                        raise RuntimeError(
+                            "Action outcome uncertain after timeout; browser recovered without replaying action"
+                        ) from error
+                    except BrowserTabAmbiguity:
+                        raise
                     except Exception as error:
+                        if act_result is not None:
+                            # A completed action must not be repeated because tab adoption failed.
+                            raise
                         action_error = error
                     finally:
                         after_controls = await _safe_form_control_snapshot(browser.page)
@@ -2165,6 +2070,8 @@ async def browser_perform_action(
                             if event_capture_started
                             else []
                         )
+                    if isinstance(browser.stagehand, Stagehand):
+                        action_selections.extend(browser.stagehand.callback.action_selections)
                     control_changes = _form_control_change_summary(before_controls, after_controls)
                     normalized_action_result = _normalize_action_result(act_result)
                     if action_error is not None:
@@ -2195,6 +2102,8 @@ async def browser_perform_action(
                     **normalized_action_result.diagnostic(),
                     "attempt_count": len(attempt_diagnostics),
                     "attempts": attempt_diagnostics,
+                    "action_selections": action_selections,
+
                     "form_controls": control_changes,
                     "form_event_count": len(action_events),
                     "form_events": action_events,
@@ -2255,14 +2164,13 @@ async def browser_perform_action(
                         await browser.page.wait_for_load_state("networkidle", timeout=60000)
 
                 # Eagerly returning relevant observations to reduce agent tool calls
-                async with browser.timeout():
-                    observations = "\n".join(
-                        obs.description for obs in await browser.page.observe(
-                                f"`{action}` action was just performed. "
-                                "give all important elements on the page that might be relevant to the next action."
-                                "observe the overall state of the page to understand the purpose of the page."
-                            )
-                    )
+                observations = "\n".join(
+                    obs.description for obs in await browser.page.observe(
+                            f"`{action}` action was just performed. "
+                            "give all important elements on the page that might be relevant to the next action."
+                            "observe the overall state of the page to understand the purpose of the page."
+                        )
+                )
                 summary = await interaction_context.summarize()
                 receipts = await _interaction_response_receipts(interaction_context.requests)
                 har_match = re.search(r"\[Full HAR saved to ([^\]]+)\]", summary)
@@ -2317,8 +2225,7 @@ async def browser_observe_page(instruction: str | None = None) -> list[str]:
     async with get_browser() as browser:
         async def _impl():
             try:
-                async with browser.timeout():
-                    observations = await browser.page.observe(instruction)
+                observations = await browser.page.observe(instruction)
                 return [observation.description for observation in observations]
             except Exception as error:
                 if not isinstance(error, (TimeoutError, asyncio.TimeoutError)):

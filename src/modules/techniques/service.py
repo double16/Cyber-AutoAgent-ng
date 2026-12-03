@@ -162,11 +162,19 @@ class TechniqueService:
         call_id = str(uuid.uuid4())
         started = monotonic()
         status = "failed"
+        activity = {
+            "activity": "technique_matching", "action": role, "role": role,
+            "label": "Technique matching", "call_id": call_id,
+        }
+        if role == "technique_trigger_matcher":
+            self.events.emit("workflow_activity", status="started", **activity)
         try:
             output = self._json_output(role, prompt, schema, tools)
             status = "completed"
             return output
         finally:
+            if role == "technique_trigger_matcher":
+                self.events.emit("workflow_activity", status=status, **activity)
             self.events.emit("technique_model_call", role=role, expected_schema=schema.__name__,
                              call_id=call_id, status=status, role_calls=1,
                              elapsed_seconds=round(monotonic() - started, 3))

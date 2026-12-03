@@ -2,6 +2,7 @@
 
 ### Features
 
+- Upgrade Stagehand to >=4.5.0,<5 with provider callbacks, schema validation, and JSON repair fallback.
 - Add periodic target checks and terminate the operation when failed. Active tasks are marked pending.
 - Add 52 general web techniques and four retained specialized methods, with phase-specific
   procedures, independently reviewed sources, controlled comparisons and explicit limitations.
@@ -20,6 +21,7 @@
 
 ### Fixes
 
+- Include Chromium process logs in the forensics skill's browser failure investigation playbook.
 - Record controller-owned execution receipts for authenticated HTTP requests so successful,
   subject-matched requests with valid task-local artifacts can satisfy execution requirements.
 - Migrate built-in tools to the current Strands SDK, preserving HTTP execution receipts in

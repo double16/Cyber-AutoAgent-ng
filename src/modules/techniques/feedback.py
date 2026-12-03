@@ -43,11 +43,20 @@ class ContributionFeedback(BaseModel):
         "helpful_contribution is true. Otherwise return the empty string; explain neutrality in reason.",
     )
     misleading_or_harmful: StrictBool = Field(
-        description="Whether misleading guidance or harmful effects were observed. "
+        description="Whether defective guidance or effects attributable to following it were observed. "
+        "Worker deviation from correct guidance alone does not qualify. "
         "When false, harmful_effect must be the empty string.",
     )
+    negative_attribution: Literal["guidance", "worker_deviation", "unresolved"] | None = Field(
+        default=None, description="Attribute negative observations to defective guidance, worker deviation, "
+        "or unresolved causality. A negative technique score requires guidance attribution supported by mappings.",
+    )
+    worker_deviations: list[str] = Field(
+        default_factory=list, description="Observed worker mistakes independent of guidance defects; "
+        "ignoring correct guidance does not independently lower its score.",
+    )
     harmful_effect: str = Field(
-        max_length=4000, description="Describe observed misleading guidance or harm only when "
+        max_length=4000, description="Describe the guidance defect or the effect attributable to following it only when "
         "misleading_or_harmful is true. Otherwise return the empty string.",
     )
     reason: str = Field(min_length=1, max_length=2000)
@@ -106,7 +115,12 @@ USEFULNESS_RUBRIC = SECURITY_INTERPRETATION + (
     "For an exclusion, show how the delivered criterion was applied; absence of observed inputs alone "
     "does not establish use. Helpful means a demonstrated contribution; neutral means not_used or "
     "contribution_unestablished; negative requires observed misleading guidance or harmful effects. "
-    "Mixed helpful and harmful effects remain negative. Incomplete execution, no confirmed vulnerabilities, "
+    "Attribute negative findings to guidance, worker_deviation or unresolved using negative_attribution. "
+    "Only defects in guidance or effects attributable to following it justify misleading_or_harmful=true. "
+    "Record worker mistakes or ignored correct restrictions in worker_deviations; they do not lower "
+    "the technique score. Unresolved material attribution requires repair or pending feedback. "
+    "Helpful contribution can coexist with worker deviations. Mixed helpful and harmful effects of guidance "
+    "remain negative. Incomplete execution, no confirmed vulnerabilities, "
     "conditional prerequisites and target specificity alone cannot justify neutrality. "
     "Use necessary_evidence_gaps only for unavailable evidence necessary to decide contribution. "
     "Failed reads establish access limitations, not neutrality; partial evidence may suffice. "
@@ -167,8 +181,17 @@ class IndependentFeedbackReview(BaseModel):
         return self.assessment.score == feedback.score and not self.material_errors
 
 
+def validate_attribution(feedback: ContributionFeedback) -> None:
+    """Require attributable negative effects on every evaluation and recovery path."""
+    if feedback.negative_attribution == "unresolved":
+        raise ValueError("Unresolved feedback attribution; repair or leave pending")
+    if feedback.misleading_or_harmful and feedback.negative_attribution != "guidance":
+        raise ValueError("Negative technique feedback requires evidenced attribution to guidance; repair or leave pending")
+
+
 def resolve_feedback(feedback: ContributionFeedback, references: dict[str, str]) -> list[dict]:
     """Resolve available evidence identically for the evaluator and independent reviewer."""
+    validate_attribution(feedback)
     for gap in feedback.necessary_evidence_gaps:
         if any(key not in references or not key.startswith("result:") for key in gap.references):
             raise ValueError("Evidence gaps require known controller result references")
@@ -263,6 +286,7 @@ def evaluate_feedback(service, use, context, tools, *, task_context=None):
                 feedback = service._json(
                     "technique_evaluator", prompt, ContributionFeedback, [] if correction_used else tools,
                 )
+            validate_attribution(feedback)
             recovered = []
             if feedback.score != 0 and not feedback.evidence_mappings:
                 recovered = recover_prose_references(feedback, references)
