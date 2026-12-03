@@ -1442,16 +1442,21 @@ existing behavior. This changes message structure rather than adding review rule
 
 ## Batched task relevance and reuse
 
-Operation executors collect observations during seeding and tool execution. Before the next model
-call, one matching decision ranks relevant lookup leads against the assigned objective, subjects,
+Operation executors collect observations during seeding and tool execution. At initial dispatch and after every five new distinct eligible observation contents,
+one matching decision ranks relevant lookup leads against the assigned objective, subjects,
 phase, restrictions, and bounded observations. Embedding similarity retrieves candidates; it does
 not rank the final leads. Shared application membership alone does not establish task relevance.
 Automatic delivery uses the first relevant lead and remains an existing-document lookup only.
 
 Identical observation content retains its artifact/tool-output aliases without another matching call.
 The packet retains at most six observations of up to 2,000 characters each, preferring assigned-subject
-evidence and newer observations. Changes to the bounded packet, objective, subjects, restrictions,
-phase or trigger definitions invalidate the matching decision. Unchanged replay skips both matching
+evidence and newer observations. New content advances a persisted five-observation refresh interval; aliases do not.
+Changes to objective, subjects, restrictions, phase or trigger definitions refresh immediately.
+The interval and content hashes survive continuation. Empty results and exhausted matcher retries
+consume the batch; they do not cause retries on every executor response. Older cached decisions are
+reused for unchanged inputs and refreshed when inputs differ. Automatic document delivery retains its
+existing task-level limit even as recommendations refresh.
+Partial batches are not flushed at task completion. Explicit lookup remains available. Unchanged replay skips both matching
 and embedding retrieval. Model failures remain unavailable decisions rather than applicability claims.
 Low-level synchronous observation callers retain compatibility; operation binding enables dispatch batching.
 
@@ -1590,3 +1595,14 @@ Direct lookup passes a freshly aligned request through compatibility assessment,
 generation while preserving the original request in operation-local provenance. Planned bundle
 components retain their own requests and inherit the parent alignment without repeating it or
 duplicating alignment notes.
+
+### Preservation and feedback attribution
+
+Compatible phase framing, controls and examples are allowed clarifications, not prohibited additions.
+Negative usefulness feedback requires evidence attributing the defect or effect to the guidance.
+Worker deviations from correct guidance are recorded separately and do not independently lower its score.
+Historical scores and delivered snapshots are preserved.
+
+For scoped traversal verification, prefer marker fixtures when available. Conventional bounded, read-only
+system-file probes are also valid unless explicit operation restrictions prohibit them. Establish content
+identity and the application access boundary; a successful response alone does not prove a violation.
