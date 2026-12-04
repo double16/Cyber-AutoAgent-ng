@@ -1,27 +1,12 @@
-import importlib.util
+import importlib
 import os
 import shlex
-import subprocess
-import sys
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
-
-def _load_shell_module():
-    module_name = "src.modules.tools.shell"
-    module_path = Path(__file__).resolve().parents[1] / "src" / "modules" / "tools" / "shell.py"
-    spec = importlib.util.spec_from_file_location(module_name, module_path)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[module_name] = module
-    assert spec.loader is not None
-    spec.loader.exec_module(module)
-    return module
-
-
-shell_module = _load_shell_module()
+shell_module = importlib.import_module("modules.tools.shell")
 CommandExecutor = shell_module.CommandExecutor
 execute_commands = shell_module.execute_commands
 execute_single_command = shell_module.execute_single_command
@@ -38,51 +23,20 @@ def _single_success(command="cmd", output="ok"):
     return [{"command": command, "exit_code": 0, "output": output, "error": "", "status": "success"}]
 
 
-def test_command_executor_execute_uses_subprocess_without_pty():
+def test_command_executor_execute_uses_subprocess_without_pty(tmp_path):
     assert "pty" not in shell_module.__dict__
-
-    with patch.object(shell_module.subprocess, "run", return_value=_completed(stdout="hello\n")) as run:
-        exit_code, output, error = CommandExecutor(timeout=45).execute("printf hello", "/tmp")
-
-    assert (exit_code, output, error) == (0, "hello\n", "")
-    run.assert_called_once_with(
-        "printf hello",
-        cwd="/tmp",
-        shell=True,
-        capture_output=True,
-        text=True,
-        timeout=45,
-        check=False,
-    )
+    assert CommandExecutor(5).execute("printf hello", str(tmp_path)) == (0, "hello", "")
 
 
-def test_command_executor_execute_reports_nonzero_stderr():
-    with patch.object(
-        shell_module.subprocess,
-        "run",
-        return_value=_completed(stderr="bad flag\n", returncode=7),
-    ):
-        exit_code, output, error = CommandExecutor(timeout=30).execute("tool --bad", "/tmp")
-
-    assert exit_code == 7
-    assert output == ""
-    assert error == "bad flag\n"
+def test_command_executor_execute_reports_nonzero_stderr(tmp_path):
+    assert CommandExecutor(5).execute("printf bad >&2; exit 7", str(tmp_path)) == (7, "", "bad")
 
 
-def test_command_executor_execute_reports_timeout_with_partial_output():
-    timeout = subprocess.TimeoutExpired(
-        cmd="slow",
-        timeout=30,
-        output="partial stdout",
-        stderr="partial stderr",
-    )
-    with patch.object(shell_module.subprocess, "run", side_effect=timeout):
-        exit_code, output, error = CommandExecutor(timeout=30).execute("slow", "/tmp")
-
-    assert exit_code == 124
-    assert output == "partial stdout"
-    assert "partial stderr" in error
-    assert "Command timed out after 30 seconds" in error
+def test_command_executor_execute_reports_timeout_with_partial_output(tmp_path):
+    code, output, error = CommandExecutor(1).execute("printf partial; sleep 10", str(tmp_path))
+    assert code == 124
+    assert output == "partial"
+    assert "timed out" in error
 
 
 def test_safe_text_normalizes_none_and_non_utf8_bytes():

@@ -660,7 +660,7 @@ async def test_har_get_without_body_or_output_path():
         all_headers=AsyncMock(return_value={}), response=AsyncMock(return_value=None),
     )
     await session._capture_request(req)
-    assert "postData" not in session.har_entries[0]["request"]
+    assert "postData" not in next(iter(session.har_entries))["request"]
 
 
 @pytest.mark.asyncio
@@ -833,7 +833,7 @@ async def test_redirect_capture_skips_body(tmp_path, status):
         all_headers=AsyncMock(return_value={}), response=AsyncMock(return_value=response),
     )
     await session._capture_request(req)
-    entry = session.har_entries[0]["response"]
+    entry = next(iter(session.har_entries))["response"]
     assert entry["status"] == status
     assert entry["redirectURL"] == "/next"
     if status in {301, 302, 303, 307, 308}:

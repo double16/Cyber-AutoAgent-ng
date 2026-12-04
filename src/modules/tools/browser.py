@@ -13,7 +13,7 @@ import re
 import threading
 import time
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from http.cookies import SimpleCookie
@@ -28,9 +28,11 @@ from playwright.async_api import (
     Page,
     Request,
     Response,
-    TimeoutError,
 )
 from playwright.async_api import Error as PlaywrightError
+from playwright.async_api import (
+    TimeoutError as PlaywrightTimeoutError,
+)
 from pymitter import EventEmitter
 from six import StringIO
 from strands import tool
@@ -79,9 +81,10 @@ def set_browser_interaction_receipts(receipts: list[dict[str, Any]]) -> None:
     _LAST_INTERACTION_RECEIPTS = [dict(receipt) for receipt in receipts]
 
 
-async def _interaction_response_receipts(requests: list[Request]) -> list[dict[str, Any]]:
+async def _interaction_response_receipts(requests: Sequence[Request]) -> list[dict[str, Any]]:
     """Collect same-action response metadata without retaining headers or bodies."""
 
+    requests = tuple(requests)
     receipts: list[dict[str, Any]] = []
     for request in requests:
         with suppress(asyncio.TimeoutError):
@@ -511,14 +514,18 @@ def resolve_browser_proxy(
 class InteractionCollector:
     def __init__(self, browser: "BrowserService"):
         self.browser = browser
-        self.requests: list[Request] = []
+        self.requests: deque[Request] = deque(maxlen=128)
         self.downloads: list[str] = []
         self.logs: list[dict[str, Any]] = []
         self.dialogs: list[dict[str, Any]] = []
 
-    async def summarize(self) -> str:
+    def snapshot_requests(self) -> tuple[Request, ...]:
+        """Freeze request membership without yielding to browser events."""
+        return tuple(self.requests)
+
+    async def summarize(self, requests: Sequence[Request] | None = None) -> str:
         return await self.browser.simplify_metadata_for_llm(
-            requests=self.requests,
+            requests=self.snapshot_requests() if requests is None else tuple(requests),
             downloads=self.downloads,
             dialogs=self.dialogs,
             logs=self.logs
@@ -871,7 +878,7 @@ class BrowserService(EventEmitter):
 
     async def simplify_metadata_for_llm(
             self,
-            requests: list[Request],
+            requests: Sequence[Request],
             downloads: list[str],
             logs: list[dict[str, Any]],
             dialogs: list[dict[str, Any]],
@@ -954,7 +961,7 @@ class BrowserService(EventEmitter):
 
         return "\n".join(metadata)
 
-    async def simplify_requests_for_llm(self, requests: list[Request]) -> str:
+    async def simplify_requests_for_llm(self, requests: Sequence[Request]) -> str:
         """
         Simplifies a list of response objects into a human-readable format suitable
         for large language models (LLMs). The function extracts key details
@@ -969,6 +976,38 @@ class BrowserService(EventEmitter):
         list[str]
             A list of simplified string representations for the provided responses.
         """
+        requests = tuple(requests)
+        if isinstance(self.stagehand, Stagehand) and self.stagehand.har_path:
+            session = self.stagehand
+            capture_pending = False
+            try:
+                async with asyncio.timeout(10):
+                    await session.har_queue.join()
+            except builtins.TimeoutError:
+                logger.warning("HAR summary capture still pending")
+                capture_pending = True
+            from modules.tools.browser_har import HarEntries
+
+            selected = {getattr(request, "_caa_capture_sequence", None) for request in requests}
+            destination = os.path.join(self.artifacts_dir, f"network_calls_{time.time_ns()}.har")
+            entries = HarEntries(self.artifacts_dir)
+            preview = []
+            if session.har_entries is not None:
+                for entry in session.har_entries:
+                    if entry.get("_capture_sequence") in selected:
+                        entries.append(entry)
+                        if len(preview) < _TOON_PREVIEW_LIMIT:
+                            response = entry["response"]
+                            preview.append(
+                                f"{entry['request']['method']} {entry['request']['url']} "
+                                f"status={response['status']} "
+                                f"body_status={response.get('_body_capture_status', 'available')}"
+                            )
+            entries.publish(destination, session.har_dropped)
+            if capture_pending:
+                preview.append("[Network capture incomplete: pending captures continue in the background.]")
+            return "\n".join([*preview, f"[Full HAR saved to {destination}]"])
+
         network_calls: list[str] = []
         summary_rows: list[dict[str, Any]] = []
         har_entries: list[dict] = []
@@ -1748,7 +1787,7 @@ async def browser_goto_url(url: str):
                     payload = f"{reset_notice}\n{payload}"
                 logger.info("[BROWSER] returning payload %s", payload)
                 return payload
-            except TimeoutError:
+            except PlaywrightTimeoutError:
                 # Navigation timed out: perform a light reset once, then fallback
                 if attempt == 0:
                     logger.warning(
@@ -2032,7 +2071,7 @@ async def browser_perform_action(
                                 "Multiple new tabs opened; action was not replayed: "
                                 + ", ".join(page.url for page in new_pages)
                             )
-                    except (TimeoutError, builtins.TimeoutError) as error:
+                    except (PlaywrightTimeoutError, builtins.TimeoutError) as error:
                         # Cancelling the RPC wait does not stop remote execution.
                         browser._crashed = True
                         try:
@@ -2156,11 +2195,11 @@ async def browser_perform_action(
                         await browser.page.wait_for_load_state(
                             "networkidle", timeout=page_change_timeout_seconds * 1000
                         )
-                    except TimeoutError:
+                    except PlaywrightTimeoutError:
                         pass
                     page_change = await page_change_task
                 else:
-                    with contextlib.suppress(TimeoutError):
+                    with contextlib.suppress(PlaywrightTimeoutError):
                         await browser.page.wait_for_load_state("networkidle", timeout=60000)
 
                 # Eagerly returning relevant observations to reduce agent tool calls
@@ -2228,7 +2267,7 @@ async def browser_observe_page(instruction: str | None = None) -> list[str]:
                 observations = await browser.page.observe(instruction)
                 return [observation.description for observation in observations]
             except Exception as error:
-                if not isinstance(error, (TimeoutError, asyncio.TimeoutError)):
+                if not isinstance(error, (PlaywrightTimeoutError, asyncio.TimeoutError)):
                     raise
                 controls = await _safe_form_control_snapshot(browser.page)
                 try:

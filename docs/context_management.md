@@ -397,6 +397,11 @@ Artifact references include immediate context for LLM comprehension:
 [Complete output saved to: artifacts/nmap_20241124_143022_a1b2c3.log]
 ```
 
+Shell capture drains output in 64 KiB chunks, retaining a 32 KiB preview and at most
+16 MiB per stdout/stderr artifact. Excess bytes are discarded with an explicit notice.
+Continuous browser HAR output uses two-space indentation. Browser response body APIs
+still buffer full bodies before serialization.
+
 ## Configuration Reference
 
 ### Environment Variables
