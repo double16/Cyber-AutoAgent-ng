@@ -399,9 +399,10 @@ def build_login_action_tool(
                             raise ValueError("Login navigation left the mapped origins")
                         attempt["replay_actions"].append(item.model_dump(exclude_defaults=True))
                         dom = await _save_rendered_page(browser)
-                        summary = await interaction.summarize()
+                        captured_requests = interaction.snapshot_requests()
+                        summary = await interaction.summarize(captured_requests)
                         controls = await _login_controls(page, payload)
-                        receipts = await _interaction_response_receipts(interaction.requests)
+                        receipts = await _interaction_response_receipts(captured_requests)
                         har = re.search(r"\[Full HAR saved to ([^\]]+)\]", summary)
                         if har:
                             for receipt in receipts:
@@ -414,7 +415,7 @@ def build_login_action_tool(
                                     "url": observation_url(request.url),
                                     "request_content_type": request.headers.get("content-type", ""),
                                 }
-                                for request in interaction.requests
+                                for request in captured_requests
                             ]
                             observations.record(
                                 str(page.url),

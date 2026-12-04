@@ -26,6 +26,7 @@ from stagehand import (
 
 from modules.config.providers.ollama_config import get_ollama_timeout
 from modules.config.system.env_reader import EnvironmentReader
+from modules.tools.browser_har import BODY_LIMIT, HarEntries
 from modules.utils.json_repair import repair_json_text
 from modules.utils.redaction import redact, redact_text
 
@@ -418,7 +419,11 @@ class BrowserSession:
         self.callback = GenerateCallback(config.modelName, lambda usage: config.usage_callback(usage)
                                          if config.usage_callback is not None else None)
         self.har_tasks = set()
-        self.har_entries = []
+        self.har_entries = None
+        self.har_queue = asyncio.Queue(maxsize=128)
+        self.har_dropped = 0
+        self.har_sequence = 0
+        self.har_closing = False
         self.har_path = None
 
     async def init(self):
@@ -503,14 +508,40 @@ class BrowserSession:
         self.page.observe = self.observe
 
     def _record_request(self, request):
-        task = asyncio.create_task(self._capture_request(request))
-        self.har_tasks.add(task)
-        task.add_done_callback(self.har_tasks.discard)
+        if self.har_closing or hasattr(request, "_caa_capture_sequence"):
+            return
+        self.har_sequence += 1
+        request._caa_capture_sequence = self.har_sequence
+        try:
+            self.har_queue.put_nowait(request)
+        except asyncio.QueueFull:
+            self.har_dropped += 1
+            if self.har_dropped == 1:
+                logging.getLogger(__name__).warning("HAR capture queue full; captures are being dropped")
+            return
+        if not self.har_tasks:
+            task = asyncio.create_task(self._capture_worker())
+            self.har_tasks.add(task)
+            task.add_done_callback(self.har_tasks.discard)
+
+    async def _capture_worker(self):
+        while not self.har_queue.empty():
+            request = self.har_queue.get_nowait()
+            try:
+                await self._capture_request(request)
+            except Exception:
+                self.har_dropped += 1
+                logging.getLogger(__name__).exception("HAR capture failed")
+            finally:
+                self.har_queue.task_done()
 
     async def _capture_request(self, request):
         from modules.tools.browser import form_har_body
 
+        if self.har_entries is None:
+            self.har_entries = HarEntries(os.path.dirname(self.har_path) if self.har_path else None)
         entry = {
+            "_capture_sequence": getattr(request, "_caa_capture_sequence", 0),
             "startedDateTime": datetime.now(UTC).isoformat(), "time": 0,
             "request": {"method": request.method, "url": request.url, "httpVersion": "HTTP/1.1",
                         "headers": [], "queryString": [], "cookies": [], "headersSize": -1, "bodySize": -1},
@@ -523,10 +554,13 @@ class BrowserSession:
             async with asyncio.timeout(10):
                 headers = await request.all_headers()
                 entry["request"]["headers"] = [{"name": key, "value": value} for key, value in headers.items()]
-                if request.post_data_buffer is not None:
+                if request.post_data_buffer is not None and len(request.post_data_buffer) <= BODY_LIMIT:
                     entry["request"]["postData"] = form_har_body(
                         headers.get("content-type", ""), request.post_data_buffer
                     )
+                elif request.post_data_buffer is not None:
+                    entry["request"]["bodySize"] = len(request.post_data_buffer)
+                    entry["request"]["_body_capture_status"] = "size_limit"
                 response = await request.response()
                 if response:
                     headers = await response.all_headers()
@@ -545,6 +579,13 @@ class BrowserSession:
                         self._flush_har()
                         return
                     body = await response.body()
+                    if len(body) > BODY_LIMIT:
+                        entry["response"].pop("content", None)
+                        entry["response"]["bodySize"] = len(body)
+                        entry["response"]["_body_capture_status"] = "size_limit"
+                        self.har_entries.append(entry)
+                        self._flush_har()
+                        return
                     entry["response"]["content"] = {
                         **form_har_body(headers.get("content-type", ""), body), "size": len(body)
                     }
@@ -557,9 +598,9 @@ class BrowserSession:
 
     def _flush_har(self):
         if self.har_path:
-            with open(self.har_path, "w", encoding="utf-8") as stream:
-                json.dump({"log": {"version": "1.2", "creator": {"name": "Cyber-AutoAgent", "version": "1"},
-                                   "entries": self.har_entries}}, stream, ensure_ascii=False)
+            if self.har_entries is None:
+                self.har_entries = HarEntries(os.path.dirname(self.har_path))
+            self.har_entries.publish(self.har_path, self.har_dropped)
 
     async def act(self, instruction):
         return await self._operation(self.stagehand.act, instruction)
@@ -605,8 +646,16 @@ class BrowserSession:
             if self.context and self.har_path:
                 self.context.remove_listener("requestfinished", self._record_request)
                 self.context.remove_listener("requestfailed", self._record_request)
+            self.har_closing = True
             if self.har_tasks:
-                await asyncio.gather(*self.har_tasks, return_exceptions=True)
+                try:
+                    async with asyncio.timeout(10):
+                        await asyncio.gather(*self.har_tasks, return_exceptions=True)
+                except TimeoutError:
+                    self.har_dropped += self.har_queue.qsize() + 1
+                    while not self.har_queue.empty():
+                        self.har_queue.get_nowait()
+                        self.har_queue.task_done()
             self._flush_har()
             if self.context:
                 if self.state_path:

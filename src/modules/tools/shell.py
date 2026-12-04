@@ -8,11 +8,15 @@ import logging
 import os
 import re
 import shlex
+import signal
 import subprocess
+import tempfile
+import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from contextvars import ContextVar
+from pathlib import Path
 from typing import Any, Literal
 
 from strands import tool
@@ -90,27 +94,97 @@ class CommandExecutor:
     """Handles execution of shell commands with timeout."""
 
     def __init__(self, timeout: int | None = None) -> None:
+        self.capture_metadata = {}
         self.timeout = int(os.environ.get("SHELL_DEFAULT_TIMEOUT", "900")) if timeout is None else timeout
 
     def execute(self, command: str, cwd: str) -> tuple[int, str, str]:
         """Execute command with timeout support."""
+        artifact_dir = Path(cwd) / "artifacts"
         try:
-            completed = subprocess.run(
-                command,
-                cwd=cwd,
-                shell=True,
-                capture_output=True,
-                text=True,
-                timeout=self.timeout,
-                check=False,
-            )
-        except subprocess.TimeoutExpired as error:
-            timeout_error = f"Command timed out after {self.timeout} seconds"
-            stderr = _safe_text(error.stderr)
-            if stderr:
-                timeout_error = f"{stderr}\n{timeout_error}"
-            return 124, _safe_text(error.stdout or error.output), timeout_error
-        return completed.returncode, completed.stdout, completed.stderr
+            artifact_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        process = subprocess.Popen(
+            command, cwd=cwd, shell=True, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, start_new_session=True,
+        )
+
+        def drain(pipe, name):
+            preview = bytearray()
+            total = saved = 0
+            capture_error = ""
+            destination = None
+            stream = None
+            try:
+                stream = tempfile.NamedTemporaryFile(
+                    prefix=f"shell_{name}_", suffix=".log", dir=artifact_dir, delete=False,
+                )
+                destination = stream.name
+            except OSError as error:
+                capture_error = str(error)
+            try:
+                while chunk := pipe.read(65536):
+                    total += len(chunk)
+                    preview.extend(chunk[:max(0, 32768 - len(preview))])
+                    if stream and saved < 16777216:
+                        part = chunk[:16777216 - saved]
+                        try:
+                            stream.write(part)
+                            saved += len(part)
+                        except OSError as error:
+                            capture_error = str(error)
+                            stream.close()
+                            stream = None
+            finally:
+                pipe.close()
+                if stream:
+                    try:
+                        stream.close()
+                    except OSError as error:
+                        capture_error = str(error)
+            self.capture_metadata[name] = {
+                "total_bytes": total, "saved_bytes": saved, "omitted_bytes": total - saved,
+                "preview_truncated": total > len(preview), "artifact_truncated": saved < total,
+                "artifact_path": destination, "capture_error": capture_error or None,
+            }
+            text = preview.decode("utf-8", errors="replace")
+            if total > len(preview) or capture_error:
+                text += (
+                    f"\n[Capture: observed={total} saved={saved} omitted={total - saved}; "
+                    f"artifact={destination}; preview_truncated={total > len(preview)}; "
+                    f"saved_incomplete={saved < total}; error={capture_error}]"
+                )
+            return text
+
+        timed_out = False
+        started = time.monotonic()
+        with ThreadPoolExecutor(max_workers=2) as readers:
+            stdout = readers.submit(drain, process.stdout, "stdout")
+            stderr = readers.submit(drain, process.stderr, "stderr")
+            try:
+                process.wait(timeout=self.timeout)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                os.killpg(process.pid, signal.SIGTERM)
+                try:
+                    process.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    os.killpg(process.pid, signal.SIGKILL)
+                    process.wait()
+            try:
+                remaining = max(0.1, self.timeout - (time.monotonic() - started))
+                output, error = stdout.result(timeout=remaining), stderr.result(timeout=remaining)
+            except TimeoutError:
+                timed_out = True
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                output, error = stdout.result(), stderr.result()
+        if timed_out:
+            return 124, output, f"{error}\nCommand timed out after {self.timeout} seconds"
+        return process.returncode, output, error
+
 
 
 def execute_single_command(
@@ -126,6 +200,7 @@ def execute_single_command(
 
         result = {
             "command": cmd_str,
+            "capture": executor.capture_metadata,
             "exit_code": exit_code,
             "output": output,
             "error": error,
@@ -383,6 +458,7 @@ def shell(
                             f"Exit Code: {result['exit_code']}\n"
                             f"Output: {result['output']}\n"
                             f"Error: {result['error']}{no_matches}"
+                            f"\nCapture: {json.dumps(result.get('capture', {}))}"
                 }
             )
 

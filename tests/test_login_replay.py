@@ -44,6 +44,7 @@ def action_case(monkeypatch):
 
     @asynccontextmanager
     async def capture_interaction():
+        interaction.snapshot_requests = lambda: tuple(interaction.requests)
         yield interaction
 
     async def run_in_browser_loop(function):
@@ -652,6 +653,7 @@ def test_typed_login_records_controller_facts_and_transport(action_case, tmp_pat
         )
         @asynccontextmanager
         async def interaction_context():
+            interaction.snapshot_requests = lambda: tuple(interaction.requests)
             yield interaction
         @asynccontextmanager
         async def browser_context():
