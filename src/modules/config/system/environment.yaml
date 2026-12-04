@@ -512,3 +512,16 @@ cyber_tools:
     command: "vol"
     caps: [forensics]
     canary: {args: ["-h"]}
+
+  # Content Metadata and Generation
+  magick:
+    description: "Image creation and manipulation"
+    command: "magick"
+    caps: [image]
+    canary: {args: ["--help"]}
+  exiftool:
+    description: "Read and write meta information in images"
+    command: "exiftool"
+    caps: [image]
+    canary: {args: ["--help"]}
+

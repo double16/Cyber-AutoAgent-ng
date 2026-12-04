@@ -2,6 +2,8 @@
 
 ### Features
 
+- Add a web technique for image metadata extraction, manipulation and synthetic fixture creation
+  with ImageMagick and ExifTool, including controlled downstream application injection tests.
 - Upgrade Stagehand to >=4.5.0,<5 with provider callbacks, schema validation, and JSON repair fallback.
 - Add periodic target checks and terminate the operation when failed. Active tasks are marked pending.
 - Add 52 general web techniques and four retained specialized methods, with phase-specific

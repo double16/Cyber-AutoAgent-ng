@@ -57,20 +57,7 @@ COPY docker/apt_proxy_configure.sh docker/apt_proxy_clean.sh /tmp/
 RUN set -eux; \
     touch /root/.hushlogin && \
     /tmp/apt_proxy_configure.sh && \
-    mirrors="ftp.acc.umu.se/mirror/kali.org/kali mirror.math.princeton.edu/pub/kali kali.mirror.garr.it/mirrors/kali mirror.pit.teraswitch.com/kali"; \
-    success=0; \
-    for mirror in $mirrors; do \
-        echo "deb http://$mirror kali-rolling main contrib non-free non-free-firmware" > /etc/apt/sources.list; \
-        if apt update; then \
-            echo "Using Kali mirror: $mirror"; \
-            success=1; \
-            break; \
-        fi; \
-    done; \
-    if [ "$success" -ne 1 ]; then \
-        echo "ERROR: apt update failed for all configured mirrors" >&2; \
-        exit 1; \
-    fi;
+    apt update
 
 RUN set -eux; \
     apt install -y --no-install-recommends \
@@ -187,6 +174,8 @@ RUN set -eux; \
     john \
     # Content and metadata
     libimage-exiftool-perl \
+    exiftool \
+    imagemagick \
     cewl \
     # WebDAV testing
     davtest \
@@ -231,6 +220,7 @@ RUN set -eux; \
     binwalk \
     foremost \
     # Ruby for zsteg/whatweb
+    libreadline-dev \
     ruby-full && \
     apt clean && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*
 
@@ -331,7 +321,7 @@ RUN pipx install --global bloodhound && \
 RUN ARCH=$(uname -m) && \
     if [ "$ARCH" = "x86_64" ]; then OPENGREP_ARCH="x86"; else OPENGREP_ARCH="${ARCH}"; fi && \
     OPENGREP_VERSION=$(curl -s https://api.github.com/repos/opengrep/opengrep/releases/latest | grep "tag_name" | cut -d ":" -f 2 | tr -d " ,\"") && \
-    curl --silent --fail -L "https://github.com/opengrep/opengrep/releases/download/${OPENGREP_VERSION}/opengrep_manylinux_${OPENGREP_ARCH}" -o /usr/local/bin/opengrep && \
+    curl --silent --fail -L "https://github.com/opengrep/opengrep/releases/download/${OPENGREP_VERSION}/opengrep_linux_${OPENGREP_ARCH}" -o /usr/local/bin/opengrep && \
     chmod +x /usr/local/bin/opengrep
 
 RUN npm install --global @graphql-inspector/cli webcrack shuji
