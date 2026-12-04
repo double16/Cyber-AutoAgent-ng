@@ -596,7 +596,7 @@ git clone https://github.com/double16/Cyber-AutoAgent-ng.git
 cd cyber-autoagent
 
 # Build image
-# (optional) docker build --pull -f docker/Dockerfile.tools -t public.ecr.aws/bramblethorn/cyber-autoagent-ng/tools:latest .
+# (optional) docker build --pull --build-arg APT_PROXY=$APT_PROXY -f docker/Dockerfile.tools -t public.ecr.aws/bramblethorn/cyber-autoagent-ng/tools:latest .
 docker build -f docker/Dockerfile -t cyber-autoagent .
 
 # Using environment variables
