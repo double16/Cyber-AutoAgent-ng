@@ -19,6 +19,11 @@ def investigation_entries(
     entries: list[dict[str, Any]] = []
     items = manifest["items"]
     records = [subject]
+    usage = subject.get("attributes", {}).get("request_usage")
+    if usage:
+        entries.append({"type": "request_usage", "item_id": subject["id"], **usage})
+        entries.extend({"type": "usage_evidence", "item_id": subject["id"], **evidence}
+                       for evidence in subject.get("attributes", {}).get("usage_evidence", []))
     parent_id = subject.get("attributes", {}).get("endpoint_id")
     if parent_id:
         parents = [item for item in items if item["id"] == parent_id]

@@ -10,11 +10,7 @@ import tree_sitter_javascript
 from tree_sitter import Language, Parser
 
 from modules.tools.client_route_extraction import extract_route_links
-from modules.tools.inventory_provenance import (
-    OPERATION_PROVENANCE_FIELD,
-    operation_provenance,
-    set_operation_provenance,
-)
+from modules.tools.http_request_usages import attach_usage, literal, request_usage, symbolic
 
 _MAX_BYTES = 16_000_000
 _MAX_NODES = 500_000
@@ -338,6 +334,8 @@ def extract_client_requests(text: str) -> dict:
             return None
         return resolve_object(bindings[key][0], depth + 1, seen | {node.id})
 
+    parameter_values = {}
+
     def resolve(node, depth=0, seen=frozenset()):
         node = unwrap(node)
         if node is None or depth > 16 or node.id in seen:
@@ -361,6 +359,8 @@ def extract_client_requests(text: str) -> dict:
                 base_values = bindings.get((start, end, raw(obj))) if obj else None
                 if base_values and len(base_values) != 1:
                     return None
+                if (start, end, name) in parameter_values:
+                    return parameter_values[(start, end, name)]
                 values = bindings.get((start, end, name))
                 if values:
                     return resolve(values[0], depth + 1, seen) if len(values) == 1 else None
@@ -390,6 +390,65 @@ def extract_client_requests(text: str) -> dict:
             return "".join(parts)
         return None
 
+    callers_by_key = defaultdict(list)
+    for candidate in nodes:
+        if candidate.type == "call_expression":
+            function = candidate.child_by_field_name("function")
+            if function is not None and (key := lookup(function)) is not None:
+                if len(callers_by_key[key]) < 33:
+                    callers_by_key[key].append(candidate)
+
+    def input_value(node):
+        if node is not None and node.type in {"number", "true", "false", "null"}:
+            try:
+                return literal(json.loads(raw(node)))
+            except ValueError:
+                return symbolic(raw(node))
+        value = resolve(node)
+        return literal(value) if value is not None and _UNKNOWN not in value else symbolic(raw(node))
+
+    def body_value(node):
+        if node is None:
+            return {"state": "absent"}
+        expression = raw(node)
+        encoding = "object"
+        call = unwrap(node)
+        if call.type in {"call_expression", "new_expression"}:
+            callee = raw(call.child_by_field_name("function") or call.child_by_field_name("constructor"))
+            if callee in {"JSON.stringify", "URLSearchParams"}:
+                arguments = call.child_by_field_name("arguments")
+                if arguments and arguments.named_children:
+                    node = arguments.named_children[0]
+                    encoding = "json" if callee == "JSON.stringify" else "urlencoded"
+        values = bindings.get(lookup(node), [])
+        constructor = unwrap(values[0]) if len(values) == 1 else unwrap(node)
+        if constructor is not None and constructor.type == "new_expression":
+            kind = raw(constructor.child_by_field_name("constructor"))
+            if kind in {"FormData", "URLSearchParams"}:
+                entries = []
+                for append in nodes:
+                    if append.type != "call_expression":
+                        continue
+                    member = append.child_by_field_name("function")
+                    if member.type != "member_expression" or raw(member.child_by_field_name("property")) != "append":
+                        continue
+                    if lookup(node) is None or lookup(member.child_by_field_name("object")) != lookup(node):
+                        continue
+                    arguments = append.child_by_field_name("arguments").named_children
+                    if len(arguments) >= 2:
+                        name = resolve(arguments[0])
+                        entries.append({"name": name or _UNKNOWN, "value": input_value(arguments[1])})
+                if entries:
+                    return {"state": "structured",
+                            "encoding": "multipart/form-data" if kind == "FormData" else "urlencoded",
+                            "fields": entries}
+        candidate = resolve_object(node)
+        if candidate is not None and candidate.type == "object":
+            return {"state": "structured", "encoding": encoding, "fields": {
+                name: input_value(value) for name, value in fields(candidate).items()
+            }, "complete": complete_object(candidate)}
+        return {**input_value(node), "expression": expression}
+
     line_starts = [0, *(index + 1 for index, byte in enumerate(source) if byte == 10)]
     operations = []
     unresolved = []
@@ -402,14 +461,27 @@ def extract_client_requests(text: str) -> dict:
         function = node.child_by_field_name("function")
         function_name = raw(function)
         is_fetch = function_name in {"fetch", "window.fetch", "globalThis.fetch"}
+        is_navigation = (
+            (function_name == "React.createElement" or function_name.endswith((".jsx", ".jsxs")))
+            and len(args) > 1 and resolve(args[0]) == "a"
+        )
+        axios_method = (function_name.split(".")[-1].upper()
+                        if function_name.startswith("axios.") and function_name != "axios.request" else None)
         config_argument = args[1] if is_fetch and len(args) > 1 else (None if is_fetch or not args else args[0])
+        if is_navigation:
+            config_argument = args[1]
+        if axios_method:
+            config_index = 2 if axios_method in {"POST", "PUT", "PATCH"} else 1
+            config_argument = args[config_index] if len(args) > config_index else None
         config_node = resolve_object(config_argument)
         config = fields(config_node)
-        config_complete = complete_object(config_node)
-        url_node = args[0] if is_fetch and args else config.get("url")
+        config_complete = complete_object(config_node) or (bool(axios_method) and config_argument is None)
+        url_node = args[0] if (is_fetch or axios_method) and args else config.get("url")
         # A URL plus request-specific configuration is a candidate, not proof of execution.
+        if is_navigation:
+            url_node = config.get("href")
         key = lookup(function)
-        known_transport = direct_transport(function) or key in wrappers
+        known_transport = is_navigation or direct_transport(function) or key in wrappers
         if (
             not known_transport and key not in wrapper_candidates
             and (url_node is None or not ({"method", "headers", "data"} & config.keys()))
@@ -435,58 +507,100 @@ def extract_client_requests(text: str) -> dict:
                     "start_byte": definition.start_byte, "end_byte": definition.end_byte,
                 }
             unresolved.append(unresolved_wrapper)
-        value = resolve(url_node) if is_fetch or config_complete else None
-        method = (
-            resolve(config.get("method"))
-            if config_complete and "method" in config
-            else ("GET" if is_fetch and (len(args) == 1 or config_complete) and "method" not in config else None)
-        )
-        try:
-            parsed = urlsplit(value or "")
-        except ValueError:
-            value = None
-            parsed = urlsplit("")
-        if (
-            not value
-            or _UNKNOWN in parsed.path
-            or _UNKNOWN in parsed.netloc
-            or not (value.startswith("/") or parsed.scheme in {"http", "https"})
-            or (method is not None and not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", method))
-        ):
-            if known_transport:
-                unresolved.append({"source_location": location, "reason": "unresolved_url_or_method"})
-        else:
-            if method is None and known_transport:
-                unresolved.append({"source_location": location, "reason": "unresolved_method"})
-            inputs = [
-                {"name": name, "location": "query"}
-                for name, _ in parse_qsl(parsed.query, keep_blank_values=True)
-                if _UNKNOWN not in name
-            ]
-            headers = config.get("headers")
-            inputs.extend({"name": name, "location": "header"}
-                          for name in fields(resolve_object(headers) or headers))
-            body = config.get("data") or config.get("body")
-            if body:
-                body_fields = fields(resolve_object(body) or body)
-                inputs.extend({"name": name, "location": "body"} for name in body_fields)
-                if not body_fields:
-                    inputs.append({"name": "body", "location": "body", "type": "opaque"})
-            operation = {
-                    "url": value.split("?", 1)[0].split("#", 1)[0],
-                    "method": method.upper() if method else None,
-                    "inputs": inputs,
-                    "source_location": location,
-                    "evidence_kind": "client_source",
-                }
-            if known_transport:
-                operations.append(operation)
+        parent = node.parent
+        while parent is not None and parent.type not in _FUNCTIONS:
+            parent = parent.parent
+        environments = []
+        if parent is not None:
+            key = function_key(parent)
+            parameters = parent.child_by_field_name("parameters")
+            parameter = parent.child_by_field_name("parameter")
+            names = parameters.named_children if parameters else ([parameter] if parameter else [])
+            if key is not None and all(name.type == "identifier" for name in names):
+                for caller in callers_by_key.get(key, []):
+                    caller_args = caller.child_by_field_name("arguments")
+                    caller_args = caller_args.named_children if caller_args else []
+                    if len(caller_args) != len(names):
+                        continue
+                    environment = {(parent.start_byte, parent.end_byte, raw(name)): resolve(value)
+                                   for name, value in zip(names, caller_args, strict=True)}
+                    environments.append((environment, {"start_byte": caller.start_byte, "end_byte": caller.end_byte}))
+                    if len(environments) >= 32:
+                        unresolved.append({"source_location": location, "reason": "caller_analysis_limit"})
+                        break
+        for environment, caller_location in environments or [({}, None)]:
+            parameter_values.clear()
+            parameter_values.update(environment)
+            value = resolve(url_node) if is_fetch or config_complete else None
+            method = ("GET" if is_navigation else None) or axios_method or (
+                resolve(config.get("method"))
+                if config_complete and "method" in config
+                else ("GET" if is_fetch and (len(args) == 1 or config_complete) and "method" not in config else None)
+            )
+            try:
+                parsed = urlsplit(value or "")
+            except ValueError:
+                value = None
+                parsed = urlsplit("")
+            if (
+                not value
+                or (value and any(char in value for char in "\"'\n\r"))
+                or _UNKNOWN in parsed.netloc
+                or not (value.startswith("/") or parsed.scheme in {"http", "https"})
+                or (method is not None and not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", method))
+            ):
+                if known_transport:
+                    unresolved.append({"source_location": location, "reason": "unresolved_url_or_method"})
             else:
-                operation["evidence_kind"] = "unverified_caller_declaration"
-                unresolved_wrapper["candidate"] = operation
-        if candidate_count >= _MAX_REQUESTS:
+                if _UNKNOWN in parsed.path:
+                    unresolved.append({"source_location": location, "reason": "symbolic_request_path"})
+                if method is None and known_transport:
+                    unresolved.append({"source_location": location, "reason": "unresolved_method"})
+                inputs = [
+                    {"name": name, "location": "query"}
+                    for name, _ in parse_qsl(parsed.query, keep_blank_values=True)
+                    if _UNKNOWN not in name
+                ]
+                headers = config.get("headers")
+                inputs.extend({"name": name, "location": "header"}
+                              for name in fields(resolve_object(headers) or headers))
+                body = (args[1] if axios_method in {"POST", "PUT", "PATCH"} and len(args) > 1
+                        else config.get("data") or config.get("body"))
+                if body:
+                    body_fields = fields(resolve_object(body) or body)
+                    inputs.extend({"name": name, "location": "body"} for name in body_fields)
+                    if not body_fields:
+                        inputs.append({"name": "body", "location": "body", "type": "opaque"})
+                usage = request_usage(method or "UNKNOWN", value,
+                                      headers=[{"name": name, "location": "header", "value": input_value(node)}
+                                               for name, node in fields(resolve_object(headers) or headers).items()],
+                                      body=body_value(body))
+                params = fields(resolve_object(config.get("params")))
+                if params:
+                    usage = request_usage(method or "UNKNOWN", value, parameters=[*usage["parameters"],
+                        *({"name": name, "location": "query", "value": input_value(node)}
+                          for name, node in params.items())],
+                        headers=usage["headers"], body=usage["body"])
+                operation = {"request_usage": usage,
+                        "url": value.split("?", 1)[0].split("#", 1)[0],
+                        "method": method.upper() if method else None,
+                        "inputs": inputs,
+                        "source_location": location,
+                        "caller_location": caller_location,
+                        "evidence_kind": "client_source",
+                    }
+                if known_transport:
+                    operations.append(operation)
+                    if len(operations) >= _MAX_REQUESTS:
+                        break
+                else:
+                    operation["evidence_kind"] = "unverified_caller_declaration"
+                    unresolved_wrapper["candidate"] = operation
+        parameter_values.clear()
+        if candidate_count >= _MAX_REQUESTS or len(operations) >= _MAX_REQUESTS:
             break
-    status = "request_limit" if candidate_count >= _MAX_REQUESTS else ("parse_errors" if root.has_error else "complete")
+    status = ("request_limit" if candidate_count >= _MAX_REQUESTS or len(operations) >= _MAX_REQUESTS
+              else "parse_errors" if root.has_error else "complete")
     return {"operations": operations, "unresolved_requests": unresolved, "request_analysis_status": status,
             **extract_route_links(source, nodes, resolve, lookup, bindings, operations, unresolved),
             "route_analysis_status": "parse_errors" if root.has_error else "complete"}
@@ -497,101 +611,32 @@ def attach_request_operations(
 ) -> None:
     """Merge source operations into matching endpoints without claiming live execution."""
 
-    from modules.tools.recon_inventory_manifest import _canonical_url, _in_scope, _stable_id
+    from modules.tools.recon_inventory_manifest import _in_scope
 
     source_target = payload.get("target", "")
     target = target or source_target
     target_id = target_id or payload.get("target_id", "target-1")
     if not _in_scope(source_target, target):
         return
+    known_paths = {urljoin(source_target, entry["url"]) for entry in payload.get("operations", [])}
+    removed = {item["id"] for item in manifest["items"] if item.get("kind") == "endpoint"
+               and item.get("value", "").split("?", 1)[0] in known_paths
+               and not item.get("attributes", {}).get("request_usage")
+               and item.get("attributes", {}).get("interaction", {}).get("operation_provenance") == "inferred"}
+    manifest["items"] = [item for item in manifest["items"] if item.get("id") not in removed
+                         and item.get("attributes", {}).get("endpoint_id") not in removed]
     for operation in payload.get("operations", []):
-        url = _canonical_url(urljoin(source_target, operation["url"]))
-        if not url or not _in_scope(url, target):
+        usage = operation.get("request_usage")
+        if not usage or not operation.get("method"):
+            manifest.setdefault("unassessed_gaps", []).append({
+                "reason": "legacy_or_unresolved_request_usage", "operation": operation,
+            })
             continue
-        endpoint = next(
-            (
-                item
-                for item in manifest["items"]
-                if item["kind"] == "endpoint" and item["value"].split("?", 1)[0] == url
-            ),
-            None,
-        )
-        if endpoint is None:
-            endpoint = {
-                "id": _stable_id("endpoint", target_id, url),
-                "kind": "endpoint",
-                "target_id": target_id,
-                "value": url,
-                "attributes": {},
-            }
-            manifest["items"].append(endpoint)
-        interaction = endpoint["attributes"].setdefault(
-            "interaction",
-            {
-                "interface": "http",
-                "operations": [],
-                "operation_provenance": "inferred",
-                "inputs": [],
-                "success_signals": [],
-                "failure_signals": [],
-                "evidence_refs": [],
-            },
-        )
-        reference = payload.get("analysis_artifact")
-        if isinstance(reference, str) and reference.startswith("artifact:"):
-            if reference not in interaction["evidence_refs"]:
-                interaction["evidence_refs"].append(reference)
-        extensions = interaction.setdefault("extensions", {})
-        details = extensions.setdefault("client_source_operations", [])
-        detail = {**operation, "source_artifact": payload.get("analysis_artifact")}
-        if detail not in details:
-            details.append(detail)
-        # Source-declared methods are candidates until network observation validates them.
-        methods = [entry["method"] for entry in details if entry.get("method")]
-        _attach_source_methods(interaction, methods)
-        for value in operation["inputs"]:
-            if value not in interaction["inputs"]:
-                interaction["inputs"].append(value)
-            if value.get("type") == "opaque":
-                continue
-            suffix = value["name"] if value["location"] == "query" else f"{value['location']}:{value['name']}"
-            parameter_id = _stable_id("parameter", target_id, f"{endpoint['id']}:{suffix}")
-            parameter = next((item for item in manifest["items"] if item["id"] == parameter_id), None)
-            if parameter is None:
-                parameter = {
-                    "id": parameter_id,
-                    "kind": "parameter",
-                    "target_id": target_id,
-                    "value": value["name"],
-                    "attributes": {
-                        "endpoint_id": endpoint["id"],
-                        "interaction": {
-                            "interface": "http",
-                            "operations": [],
-                            "operation_provenance": "inferred",
-                            "inputs": [value],
-                            "success_signals": [],
-                            "failure_signals": [],
-                            "evidence_refs": [],
-                        },
-                    },
-                }
-                manifest["items"].append(parameter)
-            parameter_interaction = parameter["attributes"]["interaction"]
-            if (
-                isinstance(reference, str)
-                and reference.startswith("artifact:")
-                and reference not in parameter_interaction["evidence_refs"]
-            ):
-                parameter_interaction["evidence_refs"].append(reference)
-            parameter_details = parameter_interaction.setdefault("extensions", {}).setdefault(
-                "client_source_operations", []
-            )
-            if detail not in parameter_details:
-                parameter_details.append(detail)
-            _attach_source_methods(parameter_interaction, [
-                entry["method"] for entry in parameter_details if entry.get("method")
-            ])
+        attach_usage(manifest, usage, target=target, target_id=target_id, evidence={
+            "kind": "client_source", "source_artifact": payload.get("analysis_artifact"),
+            "source_location": operation.get("source_location"), "caller_location": operation.get("caller_location"),
+            "discovery_context": payload.get("discovery_context", {"mode": "unknown"}),
+        })
     if "extraction" in manifest:
         manifest["extraction"]["added_count"] = len(manifest["items"])
     for entry in payload.get("unresolved_requests", []):
@@ -612,16 +657,3 @@ def attach_request_operations(
         }
         if gap not in manifest.setdefault("unassessed_gaps", []):
             manifest["unassessed_gaps"].append(gap)
-
-
-def _attach_source_methods(interaction: dict, methods: list[str]) -> None:
-    """Replace legacy guessed methods, preserving explicit and observed method evidence."""
-
-    provenance = {
-        method: status for method, status in operation_provenance(interaction).items()
-        if status != "inferred" or OPERATION_PROVENANCE_FIELD in interaction
-    }
-    for method in methods:
-        if provenance.get(method, "unknown") == "unknown":
-            provenance[method] = "inferred"
-    set_operation_provenance(interaction, provenance)

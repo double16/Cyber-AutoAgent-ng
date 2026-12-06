@@ -97,7 +97,7 @@ def test_existing_bundle_extraction_and_manifest_filter_non_concrete_routes():
     }
     records = manifest_tool._parse_client_bundle_inventory(json.dumps(payload))
     assert {record["url"] for record in records} == {
-        "https://target.test/", "https://target.test/api/users",
+        "https://target.test/",
         "https://target.test/userlogin", "https://target.test/usersignup",
     }
     workflows = manifest_tool.client_bundle_workflows(payload)
@@ -716,7 +716,6 @@ def test_converter_recognizes_client_bundle_inventory_extraction(
         if item["kind"] == "endpoint"
     } == {
         "https://target.test/",
-        "https://target.test/api/products",
         "https://target.test/usersignup",
         "https://target.test/userlogin",
         "https://target.test/newuserlogin",

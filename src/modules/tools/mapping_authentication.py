@@ -1,0 +1,130 @@
+"""Trusted runtime adapters for authenticated browser and external mapping tools."""
+
+import inspect
+import json
+import os
+import tempfile
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Literal
+from urllib.parse import parse_qsl, urlsplit
+
+import requests
+from strands import tool
+
+from modules.tools.optional_tool_selection import register_authentication_tool_access
+from modules.utils.redaction import redact
+
+
+@dataclass(frozen=True)
+class MappingAuthenticationAdapter:
+    """Trusted code owns secret injection, invocation, redaction, and target restrictions.
+
+    External runners receive a restricted JSON material_file, never secret command arguments.
+    Browser runners receive only credential_id and must independently prove their browser session.
+    Neither runner may follow redirects or send credentials outside the supplied URL's target scope.
+    """
+
+    kind: Literal["external", "browser"]
+    run: Callable
+    validate_browser: Callable | None = None
+    validate_inputs: Callable | None = None
+
+
+_ADAPTERS: dict[str, MappingAuthenticationAdapter] = {}
+
+
+def register_mapping_authentication_adapter(name: str, adapter: MappingAuthenticationAdapter) -> None:
+    """Register trusted code, including runtime MCP adapters; agent input cannot register adapters."""
+    if not name.strip() or adapter.kind not in {"external", "browser"} or not callable(adapter.run):
+        raise ValueError("A named, typed mapping adapter is required")
+    if adapter.kind == "browser" and not callable(adapter.validate_browser):
+        raise ValueError("Browser mapping requires independent session validation")
+    if name in _ADAPTERS and _ADAPTERS[name] != adapter:
+        raise ValueError("A registered mapping adapter cannot change during an operation")
+    register_authentication_tool_access(name, "context")
+    _ADAPTERS[name] = adapter
+
+
+def _request_material(credential_id: str, url: str) -> dict:
+    """Resolve task-authorized material for exactly one target URL inside the adapter boundary."""
+    from modules.tools import authentication as auth
+
+    _, record, credential_id = auth._active_record(credential_id, access_mode="context")
+    target = str(record["target"]).rstrip("/")
+    if not auth._credential_target_url_contains(target, url, label="mapping URL"):
+        raise ValueError("Mapping URL is outside the credential target boundary")
+    context = auth._CONTEXTS.get(auth._context_key(auth._operation_id(), target, credential_id))
+    if context is None or not auth._validate(context) or not auth._prove_authenticated_context(context):
+        raise ValueError("Authenticated mapping context requires refresh")
+    if auth._expiring_authentication_material(context, time.time(), expired_only=False):
+        raise ValueError("Authenticated mapping context is expiring")
+    owned_params = {name.lower() for name in context.params}
+    if any(name.lower() in owned_params for name, _ in parse_qsl(urlsplit(url).query, keep_blank_values=True)):
+        raise ValueError("Mapping URL cannot override authentication query parameters")
+    prepared = context.session.prepare_request(
+        requests.Request("GET", url, headers=context.headers, params=context.params)
+    )
+    return {"url": prepared.url, "headers": dict(prepared.headers)}
+
+
+@tool
+async def authenticated_mapping_tool(tool_name: str, url: str, credential_id: str, inputs: dict | None = None) -> dict:
+    """Invoke a registered mapping adapter using one opaque authenticated identity.
+
+    Unknown/incompatible adapters return coverage gaps without launching or anonymous fallback.
+    Inputs are non-authentication tool options; target and authentication fields cannot be overridden.
+    """
+    adapter = _ADAPTERS.get(tool_name)
+    if adapter is None:
+        return {"status": "coverage_gap", "reason": "tool_authentication_unsupported", "tool": tool_name}
+    options = inputs or {}
+    if {key.lower() for key in options} & {
+        "url",
+        "target",
+        "headers",
+        "cookies",
+        "params",
+        "credential_id",
+        "material_file",
+        "token",
+        "password",
+        "authorization",
+    }:
+        raise ValueError("Mapping inputs cannot override target or authentication")
+    if options:
+        if adapter.validate_inputs is None:
+            raise ValueError("Mapping adapter does not declare input options")
+        options = adapter.validate_inputs(options)
+        if not isinstance(options, dict):
+            raise ValueError("Mapping adapter input validation must return an object")
+    try:
+        material = _request_material(credential_id, url)
+        if adapter.kind == "browser":
+            validated = adapter.validate_browser(credential_id=credential_id, url=url)
+            if inspect.isawaitable(validated):
+                validated = await validated
+            if validated is not True:
+                return {"status": "coverage_gap", "reason": "browser_context_unvalidated", "tool": tool_name}
+            result = adapter.run(credential_id=credential_id, url=url, inputs=options)
+            if inspect.isawaitable(result):
+                result = await result
+        else:
+            with tempfile.TemporaryDirectory(prefix="mapping-auth-") as directory:
+                path = os.path.join(directory, "request.json")
+                descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(descriptor, "w") as stream:
+                    json.dump(material, stream)
+                result = adapter.run(material_file=path, url=url, inputs=options)
+                if inspect.isawaitable(result):
+                    result = await result
+        return {"status": "completed", "tool": tool_name, "credential_id": credential_id, "result": redact(result)}
+    except Exception as error:
+        return {
+            "status": "coverage_gap",
+            "reason": "authenticated_mapping_failed",
+            "tool": tool_name,
+            "credential_id": credential_id,
+            "error_type": type(error).__name__,
+        }

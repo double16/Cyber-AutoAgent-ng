@@ -11,7 +11,9 @@ from modules.tools.memory import (
 )
 
 
-def _task(*, output_kind="artifact", evidence_kind="artifact", recovery_context=None, kind="standard", auth_context=None):
+def _task(
+    *, output_kind="artifact", evidence_kind="artifact", recovery_context=None, kind="standard", auth_context=None
+):
     return Task(
         task_uid="task-1",
         title="Bounded task",
@@ -77,12 +79,13 @@ def test_required_optional_tools_match_inventory_output_or_evidence():
         "specialized_recon_orchestrator",
         "auth_chain_analyzer",
     ]
-    assert selection.required_optional_tool_names(
-        _task(output_kind="inventory_manifest", evidence_kind="inventory_manifest")
-    ) == expected
-    assert selection.required_optional_tool_names(
-        _snapshot_task(evidence_kind="inventory_manifest")
-    ) == expected
+    assert (
+        selection.required_optional_tool_names(
+            _task(output_kind="inventory_manifest", evidence_kind="inventory_manifest")
+        )
+        == expected
+    )
+    assert selection.required_optional_tool_names(_snapshot_task(evidence_kind="inventory_manifest")) == expected
 
 
 def test_required_optional_tools_ignore_generic_artifact_contracts():
@@ -94,7 +97,11 @@ def test_client_side_api_workstream_requires_bundle_inventory_tool():
         recovery_context={"phase_task_contract": {"workstream": "client_side_api"}},
     )
 
-    assert selection.required_optional_tool_names(task) == ["client_bundle_inventory"]
+    assert selection.required_optional_tool_names(task) == [
+        "client_bundle_inventory",
+        "api_manifest_inventory",
+        "mapping_fetch_artifact",
+    ]
 
 
 def test_other_workstreams_do_not_require_bundle_inventory_tool():
@@ -129,11 +136,13 @@ def test_authenticated_validation_tasks_receive_only_opaque_request_tool():
 
 
 def test_future_checkout_consumer_requires_registered_mode_and_controller_grant(monkeypatch):
-    monkeypatch.setattr(selection, "_AUTHENTICATION_TOOL_ACCESS_MODES", dict(selection._AUTHENTICATION_TOOL_ACCESS_MODES))
+    monkeypatch.setattr(
+        selection, "_AUTHENTICATION_TOOL_ACCESS_MODES", dict(selection._AUTHENTICATION_TOOL_ACCESS_MODES)
+    )
     selection.register_authentication_tool_access("future_auth_consumer", "checkout")
-    task = _task(recovery_context={"controller_credential_access": {
-        "mode": "checkout", "tools": ["future_auth_consumer"]
-    }})
+    task = _task(
+        recovery_context={"controller_credential_access": {"mode": "checkout", "tools": ["future_auth_consumer"]}}
+    )
 
     assert selection.required_optional_tool_names(_task()) == []
     assert selection.required_optional_tool_names(task) == ["checkout_credential", "future_auth_consumer"]
@@ -142,11 +151,13 @@ def test_future_checkout_consumer_requires_registered_mode_and_controller_grant(
 
 
 def test_future_context_consumer_is_granted_without_checkout(monkeypatch):
-    monkeypatch.setattr(selection, "_AUTHENTICATION_TOOL_ACCESS_MODES", dict(selection._AUTHENTICATION_TOOL_ACCESS_MODES))
+    monkeypatch.setattr(
+        selection, "_AUTHENTICATION_TOOL_ACCESS_MODES", dict(selection._AUTHENTICATION_TOOL_ACCESS_MODES)
+    )
     selection.register_authentication_tool_access("future_context_consumer", "context")
-    task = _task(recovery_context={"controller_credential_access": {
-        "mode": "context", "tools": ["future_context_consumer"]
-    }})
+    task = _task(
+        recovery_context={"controller_credential_access": {"mode": "context", "tools": ["future_context_consumer"]}}
+    )
 
     assert selection.required_optional_tool_names(task) == ["future_context_consumer"]
     assert "checkout_credential" not in selection.required_optional_tool_names(task)
@@ -169,7 +180,9 @@ def test_controller_checkout_grant_rejects_invalid_or_unregistered_tools(grant, 
 
 
 def test_authentication_tool_access_registration_rejects_invalid_and_conflicting_modes(monkeypatch):
-    monkeypatch.setattr(selection, "_AUTHENTICATION_TOOL_ACCESS_MODES", dict(selection._AUTHENTICATION_TOOL_ACCESS_MODES))
+    monkeypatch.setattr(
+        selection, "_AUTHENTICATION_TOOL_ACCESS_MODES", dict(selection._AUTHENTICATION_TOOL_ACCESS_MODES)
+    )
 
     with pytest.raises(ValueError, match="consumer tool name"):
         selection.register_authentication_tool_access("checkout_credential", "checkout")
@@ -273,3 +286,18 @@ rules:
             "tools": ("analyzer",),
         }
     ]
+
+
+def test_authenticated_mapping_receives_opaque_tool_adapter_without_checkout():
+    from types import SimpleNamespace
+
+    task = SimpleNamespace(
+        kind="standard",
+        auth_context={"mode": "authenticated", "credential_ids": ["A"]},
+        recovery_context={"phase_task_contract": {"workstream": "client_side_api"}},
+    )
+    names = selection.required_optional_tool_names(task)
+    assert "authenticated_mapping_tool" in names
+    assert "mapping_fetch_artifact" in names
+    assert "api_manifest_inventory" in names
+    assert "checkout_credential" not in names

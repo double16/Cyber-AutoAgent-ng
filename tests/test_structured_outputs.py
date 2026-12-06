@@ -5,12 +5,35 @@ from pydantic import TypeAdapter, ValidationError
 
 from modules.agents.structured_outputs import (
     ArtifactEvidenceReference,
+    CritiqueOutput,
     ReportNextStepsOutput,
     TaskProposalBatchOutput,
     WorkflowDecisionOutput,
     is_structured_output_unavailable,
     structured_output_dict,
 )
+
+
+@pytest.mark.parametrize("approved,feedback", [(True, []), (False, ["Phase 2 lacks a bounded inventory."])])
+def test_critique_accepts_actionable_decisions(approved, feedback):
+    value = CritiqueOutput(approved=approved, feedback=feedback)
+    assert value.approved is approved
+    assert value.feedback == feedback
+
+
+@pytest.mark.parametrize("feedback", [[], [""], ["   "], ["Valid issue", "\t"]])
+def test_critique_rejects_unexplained_or_blank_rejections(feedback):
+    with pytest.raises(ValidationError):
+        CritiqueOutput(approved=False, feedback=feedback)
+
+
+def test_plan_critic_runtime_contract_rejects_incident_response():
+    from modules.agents.structured_outputs import WORKFLOW_OUTPUT_MODELS
+
+    model = WORKFLOW_OUTPUT_MODELS["plan_critic"]
+    with pytest.raises(ValidationError, match="rejection requires"):
+        model.model_validate_json('{"approved": false, "feedback": [], "repairable": true}')
+    assert "rejection" in model.model_json_schema()["properties"]["feedback"]["description"]
 
 
 @pytest.mark.parametrize("reference", [
@@ -261,3 +284,27 @@ def test_semantic_checks_are_closed_and_bounded(fault):
         del checks["grounding"]
     with pytest.raises(ValidationError):
         HypothesisSemanticChecks.model_validate(checks)
+
+
+@pytest.mark.parametrize("missing", ["approved", "feedback", "repairable"])
+def test_plan_critic_decoder_requires_complete_decision(missing):
+    from modules.agents.structured_outputs import PlanCritiqueOutput
+
+    assert set(PlanCritiqueOutput.model_json_schema()["required"]) == {"approved", "feedback", "repairable"}
+    payload = {"approved": True, "feedback": [], "repairable": False}
+    del payload[missing]
+    if missing == "repairable":
+        assert PlanCritiqueOutput.model_validate(payload).repairable is False
+    else:
+        with pytest.raises(ValidationError):
+            PlanCritiqueOutput.model_validate(payload)
+
+
+def test_plan_decoder_requires_criteria_without_breaking_legacy_input():
+    from modules.agents.structured_outputs import PlanOutput, PlanPhaseOutput
+
+    schema = PlanPhaseOutput.model_json_schema()
+    assert set(schema["required"]) == set(schema["properties"])
+    assert "criteria" in schema["required"]
+    assert PlanPhaseOutput(id=1, title="Map scope", produces_hypotheses=False).criteria == ""
+    assert set(PlanOutput.model_json_schema()["required"]) == set(PlanOutput.model_json_schema()["properties"])

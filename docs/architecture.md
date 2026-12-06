@@ -1819,3 +1819,58 @@ Python runs in a fresh interpreter per call with a default 120-second timeout; s
 results to files rather than relying on persistent variables. HTTP execution receipts are captured
 inside that interpreter. Web search uses DDGS with sensitive-query checks and semantic caching.
 Tavily and the legacy environment tool are no longer registered.
+
+### Request-usage inventory and authenticated mapping
+
+An HTTP inventory unit represents a discovered request combination, not just an endpoint path.
+`attributes.request_usage` holds a stable usage ID, method, URL template, query/path parameters,
+headers, and body representation. Literal, symbolic, absent, and structured inputs remain distinct.
+Endpoint items sharing `attributes.endpoint_group` may have different `semantic_key` values; merge,
+coverage grouping, and task freezing preserve those differences. Compatibility method/input summaries
+must not be crossed to manufacture requests.
+
+```mermaid
+flowchart LR
+    Contracts[OpenAPI / Swagger] --> Usages[Request usages with provenance]
+    Clients[JavaScript / HTML / traffic] --> Usages
+    Context[Validated identity context] --> Acquisition[Scoped source acquisition]
+    Acquisition --> Contracts
+    Acquisition --> Clients
+    Usages --> Snapshot[Immutable task snapshot]
+    Snapshot --> Resolve[Resolve symbolic prerequisites]
+    Resolve --> Capture[Request and response capture]
+```
+
+`api_manifest_inventory` attempts conventional OpenAPI/Swagger locations and explicit documentation
+references for assigned API surfaces. It accepts OpenAPI 3.x and Swagger 2.0 JSON/YAML, records declared
+required inputs, body alternatives and security requirements, and resolves bounded in-scope references.
+Contracts are authoritative declarations, not evidence that the server executed an operation or enforced
+its declared security. Conflicting source/observed usages remain separate evidence.
+
+`mapping_fetch_artifact` acquires HTML or JavaScript through the selected HTTP context and writes a
+hash-bound acquisition sidecar. Both acquisition tools retry connection/time-out failures and HTTP
+408, 429, 500, 502, 503, and 504 up to three total attempts with 0.5/1-second backoff.
+Authentication denials, invalid inputs and contract parsing failures are not retried. The final response
+is retained and successful HTTP acquisition metadata records the attempt count. Retries keep the same
+opaque identity; external/browser tools and authorization comparison requests are unchanged. `client_bundle_inventory` carries this provenance into usages; older
+artifacts without acquisition metadata have unknown discovery context. Saved HTML and API contracts
+can also be converted with `recon_output_to_inventory_manifest` using `html` and `openapi` formats.
+
+Authenticated tools accept opaque credential IDs bound to their task. HTTP tools inject controller-owned
+cookies, headers and authentication query parameters; source parsers need only artifacts. Runtime
+external/browser integration uses `register_mapping_authentication_adapter` and
+`authenticated_mapping_tool`. Trusted external adapters receive a mode-0600 temporary material file,
+not secret command arguments. Browser adapters must independently validate the selected browser
+session. Adapter implementations must enforce the supplied target boundary, honor configured proxies,
+and avoid secret-bearing command logging or cross-scope redirects. Unregistered adapters produce a
+coverage gap and never launch anonymously.
+
+Missing role credentials, authentication failures, and incompatible tool contexts leave coverage unknown.
+A newly validated role schedules supplemental mapping, publishing an additional inventory snapshot;
+existing task snapshots remain immutable. Successful discovery under one role does not cover another
+unavailable role. Coverage completion requires the relevant mapping evidence, not credential checkout
+or a successful login alone. Inventory and API documents cannot substitute for actual HTTP comparison
+captures in evaluator citations. `authenticated_http_request` returns a `capture_ref` for each
+request, independently of console buffering. Captures retain application inputs, identity references,
+response evidence and fingerprints; controller-owned authentication material is not copied into
+request headers. HAR and these request captures can be converted using `http_capture` format.

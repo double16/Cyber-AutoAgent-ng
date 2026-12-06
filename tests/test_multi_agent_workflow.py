@@ -1797,7 +1797,7 @@ def test_default_structured_runner_passes_schema_and_returns_validated_payload(m
 
     assert output == {"approved": True, "feedback": []}
     assert seen["prompt"] == "prompt"
-    assert seen["model"].__name__ == "CritiqueOutput"
+    assert seen["model"].__name__ == "PlanCritiqueOutput"
     assert cleanup_calls == ["cleanup"]
 
 
@@ -20354,7 +20354,7 @@ def test_json_text_agent_retries_invalid_json_by_default():
 
     assert prompt_spec["prompt"] == "fixed prompt"
     assert [role for role, _prompt in calls] == ["task_prompt_builder", "task_prompt_builder"]
-    assert "previous response could not be parsed" in calls[1][1]
+    assert "previous response failed JSON parsing or output-contract validation" in calls[1][1]
     assert "not json" not in calls[1][1]
     assert "Original prompt:" in calls[1][1]
 

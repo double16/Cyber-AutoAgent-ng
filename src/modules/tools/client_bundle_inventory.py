@@ -220,6 +220,7 @@ def _bundle_inventory(text: str, target: str) -> dict[str, Any]:
         }.items()
         if present
     )
+    route_candidates.extend({"value": path, "classification": "unbound_api_path"} for path in sorted(api_paths))
     requests = extract_client_requests(text)
     return {
         **requests,
@@ -297,7 +298,17 @@ def client_bundle_inventory(
         analysis_bytes.decode("utf-8", errors="replace"), canonical_target
     )
 
+    discovery_context = {"mode": "unknown"}
+    try:
+        with open(source_path + ".context.json", encoding="utf-8") as context_file:
+            acquisition = json.load(context_file)
+        if (isinstance(acquisition, dict) and acquisition.get("sha256") == hashlib.sha256(source_bytes).hexdigest()
+                and isinstance(acquisition.get("discovery_context"), dict)):
+            discovery_context = acquisition["discovery_context"]
+    except (OSError, ValueError, KeyError):
+        pass
     extraction_payload = {
+        "discovery_context": discovery_context,
         "schema_version": "client_bundle_inventory_v2",
         "source_sha256": hashlib.sha256(source_bytes).hexdigest(),
         "analysis_artifact": analysis_ref,
@@ -308,7 +319,7 @@ def client_bundle_inventory(
         **extracted,
     }
     extraction_ref = _write_json_artifact(output_file, extraction_payload)
-    endpoint_paths = [*extracted["api_paths"], *extracted["spa_routes"]]
+    endpoint_paths = extracted["spa_routes"]
     records = [{"url": canonical_target}]
     records.extend(
         {"url": urljoin(canonical_target.rstrip("/") + "/", path.lstrip("/"))}

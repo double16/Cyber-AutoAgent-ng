@@ -8424,7 +8424,8 @@ def _load_inventory_manifest(
             deduplicated_items.append(item)
             continue
         route = _normalized_route(str(item.get("value") or ""))
-        key = (str(item.get("target_id") or ""), route[0] if route else "")
+        key = (str(item.get("target_id") or ""), route[0] if route else "",
+               item.get("attributes", {}).get("semantic_key"))
         if route and key in endpoint_keys:
             duplicate_endpoint_count += 1
             normalized_inventory = True
@@ -9155,7 +9156,9 @@ def _coverage_route_groups(
             route = _normalized_route(str(item["value"])) if kind == "endpoint" else None
         if route is not None:
             route_key, label = route
-            group_key = (str(item["target_id"]), f"route:{route_key}")
+            owner = endpoints_by_id.get(str(item.get("attributes", {}).get("endpoint_id")), item)
+            semantic_key = owner.get("attributes", {}).get("semantic_key", "")
+            group_key = (str(item["target_id"]), f"route:{route_key}:{semantic_key}")
             task_kind = "endpoint"
         else:
             group_key = (str(item["target_id"]), f"{kind}:{item_id}")
@@ -9195,6 +9198,7 @@ def _completed_coverage_item_ids(
     snapshot_hash: str,
     phase: int,
     coverage_family: str,
+    manifest: dict[str, Any] | None = None,
 ) -> set[str]:
     completed: set[str] = set()
     store = _get_database_store()
@@ -9203,15 +9207,33 @@ def _completed_coverage_item_ids(
         if (
             task.phase != phase
             or task.acceptance.mode != "coverage"
-            or task.acceptance.basis.snapshot_hash != snapshot_hash
             or _task_coverage_family(task) != coverage_family
         ):
             continue
+        remapped = None
+        if task.acceptance.basis.snapshot_hash != snapshot_hash:
+            if manifest is None:
+                continue
+            current_keys = {
+                (item["target_id"], item["kind"], item.get("attributes", {}).get("semantic_key")): item["id"]
+                            for item in manifest["items"] if item.get("attributes", {}).get("semantic_key")}
+            try:
+                reference = next(ref for ref in task.acceptance.basis.source_refs if ref.startswith("artifact:"))
+                previous, digest = _load_inventory_manifest(reference)
+                if digest != task.acceptance.basis.snapshot_hash:
+                    continue
+            except (OSError, ValueError, StopIteration):
+                continue
+            remapped = {item["id"]: current_keys.get((item["target_id"], item["kind"],
+                        item.get("attributes", {}).get("semantic_key"))) for item in previous["items"]}
         results = list_results(task.task_uid) if callable(list_results) else store.get_acceptance_results(
             _operation_id(), task.task_uid
         )
         for result in results:
-            completed.update(item.item_id for item in result.coverage)
+            if remapped is None:
+                completed.update(item.item_id for item in result.coverage)
+            else:
+                completed.update(remapped[item.item_id] for item in result.coverage if remapped.get(item.item_id))
     return completed
 
 
@@ -9558,6 +9580,7 @@ def _create_tasks_from_proposals(
                 snapshot_hash,
                 current_phase,
                 coverage_family,
+                manifest=manifest,
             )
             route_groups = []
             title_prefixes = {

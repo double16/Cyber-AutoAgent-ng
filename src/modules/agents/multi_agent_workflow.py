@@ -4088,6 +4088,13 @@ class MultiAgentWorkflowController:
             source = endpoint_by_id.get(str(source.get("attributes", {}).get("endpoint_id") or ""), source)
         attributes = source.get("attributes", {}) if isinstance(source.get("attributes"), dict) else {}
         interaction = attributes.get("interaction", {}) if isinstance(attributes.get("interaction"), dict) else {}
+        from modules.operation_plugins.web.request_usage import controller_usage_input
+
+        request = controller_usage_input(attributes)
+        if request is not None:
+            if sum(bool(item.get("attributes", {}).get("request_usage")) for item in assigned) > 1:
+                raise ValueError("Coverage must select one request usage")
+            return request
         url = str(source.get("value") or "")
         methods = [str(method).upper() for method in interaction.get("operations", []) if str(method).strip()]
         if source.get("kind") == "workflow":
@@ -4166,6 +4173,13 @@ class MultiAgentWorkflowController:
 
             template = inventory_comparison_contract(manifest["items"], list(task.acceptance.basis.item_ids))
             selected = [target for target in plan.targets if target.target_id in task.target_ids]
+            semantic_keys = sorted((item["target_id"], item["kind"], item["attributes"]["semantic_key"])
+                                   for item in manifest["items"] if item["id"] in task.acceptance.basis.item_ids
+                                   and item.get("attributes", {}).get("semantic_key"))
+            if len(semantic_keys) == len(task.acceptance.basis.item_ids):
+                task = replace(task, recovery_context={
+                    **task.recovery_context, "inventory_semantic_keys": semantic_keys,
+                })
             owner = self._controller_web_baseline_execution_owner(
                 contract, SimpleNamespace(workstream=context["workstream"]), manifest,
                 list(task.acceptance.basis.item_ids), selected,
@@ -4427,6 +4441,9 @@ class MultiAgentWorkflowController:
         output_path.write_text(
             json.dumps({
                 "task_uid": task.task_uid, "responses": responses, "coverage_gaps": coverage_gaps,
+                "request_usages": [item["attributes"]["request_usage"] for item in manifest["items"]
+                                   if item["id"] in task.acceptance.basis.item_ids
+                                   and item.get("attributes", {}).get("request_usage")],
                 "unauthenticated_responses": anonymous_responses,
                 "comparisons": [{
                     "method": authenticated["method"], "credential_id": authenticated["credential_id"],
@@ -10900,7 +10917,9 @@ Return JSON exactly: {response_schema}.
 
         return json.dumps({
             "phase": task.phase, "workstream": MultiAgentWorkflowController._task_planning_workstream(task),
-            "target_ids": sorted(task.target_ids), "basis": task.acceptance.to_dict()["basis"],
+            "target_ids": sorted(task.target_ids), "basis": (
+                {"semantic_keys": task.recovery_context["inventory_semantic_keys"]}
+                if task.recovery_context.get("inventory_semantic_keys") else task.acceptance.to_dict()["basis"]),
             "requirement": task.recovery_context.get("authentication_requirement", {}),
         }, sort_keys=True)
 
@@ -10956,10 +10975,11 @@ Return JSON exactly: {response_schema}.
                         acceptance=acceptance, status="pending", status_reason=None, evidence=[], auth_context={},
                         target_scope="subset", target_ids=[target.target_id], recovery_context=context,
                     )
+                    candidate = self._web_comparison_execution_metadata(plan, phase, candidate)
                     identity = self._authentication_comparison_identity(candidate)
                     if identity not in identities:
                         identities.add(identity)
-                        expanded.append(self._web_comparison_execution_metadata(plan, phase, candidate))
+                        expanded.append(candidate)
         return expanded
 
     def _reconcile_authentication_comparisons(self, plan: OperationPlan, phase: PlanPhase) -> None:
@@ -11456,6 +11476,11 @@ Return JSON exactly: {response_schema}.
                 self.state.patch_task(
                     task.task_uid,
                     recovery_context_updates={
+                        "authentication_coverage_gap": ({
+                            "reason": result.reason or result.status,
+                            "roles": task.recovery_context.get("authentication_requirement", {}).get("roles", []),
+                            "target_ids": list(task.target_ids), "task_uid": task.task_uid,
+                        } if result.status not in {"reused", "established", "not_required"} else None),
                         "authentication_setup": {
                             "status": result.status,
                             "reason": result.reason or "",
@@ -11465,6 +11490,14 @@ Return JSON exactly: {response_schema}.
                 )
             except (OSError, ValueError, StopIteration):
                 logger.warning("Unable to persist authentication setup state task=%s", self._task_label(task))
+        module = str(getattr(self.runtime.config, "module", "") or "")
+        if module in {"web", "web_recon"} and setup is not None and result.ready:
+            from modules.operation_plugins.web.authenticated_inventory import supplemental_mapping_tasks
+
+            for supplemental in supplemental_mapping_tasks(
+                task, setup.credentials, result.credential_ids, self.state.list_tasks(), module,
+            ):
+                self.state.store_task(supplemental)
         self._emit_workflow_event({
             "type": "authentication_setup",
             "task_uid": task.task_uid,
@@ -13404,7 +13437,9 @@ expose session material or secret values in text, artifacts, observations, or ta
         return (
             "- Locate in-scope JavaScript bundles already exposed by the assigned target and call "
             "`client_bundle_inventory` for each relevant bundle. Persist both its extraction artifact and its "
-            "validated inventory manifest as task evidence."
+            "validated inventory manifest as task evidence. For API-like surfaces or linked API documentation, "
+            "call `api_manifest_inventory` with observed endpoints and explicit schema/UI references. "
+            "Use the task-bound credential ID for authenticated discovery; retain missing-context gaps."
         )
 
     def _task_policy_guidance(self, task: Task) -> str:
@@ -13875,6 +13910,9 @@ applicability or a finding, and published proof of concepts must not be executed
             if assessment.outcome == "supported" and not refs:
                 raise ValueError(f"Supported comparisons require {field_name}")
             setattr(assessment, field_name, list(dict.fromkeys(refs)))
+        from modules.operation_plugins.web.comparison import reject_inventory_comparison_evidence
+
+        reject_inventory_comparison_evidence(assessment.comparison_evidence_refs)
         support = assessment.operation_support
         support.evidence_refs = list(dict.fromkeys(canonical_artifact_reference(ref) for ref in support.evidence_refs))
         if not set(support.evidence_refs) <= allowed:
@@ -15673,6 +15711,17 @@ Return only the requested JSON decision, with at most three concrete evidence ga
                 source_phase = candidate_source_phase
                 snapshot_refs = candidate_snapshot_refs
                 break
+        if phase.task_creation_mode != "hypothesis_dependent":
+            for supplemental in self.state.list_tasks(status=["done"]):
+                if not supplemental.recovery_context.get("supplemental_inventory"):
+                    continue
+                for reference in supplemental.evidence:
+                    try:
+                        self._load_controller_inventory_manifest(plan, reference)
+                    except ValueError:
+                        continue
+                    if reference not in snapshot_refs:
+                        snapshot_refs.append(reference)
         if not snapshot_refs:
             if phase.produces_hypotheses:
                 raise ValueError("hypothesis-generation phase requires a completed prior inventory manifest")
@@ -15803,13 +15852,17 @@ Return only the requested JSON decision, with at most three concrete evidence ga
         item_by_identity: dict[str, dict[str, Any]] = {}
         source_id_maps: dict[str, dict[str, str]] = {}
         loaded: list[tuple[str, dict[str, Any]]] = []
-        gaps: list[str] = []
+        gaps: list[Any] = []
+        mapping_coverage = []
         for reference in sorted(set(references)):
             manifest, _snapshot_hash = self._load_controller_inventory_manifest(plan, reference)
             loaded.append((reference, manifest))
             for gap in manifest.get("unassessed_gaps", []):
-                if isinstance(gap, str) and gap not in gaps:
+                if gap not in gaps:
                     gaps.append(gap)
+            for coverage in manifest.get("mapping_coverage", []):
+                if coverage not in mapping_coverage:
+                    mapping_coverage.append(coverage)
             for raw_item in manifest.get("items", []):
                 if not isinstance(raw_item, dict):
                     continue
@@ -15842,6 +15895,7 @@ Return only the requested JSON decision, with at most three concrete evidence ga
             "schema_version": 1,
             "items": merged_items,
             "unassessed_gaps": gaps,
+            "mapping_coverage": mapping_coverage,
             "extraction": {
                 "source_artifact_count": len(references),
                 "candidate_count": sum(1 for _item in merged_items),
@@ -15877,6 +15931,7 @@ Return only the requested JSON decision, with at most three concrete evidence ga
                 "target_id": item.get("target_id"),
                 "kind": item.get("kind"),
                 "value": item.get("value"),
+                "semantic_key": item.get("attributes", {}).get("semantic_key"),
             },
             sort_keys=True,
             separators=(",", ":"),
@@ -17572,7 +17627,10 @@ Allowed evidence references:
                     artifact_synthesis_active = True
                     current_prompt = retained_prompt
                 retry_base_prompt = current_prompt if artifact_synthesis_active else prompt
-                current_prompt = self._json_retry_prompt(retry_base_prompt, error, "")
+                current_prompt = self._json_retry_prompt(
+                    retry_base_prompt, error, getattr(error, "rejected_response", "") or "",
+                    include_previous_response=bool(getattr(error, "rejected_response", None)),
+                )
                 continue
             except BudgetLimitReached:
                 raise
@@ -18062,7 +18120,7 @@ Original prompt:
             else ""
         )
         correction = "corrected" if include_previous_response else "newly generated"
-        return f"""Your previous response could not be parsed as the required JSON object.
+        return f"""Your previous response failed JSON parsing or output-contract validation.
 
 Error: {error}
 
@@ -18249,6 +18307,37 @@ Original prompt:
         if "repairable" in data and not isinstance(data["repairable"], bool):
             raise ValueError(f"{role_label} repairable must be a boolean when supplied")
 
+    @staticmethod
+    def _plan_contract_section() -> str:
+        """Shared metadata authority for plan authors and reviewers."""
+        from modules.agents.structured_outputs import PlanOutput
+
+        return """## Authoritative plan contract
+Set `requires_finding_candidates` to true only when a phase's stated outcome consumes persisted finding candidates,
+such as correlation, exploit-chain analysis, impact composition, or finding-derived validation. Set it false for
+discovery, hypothesis generation, testing, and any phase that can proceed without stored candidates. This is semantic
+metadata; do not infer it from a phase number or title.
+Set `produces_hypotheses` to true only for a phase whose dominant outcome is detailed hypotheses for future testing;
+set it false for every other phase. This is semantic metadata; do not infer it from a phase number or title.
+Set `technique_contexts` to explicit activity identifiers: reconnaissance, hypothesis_generation,
+vulnerability_verification, execution, or analysis. These control technique trigger recommendations.
+Set `task_creation_mode` explicitly: standard for ordinary work, snapshot_dependent for frozen-inventory work,
+hypothesis_dependent for comprehensive testing of every completed hypothesis from an earlier hypothesis-producing
+phase, finding_dependent for work that creates tasks from persisted candidates, and finding_validation when Python
+owns the candidate verification tasks. A finding_validation phase must not use generic task creation.
+Every finding-dependent phase must follow a finding_validation phase that can verify its candidate inputs. Do not place
+exploit-chain, correlation, impact-composition, or other finding-dependent work before its required validation phase.
+
+Controller-owned module phases are materialized from the module task contract after this plan is returned. Do not
+author them as model phases. Set `controller_owned_phase_kind` to an empty string for every returned phase. Set
+`provided_workstreams` to the structured workstreams each ordinary phase produces; use an empty list when none apply.
+
+The controller validates structural types. Do not invent additional required values for optional
+metadata or reject the required empty controller ownership value.
+
+Canonical plan schema:
+""" + json.dumps(PlanOutput.model_json_schema(), sort_keys=True)
+
     def _plan_creator_prompt(self) -> str:
         termination_policy_section = self._module_termination_policy_section()
         return f"""
@@ -18286,24 +18375,7 @@ not completion of the phase. When observed technology, software versions, compon
 a useful lead, include public-intelligence research in the phase criteria. CVEs, advisories, and published proof of
 concepts are research inputs, not evidence that the target is vulnerable or a finding.
 
-Set `requires_finding_candidates` to true only when a phase's stated outcome consumes persisted finding candidates,
-such as correlation, exploit-chain analysis, impact composition, or finding-derived validation. Set it false for
-discovery, hypothesis generation, testing, and any phase that can proceed without stored candidates. This is semantic
-metadata; do not infer it from a phase number or title.
-Set `produces_hypotheses` to true only for a phase whose dominant outcome is detailed hypotheses for future testing;
-set it false for every other phase. This is semantic metadata; do not infer it from a phase number or title.
-Set `technique_contexts` to explicit activity identifiers: reconnaissance, hypothesis_generation,
-vulnerability_verification, execution, or analysis. These control technique trigger recommendations.
-Set `task_creation_mode` explicitly: standard for ordinary work, snapshot_dependent for frozen-inventory work,
-hypothesis_dependent for comprehensive testing of every completed hypothesis from an earlier hypothesis-producing
-phase, finding_dependent for work that creates tasks from persisted candidates, and finding_validation when Python
-owns the candidate verification tasks. A finding_validation phase must not use generic task creation.
-Every finding-dependent phase must follow a finding_validation phase that can verify its candidate inputs. Do not place
-exploit-chain, correlation, impact-composition, or other finding-dependent work before its required validation phase.
-
-Controller-owned module phases are materialized from the module task contract after this plan is returned. Do not
-author them as model phases. Set `controller_owned_phase_kind` to an empty string for every returned phase. Set
-`provided_workstreams` to the structured workstreams each ordinary phase produces; use an empty list when none apply.
+{self._plan_contract_section()}
 
 Use bounded criteria. Replace absolute claims such as "all publicly reachable services" with the discovery sources or
 inventory being assessed, the durable evidence expected, and how unassessed gaps will be documented.
@@ -18403,6 +18475,7 @@ Return JSON exactly: {{"approved": bool, "repairable": bool, "feedback": [string
 repairable must be false and feedback should be empty. When approved is false, set repairable=true only when the
 controller can correct the issue without changing scope, objective, acceptance criteria, or authorization. Provide
 concise, actionable feedback for every material issue.
+Never return approved=false with empty feedback. If no material issue can be identified, approve the plan.
 
 ## Operation objective
 {self.runtime.config.objective}
@@ -18410,6 +18483,8 @@ concise, actionable feedback for every material issue.
 {termination_policy_section}
 
 {prior_feedback_section}
+
+{self._plan_contract_section()}
 
 ## Proposed plan draft
 {json.dumps(plan_data, indent=2, sort_keys=True)}

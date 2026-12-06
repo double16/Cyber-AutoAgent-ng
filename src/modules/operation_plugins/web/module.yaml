@@ -24,6 +24,9 @@ tools:
   - auth_chain_analyzer
   - idor_specialist
   - client_bundle_inventory
+  - api_manifest_inventory
+  - mapping_fetch_artifact
+  - authenticated_mapping_tool
 module_interface:
   accepts_from: []
   provides_to: []

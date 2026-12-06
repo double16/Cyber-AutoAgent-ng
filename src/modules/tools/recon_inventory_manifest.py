@@ -15,6 +15,7 @@ from urllib.parse import parse_qsl, urljoin, urlparse, urlunparse
 
 from strands import tool
 
+from modules.tools.api_contract_inventory import api_document_records, contract_inventory
 from modules.tools.inventory_provenance import merge_operation_provenance, set_operation_provenance
 
 SUPPORTED_RECON_FORMATS = (
@@ -29,6 +30,9 @@ SUPPORTED_RECON_FORMATS = (
     "specialized_recon",
     "auth_chain",
     "client_bundle_inventory",
+    "openapi",
+    "html",
+    "http_capture",
     "technology_inventory",
     "inventory_manifest",
 )
@@ -45,6 +49,7 @@ RECON_FORMAT_ALIASES = {
     "technology_clues": "technology_inventory",
     "inventory": "inventory_manifest",
     "manifest": "inventory_manifest",
+    "swagger": "openapi",
 }
 URL_PATTERN = re.compile(r"https?://[^\s\]\[<>{}\"']+")
 STATUS_PATTERN = re.compile(r"(?:status(?:_code)?[=: ]+|\bStatus:\s*)(\d{3})", re.IGNORECASE)
@@ -369,7 +374,7 @@ def _parse_client_bundle_inventory(text: str) -> list[dict[str, Any]]:
         return []
 
     records = [_record(target)]
-    for path in [*api_paths, *spa_routes]:
+    for path in spa_routes:
         if classify_client_route(path) != "concrete":
             continue
         records.append(_record(urljoin(target.rstrip("/") + "/", path.lstrip("/"))))
@@ -523,7 +528,9 @@ def _is_complete_http_url(value: str) -> bool:
     return True
 
 
+
 PARSERS = {
+    "openapi": api_document_records,
     "katana": _parse_katana,
     "feroxbuster": _parse_feroxbuster,
     "ffuf": _parse_ffuf,
@@ -540,7 +547,23 @@ PARSERS = {
 
 
 def _infer_format(text: str) -> str:
+    from modules.tools.api_contract_inventory import parse_api_document
+
+    if re.match(r"\s*(?:<!doctype\s+html\b|<(?:html|form|a)\b)", text, re.IGNORECASE):
+        return "html"
+    try:
+        parse_api_document(text)
+    except ValueError:
+        pass
+    else:
+        return "openapi"
     values = _json_values(text)
+    if len(values) == 1 and isinstance(values[0], dict):
+        value = values[0]
+        if isinstance(value.get("log"), dict) and isinstance(value["log"].get("entries"), list):
+            return "http_capture"
+        if isinstance(value.get("request"), dict) and value["request"].get("url") and "authentication_context" in value:
+            return "http_capture"
     if (
         len(values) == 1
         and isinstance(values[0], dict)
@@ -1006,7 +1029,7 @@ def _read_inventory_source(
     normalized_format = RECON_FORMAT_ALIASES.get(normalized_format, normalized_format)
     if normalized_format == "auto":
         normalized_format = _infer_format(text)
-    if normalized_format not in {*PARSERS, "inventory_manifest"}:
+    if normalized_format not in {*PARSERS, "inventory_manifest", "html", "http_capture"}:
         raise ValueError(f"source_format must be auto or one of: {', '.join(SUPPORTED_RECON_FORMATS)}")
     bound_target, resolved_target_id = resolve_inventory_target(target or target_id, target_id)
     if normalized_format == "inventory_manifest":
@@ -1021,6 +1044,26 @@ def _read_inventory_source(
             target_id=resolved_target_id,
         )
 
+    if normalized_format == "http_capture":
+        from modules.tools.http_capture_inventory import http_capture_inventory
+
+        return source_ref, normalized_format, http_capture_inventory(
+            text, target=bound_target, target_id=resolved_target_id, source_ref=source_ref,
+        )
+    if normalized_format == "html":
+        from modules.tools.html_request_inventory import html_inventory
+
+        return source_ref, normalized_format, html_inventory(
+            text, page_url=bound_target, target=bound_target, target_id=resolved_target_id, source_ref=source_ref,
+        )
+    if normalized_format == "openapi":
+        try:
+            return source_ref, normalized_format, contract_inventory(
+                text, document_url=bound_target.rstrip("/") + "/", target=bound_target,
+                target_id=resolved_target_id, source_ref=source_ref,
+            )
+        except (TypeError, AttributeError, KeyError) as error:
+            raise ValueError("Malformed API operation declarations") from error
     records = PARSERS[normalized_format](text)
     if normalized_format == "ffuf":
         _mark_ffuf_wildcard_records(records)
@@ -1047,11 +1090,11 @@ def _read_inventory_source(
     if normalized_format == "client_bundle_inventory":
         payload = _json_values(text)[0]
         attach_client_bundle_evidence(manifest, payload, target=bound_target, target_id=resolved_target_id)
-        manifest["route_candidates"] = [
+        manifest["route_candidates"] = [*payload.get("route_candidates", []), *[
             {"value": route, "classification": classify_client_route(route)}
             for route in [*payload["api_paths"], *payload["spa_routes"]]
             if classify_client_route(route) in {"pattern", "template"}
-        ]
+        ]]
         for candidate in payload.get("route_candidates", []):
             if candidate not in manifest["route_candidates"]:
                 manifest["route_candidates"].append(candidate)
@@ -1070,7 +1113,8 @@ def _inventory_item_identity(item: dict[str, Any]) -> str:
         # aligned with that identity so sources that spell a technology differently
         # do not survive as separate items with the same deterministic ID.
         value = str(value or "").casefold()
-    identity = {"target_id": item.get("target_id"), "kind": kind, "value": value}
+    identity = {"target_id": item.get("target_id"), "kind": kind, "value": value,
+                "semantic_key": item.get("attributes", {}).get("semantic_key")}
     if kind == "parameter":
         attributes = item.get("attributes", {})
         identity["endpoint_id"] = attributes.get("endpoint_id")

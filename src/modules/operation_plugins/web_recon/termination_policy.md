@@ -38,8 +38,9 @@ gap.
    weakness candidates.
 5. **Coverage Gap Documentation** — Document unmapped or unassessed areas without exploitation.
 
-Phases 2 through 5 use the frozen phase-1 inventory manifest as their bounded scope. Authentication context and prior
-observations refine the work but do not replace or expand that inventory.
+Phases 2 through 5 use frozen task-local inventory snapshots. Authorized supplemental mapping under
+new validated contexts may publish new snapshots for subsequent tasks. Preserve existing task snapshots
+and retain missing-role/authentication gaps until evidence-backed mapping resolves them.
 
 Classify the phase against its own criteria and the following operation-level outcomes:
 

@@ -57,6 +57,11 @@ class StrictStructuredOutput(BaseModel):
 
 
 class PlanPhaseOutput(StrictStructuredOutput):
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra=lambda schema: schema.update(required=list(schema["properties"])),
+    )
+
     id: int
     title: str
     produces_hypotheses: bool
@@ -76,6 +81,11 @@ class PlanPhaseOutput(StrictStructuredOutput):
 
 
 class PlanOutput(StrictStructuredOutput):
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra=lambda schema: schema.update(required=list(schema["properties"])),
+    )
+
     objective: str
     constraints: list[str] = Field(default_factory=list)
     current_phase: int = 1
@@ -83,9 +93,31 @@ class PlanOutput(StrictStructuredOutput):
 
 
 class CritiqueOutput(StrictStructuredOutput):
-    approved: StrictBool
-    feedback: list[str] = Field(default_factory=list)
+    approved: StrictBool = Field(description="Approve when no material issue remains; rejection requires feedback.")
+    feedback: list[str] = Field(
+        default_factory=list,
+        description="For rejection, provide at least one non-empty, actionable material issue. Empty on approval.",
+    )
     repairable: bool | None = None
+
+    @model_validator(mode="after")
+    def validate_rejection_feedback(self) -> CritiqueOutput:
+        if any(not item.strip() for item in self.feedback):
+            raise ValueError("Critic feedback must contain non-empty strings")
+        if not self.approved and not self.feedback:
+            raise ValueError("Critic rejection requires at least one actionable feedback item")
+        return self
+
+
+class PlanCritiqueOutput(CritiqueOutput):
+    """Plan review requires an explicit decision and correction payload."""
+
+    feedback: list[str] = Field(description="Actionable rejection reasons; empty only on approval.")
+    repairable: StrictBool = False
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_extra={"required": ["approved", "feedback", "repairable"]},
+    )
 
 
 class TaskPromptIssueOutput(StrictStructuredOutput):
@@ -334,7 +366,7 @@ class TopicsOutput(StrictStructuredOutput):
 WORKFLOW_OUTPUT_MODELS: dict[str, type[BaseModel]] = {
     "task_creator": TaskProposalBatchOutput,
     "plan_creator": PlanOutput,
-    "plan_critic": CritiqueOutput,
+    "plan_critic": PlanCritiqueOutput,
     "authentication_flow_critic": FlowCritiqueOutput,
     "registration_flow_critic": FlowCritiqueOutput,
     "task_prompt_builder": TaskPromptOutput,

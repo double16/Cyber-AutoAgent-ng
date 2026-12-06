@@ -20,6 +20,8 @@ from modules.agents.native_structured import (
     native_unavailable,
     retained_finalization_prompt,
 )
+from modules.agents.structured_outputs import CritiqueOutput
+from modules.config.models.structured_output import StructuredOutputValidationError
 
 
 class Answer(BaseModel):
@@ -87,6 +89,22 @@ def test_native_finalization_uses_sdk_lifecycle_and_usage(provider):
     assert result.metrics.accumulated_usage["totalTokens"] == 30
     assert agent.model is model
     assert model._cyber_native_schema is False
+
+
+@pytest.mark.parametrize("feedback", [[], ["Phase 2 needs a bounded inventory."]])
+def test_native_critic_validates_rejection_before_success(feedback):
+    class CriticProvider(Provider):
+        async def structured_output(self, output_model, prompt, system_prompt=None, **kwargs):
+            yield {"output": {"approved": False, "feedback": feedback, "repairable": True}}
+
+    agent = Agent(model=CriticProvider(), callback_handler=None)
+    if feedback:
+        result = invoke_structured(agent, "Review the proposed plan", CritiqueOutput)
+        assert result.structured_output.feedback == feedback
+        assert result.structured_output.approved is False
+    else:
+        with pytest.raises(StructuredOutputValidationError, match="rejection requires"):
+            invoke_structured(agent, "Review the proposed plan", CritiqueOutput)
 
 
 @pytest.mark.parametrize("target", ["https://target.test/resource", "tcp://target.test:123", "/src/handler.py"])
