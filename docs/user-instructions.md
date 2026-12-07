@@ -450,7 +450,9 @@ docker compose -f docker/docker-compose.yml down
 ## Target preflight
 
 Before a new assessment, the runner resolves executable targets and performs the applicable route, TCP, filesystem, or
-resolver check. Each target produces a `PREFLIGHT PASS`, `PREFLIGHT FAIL`, or `PREFLIGHT SKIP` event. A failed preflight
+resolver check. HTTP/HTTPS URLs receive a streaming GET to their path and query, honoring environment
+proxies and accepting untrusted certificates. Any HTTP status establishes availability; redirects are not
+followed and response bodies are not downloaded. Disconnects before headers and timeouts fail. Each target produces a `PREFLIGHT PASS`, `PREFLIGHT FAIL`, or `PREFLIGHT SKIP` event. A failed preflight
 stops the assessment before agents and tools start.
 
 ## Troubleshooting

@@ -4461,6 +4461,9 @@ class MultiAgentWorkflowController:
         )
         evidence_ref = canonical_artifact_reference(str(output_path))
         task = self.state.patch_task(task.task_uid, evidence_additions=[evidence_ref])
+        task = self._record_controller_request_receipts(
+            task, manifest, json.loads(output_path.read_text()), evidence_ref,
+        )
         if self._requires_comparison_assessment(phase, task):
             self.state.patch_task(task.task_uid, recovery_context_updates={
                 "controller_comparison_capture": {
@@ -4496,6 +4499,54 @@ class MultiAgentWorkflowController:
         updated = self.state.mark_task(task, "done", summary)
         self._emit_task_done(updated)
         return ControllerCoverageResult("completed", (evidence_ref,))
+
+    def _record_controller_request_receipts(self, task, manifest, captures, evidence_ref):
+        """Correlate Python-owned read-only capture results without an LLM receipt call."""
+        from modules.operation_plugins.web.usage_evidence import request_bindings
+        from modules.tools.http_request_usages import request_usage
+
+        identities = set(task.auth_context.get("credential_ids", []))
+        if not identities or self._comparison_includes_anonymous(task):
+            identities.add("anonymous")
+        responses = [*captures.get("responses", []), *(
+            {**response, "credential_id": "anonymous"}
+            for response in captures.get("unauthenticated_responses", [])
+        )]
+        items = {item["id"]: item for item in manifest["items"]}
+        receipts = dict(task.recovery_context.get("execution_evidence_receipts", {}))
+        bindings = {}
+        if captures.get("coverage_gaps"):
+            return task
+        for criterion in task.acceptance.criteria:
+            for requirement in criterion.execution_requirements:
+                if not requirement.item_ids or not set(requirement.capabilities) <= {"request", "analyze"}:
+                    continue
+                complete = True
+                for item_id in requirement.item_ids:
+                    item = items.get(item_id, {})
+                    attrs = item.get("attributes", {})
+                    usage = attrs.get("request_usage")
+                    interaction = attrs.get("interaction", {})
+                    if not usage and not interaction.get("inputs") and len(interaction.get("operations", [])) == 1:
+                        usage = request_usage(interaction["operations"][0], item["value"])
+                    seen = set()
+                    for response in responses:
+                        # This controller path executes only fully resolved headerless/bodyless reads.
+                        if response.get("method") not in {"GET", "HEAD"}:
+                            continue
+                        identity = response.get("credential_id", "anonymous")
+                        binding = request_bindings(usage or {}, {
+                            "method": response["method"], "url": response.get("url", ""),
+                        })
+                        if binding is not None:
+                            seen.add(identity)
+                            bindings[f"{item_id}:{identity}"] = binding
+                    complete = complete and identities <= seen
+                if complete:
+                    receipts[requirement.id] = [evidence_ref]
+        return self.state.patch_task(task.task_uid, recovery_context_updates={
+            "execution_evidence_receipts": receipts, "request_usage_bindings": bindings,
+        })
 
     def _run_controller_web_baseline(self, plan: OperationPlan, phase: PlanPhase, task: Task) -> bool:
         """Complete the declared web baseline mapping task from frozen interaction metadata."""
@@ -4558,6 +4609,9 @@ class MultiAgentWorkflowController:
         )
         evidence_ref = canonical_artifact_reference(str(output_path))
         task = self.state.patch_task(task.task_uid, evidence_additions=[evidence_ref])
+        task = self._record_controller_request_receipts(
+            task, manifest, json.loads(output_path.read_text()), evidence_ref,
+        )
         if not responses:
             summary = "Controller baseline produced no HTTP responses: " + "; ".join(coverage_gaps)
             updated = self.state.mark_task(task, "partial_failure", summary)
@@ -10960,7 +11014,10 @@ Return JSON exactly: {response_schema}.
                     title = str(marker.get("template_title") or task.title)
                     description = (
                         f"{label}. Compare access within the assigned frozen scope using "
-                        "the controller-selected identities and retain evidence for both sides."
+                        "the controller-selected identities and retain evidence for both sides. "
+                        "Captured responses establish execution only. Complete an authorization comparison "
+                        "only when intended behavior or an independent access policy is established; "
+                        "otherwise retain an inconclusive authorization result."
                     )
                     context = {key: deepcopy(value) for key, value in task.recovery_context.items() if key not in {
                         "authentication_setup", "authentication_worker_attempts", "worker_completions",
@@ -13888,6 +13945,7 @@ applicability or a finding, and published proof of concepts must not be executed
     @staticmethod
     def _comparison_assessment_from_data(
         data: dict[str, Any], *, required: bool, allowed_refs: Iterable[str],
+        policy_source_refs: Iterable[str] = (),
     ) -> dict[str, Any] | None:
         """Validate scoped evidence and reject unsupported intended-success claims."""
         value = data.get("comparison_assessment")
@@ -13920,14 +13978,30 @@ applicability or a finding, and published proof of concepts must not be executed
         support.evidence_refs = list(dict.fromkeys(canonical_artifact_reference(ref) for ref in support.evidence_refs))
         if not set(support.evidence_refs) <= allowed:
             raise ValueError("operation_support contains unauthorized artifact evidence")
+        support.policy_evidence_refs = list(dict.fromkeys(
+            canonical_artifact_reference(ref) for ref in support.policy_evidence_refs
+        ))
+        if not set(support.policy_evidence_refs) <= allowed:
+            raise ValueError("policy_evidence_refs contains unauthorized artifact evidence")
+        policy_sources = {canonical_artifact_reference(ref) for ref in policy_source_refs} & allowed
+        policy_supported = bool(support.policy_evidence_refs) and (
+            set(support.policy_evidence_refs) <= policy_sources
+            and not set(support.policy_evidence_refs).intersection(assessment.comparison_evidence_refs)
+        )
+        if support.basis == "established_access_policy" and not policy_supported:
+            support.status = "unestablished"
+            support.basis = "availability_only"
+
         from modules.operation_plugins.web.usage_evidence import (
             read_capture_document,
             unsuccessful_operation_evidence,
         )
 
-        if support.status == "established" and unsuccessful_operation_evidence(
-            support.evidence_refs, read_capture_document,
-        ):
+        if (support.status == "established"
+                and not (support.basis == "established_access_policy" and policy_supported)
+                and unsuccessful_operation_evidence(
+                    [*support.evidence_refs, *assessment.operation_evidence_refs], read_capture_document,
+                )):
             support.status = "unestablished"
             support.basis = "availability_only"
         established = support.status == "established" and support.basis in {
@@ -13941,6 +14015,25 @@ applicability or a finding, and published proof of concepts must not be executed
             assessment.outcome = "inconclusive"
             assessment.reason = "Intended operation or access policy is unestablished: " + assessment.reason
         return assessment.model_dump()
+
+    def _comparison_policy_source_refs(self, task: Task, outcomes: list[ToolOutcome]) -> list[str]:
+        """Allow controller-observed source captures, never worker-authored summary files."""
+        from modules.operation_plugins.web.usage_evidence import read_capture_document
+
+        references = set()
+        for outcome in outcomes:
+            if not outcome.success or "request" not in self._outcome_execution_capabilities(outcome):
+                continue
+            for reference in self._execution_output_refs(outcome):
+                try:
+                    capture = read_capture_document(reference)
+                except (OSError, ValueError, TypeError):
+                    continue
+                if (isinstance(capture, dict) and capture.get("task_uid") == task.task_uid
+                        and isinstance(capture.get("request"), dict)
+                        and isinstance(capture.get("response"), dict)):
+                    references.add(reference)
+        return sorted(references)
 
     def _evaluate_task(
         self,
@@ -13982,6 +14075,7 @@ applicability or a finding, and published proof of concepts must not be executed
             return decision
         comparison_required = self._requires_comparison_assessment(phase, task)
         comparison_refs = []
+        policy_sources = self._comparison_policy_source_refs(task, tool_outcomes or []) if comparison_required else []
         if comparison_required:
             reviewable, omitted = self._task_evaluator_artifact_review(task, resolved_acceptance_results)
             comparison_refs = [item["artifact_ref"] for item in [*reviewable, *omitted]]
@@ -14026,6 +14120,7 @@ applicability or a finding, and published proof of concepts must not be executed
                 payload, allowed=("done", "partial_failure", "blocked"),
                 execution_requirement_ids=execution_requirement_ids,
                 comparison_required=comparison_required, comparison_evidence_refs=comparison_refs,
+                policy_source_refs=policy_sources,
             )
             if self._is_hypothesis_producer(task):
                 current_task = next(item for item in self.state.list_tasks() if item.task_uid == task.task_uid)
@@ -14040,14 +14135,19 @@ applicability or a finding, and published proof of concepts must not be executed
             )
             if comparison_required:
                 catalog = "\n".join(
-                    f"  {sanitize_toon_value(ref)}" for ref in sorted(set(comparison_refs))
+                    f"  {sanitize_toon_value(ref)},{str(ref in policy_sources).lower()}"
+                    for ref in sorted(set(comparison_refs))
                 )
                 evaluator_prompt += (
                     "\n## Authorized comparison citations\n"
                     "Copy exact references below; never invent or shorten paths. "
                     "Use empty lists when no authorized evidence supports the judgment.\n"
-                    f"artifacts[{len(set(comparison_refs))}]{{reference}}:\n{catalog}\n"
+                    "source_candidate indicates controller-observed source provenance only, not policy "
+                    "authority. Policy evidence must establish a specific applicable claim independently "
+                    "of the compared application responses; otherwise leave policy_evidence_refs empty.\n"
+                    f"artifacts[{len(set(comparison_refs))}]{{reference,source_candidate}}:\n{catalog}\n"
                 )
+
             from modules.techniques.delivery import delivered_guidance
 
             if not self._is_hypothesis_producer(task):
@@ -14116,7 +14216,7 @@ applicability or a finding, and published proof of concepts must not be executed
                 decision.repair_kind = "execution"
         try:
             assessment = self._comparison_assessment_from_data(
-                data, required=True, allowed_refs=comparison_refs,
+                data, required=True, allowed_refs=comparison_refs, policy_source_refs=policy_sources,
             ) if comparison_required else None
         except (OSError, TypeError, ValueError) as error:
             reason = f"Comparison evaluator output invalid: {self._short(error)}"
@@ -14274,7 +14374,7 @@ applicability or a finding, and published proof of concepts must not be executed
 
         execution_state = self._controller_execution_state(task)
         required_ids = execution_state["required_requirement_ids"]
-        if not required_ids or self._missing_acceptance_criteria(task, acceptance_results):
+        if not required_ids:
             return False, required_ids
         return not execution_state["unresolved_requirement_ids"], required_ids
 
@@ -18089,12 +18189,14 @@ criterion. Return the JSON decision immediately.
         execution_requirement_ids: Iterable[str] | None = None,
         comparison_required: bool = False,
         comparison_evidence_refs: Iterable[str] = (),
+        policy_source_refs: Iterable[str] = (),
     ) -> None:
         """Validate task-evaluator metadata inside the bounded JSON schema repair path."""
 
         cls._validate_evaluator_decision_payload(data, allowed=allowed)
         cls._comparison_assessment_from_data(
             data, required=comparison_required, allowed_refs=comparison_evidence_refs,
+            policy_source_refs=policy_source_refs,
         )
         try:
             cls._finding_recommendation_from_evaluator(data)
@@ -19577,7 +19679,11 @@ the task explicitly tests that difference.
 Return comparison_assessment with outcome supported|inconclusive, operation_support,
 operation_evidence_refs, comparison_evidence_refs, and reason. Operation_support requires status
 established|unestablished, basis observed_intended_behavior|established_access_policy|availability_only|
-unestablished, and artifact evidence_refs. Availability alone cannot establish the intended operation.
+unestablished, artifact evidence_refs, and optional policy_evidence_refs. Availability alone cannot
+establish the intended operation. An established_access_policy claim requires independent authorized
+policy_evidence_refs from controller-observed source candidates. Worker summaries cannot establish
+policy authority. A source candidate is provenance, not proof: assess its specific applicable claim.
+Do not invent permissions or classify arbitrary documents to manufacture a policy basis.
 Cite authorized current-task artifacts establishing suitable
 subject, method, and inputs, then the required identity comparison. Read response evidence when
 uncertain. Matching invalid-input or generic error responses and successful login alone do not
@@ -20360,12 +20466,17 @@ calls and durable evidence when the frozen acceptance requires credential-ID bin
             return ""
 
         procedure = task.acceptance.basis.procedure
-        capabilities = tuple(
+        default_capabilities = tuple(
             canonical_procedure_methods(
                 procedure.methods if procedure is not None else ("analyze",),
                 targets or (),
             )
         )
+        capabilities = tuple(dict.fromkeys(
+            capability for criterion in task.acceptance.criteria
+            for requirement in criterion.execution_requirements if requirement.id not in resolved_ids
+            for capability in (requirement.capabilities or default_capabilities)
+        ))
         native_by_capability = {
             capability: sorted(
                 tool_name
@@ -20399,7 +20510,9 @@ calls and durable evidence when the frozen acceptance requires credential-ID bin
                 if requirement.id in resolved_ids:
                     continue
                 lines.append(f"\nFrozen subject: `{requirement.subject_ref}`")
-                for capability in capabilities:
+                if requirement.item_ids:
+                    lines.append("Frozen item IDs: " + ", ".join(requirement.item_ids))
+                for capability in requirement.capabilities or default_capabilities:
                     providers = [
                         *(f"native `{name}`" for name in native_by_capability[capability]),
                         *(f"shell command `{command}`" for command in shell_by_capability[capability]),
@@ -21287,10 +21400,11 @@ tools and durable evidence before relying on it."""
 
     def _execution_subject_matches(
         self, plan: OperationPlan, task: Task, subject: str, candidates: list[tuple[ToolOutcome, frozenset[str]]],
+        *, item_ids: tuple[str, ...] = (),
     ) -> tuple[list[tuple[ToolOutcome, frozenset[str]]], list[str]]:
         """Use explicit scope or one earlier artifact producer; never build transitive chains."""
 
-        candidates = self._usage_execution_candidates(task, candidates)
+        candidates = self._usage_execution_candidates(task, candidates, item_ids=item_ids)
         direct = [(outcome, capabilities) for outcome, capabilities in candidates
                   if self._outcome_matches_execution_subject(plan, task, subject, outcome)]
         matched = list(direct)
@@ -21385,7 +21499,7 @@ tools and durable evidence before relying on it."""
         except (OSError, TypeError, ValueError, RuntimeError):
             return None
 
-    def _usage_execution_candidates(self, task, candidates):
+    def _usage_execution_candidates(self, task, candidates, *, item_ids=()):
         """Delegate web request identity checks; generic receipts remain protocol-neutral."""
         module = str(getattr(self.runtime.config, "module", "") or "")
         if module not in {"web", "web_recon"} or task.acceptance.basis.kind != "snapshot":
@@ -21403,12 +21517,16 @@ tools and durable evidence before relying on it."""
             if task.acceptance.basis.snapshot_hash and digest != task.acceptance.basis.snapshot_hash:
                 return []
             usages.extend(item["attributes"].get("request_usage", {}) for item in manifest["items"]
-                          if item["id"] in task.acceptance.basis.item_ids
+                          if item["id"] in (item_ids or task.acceptance.basis.item_ids)
                           and (item.get("attributes", {}).get("request_usage")
                                or item.get("attributes", {}).get("interaction", {}).get("inputs")))
         if not usages:
             return candidates
         matched, bindings = [], {}
+        required_identities = set(task.auth_context.get("credential_ids", [])) if item_ids else set()
+        if item_ids and (not required_identities or self._comparison_includes_anonymous(task)):
+            required_identities.add("anonymous")
+        seen_identities = [set() for _ in usages]
         for outcome, capabilities in candidates:
             # Analysis can only inherit execution from an earlier matched producer below.
             if capabilities and capabilities <= {"analyze"}:
@@ -21416,7 +21534,13 @@ tools and durable evidence before relying on it."""
                 continue
             if "request" not in capabilities:
                 continue  # Unknown tools need controller-observed execution provenance first.
-            requests = [self._execution_input(outcome)]
+            request = self._execution_input(outcome)
+            requests = [request]
+            application_headers = {name.lower() for name in (request.get("headers") or {})}
+            anonymous = outcome.tool_name == "http_request" and not application_headers.intersection({
+                "cookie", "authorization", "proxy-authorization",
+            }) if item_ids else False
+            request_identities = ["anonymous" if anonymous else None]
             for reference in self._execution_output_refs(outcome):
                 try:
                     capture = read_capture_document(reference)
@@ -21425,13 +21549,25 @@ tools and durable evidence before relying on it."""
                 if isinstance(capture, dict) and capture.get("task_uid") == task.task_uid:
                     if isinstance(capture.get("request"), dict):
                         requests.append(capture["request"])
+                        context = capture.get("authentication_context", {})
+                        request_identities.append(context.get("credential_id") or (
+                            "anonymous" if context.get("mode") == "anonymous" else None
+                        ))
+            for index, usage in enumerate(usages):
+                for request, identity in zip(requests, request_identities, strict=True):
+                    if identity and request_bindings(usage, request) is not None:
+                        seen_identities[index].add(identity)
             resolved = [result for usage in usages for request in requests
                         if (result := request_bindings(usage, request)) is not None]
             if resolved:
                 matched.append((outcome, capabilities))
                 bindings[outcome.tool_use_id] = resolved
-        self.state.patch_task(task.task_uid, recovery_context_updates={"request_usage_bindings": bindings})
-        return matched
+        gaps = sorted(set().union(*(required_identities - seen for seen in seen_identities)))
+        self.state.patch_task(task.task_uid, recovery_context_updates={
+            "request_usage_bindings": bindings, "request_usage_identity_gaps": gaps,
+        })
+        return [(outcome, capabilities) for outcome, capabilities in matched
+                if not gaps or capabilities <= {"analyze"}]
 
     def _resolve_controller_execution_evidence(
         self,
@@ -21445,7 +21581,7 @@ tools and durable evidence before relying on it."""
         if not criterion.execution_requirements:
             return {}
         procedure = task.acceptance.basis.procedure
-        expected_capabilities = set(
+        default_capabilities = set(
             canonical_procedure_methods(
                 procedure.methods if procedure is not None else ("analyze",),
                 self._task_execution_targets(plan, task),
@@ -21462,7 +21598,12 @@ tools and durable evidence before relying on it."""
         details: dict[str, dict[str, Any]] = {}
         diagnostics = {}
         for requirement in criterion.execution_requirements:
-            matched, linked_ids = self._execution_subject_matches(plan, task, requirement.subject_ref, candidates)
+            expected_capabilities = set(requirement.capabilities) or default_capabilities
+            if requirement.item_ids and not set(requirement.item_ids) <= set(task.acceptance.basis.item_ids):
+                continue
+            matched, linked_ids = self._execution_subject_matches(
+                plan, task, requirement.subject_ref, candidates, item_ids=requirement.item_ids,
+            )
             route_collection_matches = (
                 self._enumeration_receipt_outcomes(plan, task, requirement, candidates)
                 if expected_capabilities.intersection({"crawl", "enumerate"})
@@ -21501,7 +21642,7 @@ tools and durable evidence before relying on it."""
                 procedure is None or procedure.output_kind != "inventory_manifest"
             ) and expected_capabilities and not expected_capabilities.issubset(observed_capabilities):
                 unknown_producer = any(not capabilities for _outcome, capabilities in matched)
-                if not unknown_producer:
+                if not unknown_producer or requirement.capabilities:
                     continue
             resolved[requirement.id] = references
             details[requirement.id] = {

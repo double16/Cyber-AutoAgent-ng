@@ -9081,7 +9081,7 @@ def test_execution_proof_state_is_independent_of_acceptance(resolved, method, su
     assert state["resolved_requirement_ids"] == list(resolved)
     assert state["unresolved_requirement_ids"] == sorted({"first", "second"} - set(resolved))
     assert state["status"] == ("satisfied" if len(resolved) == 2 else "incomplete")
-    assert controller._controller_execution_gate_status(task, [])[0] is False
+    assert controller._controller_execution_gate_status(task, [])[0] is (len(resolved) == 2)
     contract = controller._task_executor_contract(task, {"http_request"}, execution_state=state)
     assert ("## Execution Evidence Prerequisite" in contract) is (len(resolved) < 2)
     providers = contract.split("## Execution Requirements and Available Providers", 1)
@@ -25681,3 +25681,19 @@ def test_usage_policy_and_comparison_rules_survive_assembled_evaluation(worker_f
     assert "Do not record assessed_negative/no_vulnerability" in fitted
     assert "status-code difference alone" in fitted
     assert "retain their concrete bindings" in fitted
+    assert "policy_evidence_refs" in fitted
+    assert "A source candidate is provenance, not proof" in fitted
+
+
+def test_snapshot_executor_guidance_uses_requirement_capabilities():
+    task = _execution_requirement_task(["analyze"], [ExecutionRequirement(
+        "proof", "Request frozen usage", "target:one", capabilities=("request",), item_ids=("file",),
+    )])
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(), budget=BudgetConfig(max_duration_minutes=60),
+        state_store=FakeState(_plan(), tasks=[task]),
+    )
+    contract = controller._task_executor_contract(task, {"http_request"})
+    assert "Frozen item IDs: file" in contract
+    assert "Declared procedure capability `request`: native `http_request`" in contract
+    assert "Declared procedure capability `analyze`" not in contract

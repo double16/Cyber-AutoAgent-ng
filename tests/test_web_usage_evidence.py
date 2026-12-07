@@ -166,6 +166,7 @@ def test_comparison_assessment_downgrades_unsuccessful_intended_behavior(monkeyp
     assert result["outcome"] == "inconclusive"
     assert result["operation_support"]["status"] == "unestablished"
     assessment["operation_support"]["basis"] = "established_access_policy"
+    assessment["operation_support"]["policy_evidence_refs"] = ["artifact:policy.json"]
     monkeypatch.setattr(
         "modules.operation_plugins.web.usage_evidence.read_capture_document",
         lambda _: {"policy": "independent explicit access policy"},
@@ -173,7 +174,8 @@ def test_comparison_assessment_downgrades_unsuccessful_intended_behavior(monkeyp
     result = MultiAgentWorkflowController._comparison_assessment_from_data(
         {"comparison_assessment": assessment},
         required=True,
-        allowed_refs=["artifact:capture.json"],
+        allowed_refs=["artifact:capture.json", "artifact:policy.json"],
+        policy_source_refs=["artifact:policy.json"],
     )
     assert result["outcome"] == "supported"  # Independent policy still requires semantic validation.
 
@@ -311,3 +313,151 @@ def test_controller_usage_filter_preserves_provenance_and_legacy_gaps(monkeypatc
 )
 def test_malformed_comparison_capture_does_not_crash_semantic_review(document):
     assert not unsuccessful_operation_evidence(["artifact:x"], lambda _: document)
+
+
+@pytest.mark.parametrize("context", ["summary", "missing", "unsupported", "policy", "empty_response", "bad_status"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_context_does_not_erase_unsuccessful_capture(context, reverse):
+    from modules.operation_plugins.web.usage_evidence import review_comparison_evidence
+
+    def read(reference):
+        if reference == "capture":
+            return {"request": {}, "response": {"status_code": 500}}
+        if context == "summary":
+            raise ValueError("not JSON")
+        if context == "missing":
+            raise OSError("missing")
+        if context in {"empty_response", "bad_status"}:
+            return {"request": {}, "response": {} if context == "empty_response" else {"status": "unknown"}}
+        return [] if context == "unsupported" else {"policy": "unverified claim"}
+
+    refs = ["capture", context]
+    if reverse:
+        refs.reverse()
+    review = review_comparison_evidence(refs, read)
+    assert len(review.responses) == 1
+    assert review.only_unsuccessful_responses
+    assert len(review.contextual_refs + review.unreadable_refs + review.unsupported_refs) == 1
+
+
+def test_snapshot_execution_requirements_survive_phase_scoping_and_serialization():
+    from modules.tools.memory import ExecutionRequirement, _phase_specific_coverage_criterion
+
+    requirement = ExecutionRequirement("proof", "Execute frozen item", "target:one",
+                                       capabilities=("request",), item_ids=("usage",))
+    assert ExecutionRequirement.from_obj(requirement.to_dict()) == requirement
+    legacy = ExecutionRequirement.from_obj({"id": "legacy", "description": "Read", "subject_ref": "/source"})
+    assert legacy.capabilities == legacy.item_ids == ()
+    for objective in ["", "Compare assigned identities"]:
+        criterion = _phase_specific_coverage_criterion(
+            "endpoint", "Inspect assigned endpoint", "Access", objective, "https://target.test", ["usage"],
+            execution_requirements=(requirement,),
+        )
+        assert criterion.execution_requirements == (requirement,)
+
+
+@pytest.mark.parametrize("field,value", [("capabilities", "request"), ("capabilities", [""]), ("item_ids", [None])])
+def test_execution_requirement_rejects_invalid_binding_fields(field, value):
+    from modules.tools.memory import ExecutionRequirement
+
+    with pytest.raises(ValueError):
+        ExecutionRequirement.from_obj({"id": "proof", "description": "Execute", "subject_ref": "target:one",
+                                       field: value})
+
+
+@pytest.mark.parametrize("identities,expected", [(["owner"], False), (["owner", "other"], True),
+                                                (["owner", "owner"], False), (["unknown", "other"], False)])
+def test_frozen_usage_requires_each_assigned_identity(monkeypatch, identities, expected):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from modules.agents import multi_agent_workflow as workflow
+
+    controller = object.__new__(workflow.MultiAgentWorkflowController)
+    controller.runtime = SimpleNamespace(config=SimpleNamespace(module="web"))
+    controller.state = SimpleNamespace(patch_task=Mock())
+    task = SimpleNamespace(task_uid="task", auth_context={"credential_ids": ["owner", "other"]},
+                           recovery_context={}, acceptance=SimpleNamespace(basis=SimpleNamespace(
+                               kind="snapshot", source_refs=["artifact:inventory.json"],
+                               item_ids=["file"], snapshot_hash="hash")))
+    manifest = {"items": [{"id": "file", "attributes": {"request_usage": request_usage("GET", BASE + "/file")}}]}
+    monkeypatch.setattr(workflow, "_load_inventory_manifest", lambda _: (manifest, "hash"))
+    controller._execution_input = lambda _: {}
+    controller._execution_output_refs = lambda outcome: [outcome.tool_use_id]
+    monkeypatch.setattr("modules.operation_plugins.web.usage_evidence.read_capture_document", lambda ref: {
+        "task_uid": "task", "request": {"method": "GET", "url": BASE + "/file"},
+        "authentication_context": {"credential_id": identities[int(ref)]},
+    })
+    candidates = [(SimpleNamespace(tool_name="authenticated_http_request", tool_use_id=str(index)), {"request"})
+                  for index in range(len(identities))]
+    assert bool(controller._usage_execution_candidates(task, candidates, item_ids=("file",))) is expected
+
+
+@pytest.mark.parametrize("gap,identities,expected", [(False, ["owner", "other"], True),
+                                                   (False, ["owner"], False), (True, ["owner", "other"], False)])
+def test_controller_capture_receipts_use_request_fields(gap, identities, expected):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from modules.agents.multi_agent_workflow import MultiAgentWorkflowController
+    from modules.tools.memory import ExecutionRequirement
+
+    controller = object.__new__(MultiAgentWorkflowController)
+    controller.state = SimpleNamespace(patch_task=Mock())
+    requirement = ExecutionRequirement("proof", "Request assigned item", "target:one",
+                                       capabilities=("request",), item_ids=("file",))
+    task = SimpleNamespace(task_uid="task", auth_context={"credential_ids": ["owner", "other"]},
+                           recovery_context={}, acceptance=SimpleNamespace(criteria=[
+                               SimpleNamespace(execution_requirements=[requirement])]))
+    manifest = {"items": [{"id": "file", "attributes": {"request_usage": request_usage("GET", BASE + "/file")}}]}
+    captures = {"coverage_gaps": ["gap"] if gap else [], "responses": [
+        {"method": "GET", "url": BASE + "/file", "credential_id": identity,
+         "headers": {"Content-Type": "text/plain"}, "body": "response body", "status": 500}
+        for identity in identities]}
+    controller._record_controller_request_receipts(task, manifest, captures, "artifact:capture.json")
+    if gap:
+        controller.state.patch_task.assert_not_called()
+    else:
+        updates = controller.state.patch_task.call_args.kwargs["recovery_context_updates"]
+        receipts = updates["execution_evidence_receipts"]
+        assert bool(receipts.get("proof")) is expected
+
+
+@pytest.mark.parametrize("policy_refs,sources,expected", [([], [], "inconclusive"),
+    (["artifact:policy.json"], [], "inconclusive"),
+    (["artifact:capture.json"], ["artifact:capture.json"], "inconclusive"),
+    (["artifact:policy.json"], ["artifact:policy.json"], "supported")])
+def test_access_policy_requires_independent_provenance(monkeypatch, policy_refs, sources, expected):
+    from modules.agents.multi_agent_workflow import MultiAgentWorkflowController
+
+    monkeypatch.setattr("modules.operation_plugins.web.comparison.reject_inventory_comparison_evidence", lambda _: None)
+    monkeypatch.setattr("modules.agents.multi_agent_workflow.canonical_artifact_reference", lambda value: value)
+    result = MultiAgentWorkflowController._comparison_assessment_from_data({"comparison_assessment": {
+        "outcome": "supported", "reason": "Policy reviewed against captures",
+        "operation_support": {"status": "established", "basis": "established_access_policy",
+                              "evidence_refs": ["artifact:capture.json"], "policy_evidence_refs": policy_refs},
+        "operation_evidence_refs": ["artifact:capture.json"], "comparison_evidence_refs": ["artifact:capture.json"],
+    }}, required=True, allowed_refs=["artifact:capture.json", "artifact:policy.json"], policy_source_refs=sources)
+    assert result["outcome"] == expected
+
+
+@pytest.mark.parametrize("mode", ["capture", "summary", "other_task", "analysis", "failed", "missing"])
+def test_policy_source_catalog_is_controller_provenanced(monkeypatch, mode):
+    from types import SimpleNamespace
+
+    from modules.agents.multi_agent_workflow import MultiAgentWorkflowController
+
+    controller = object.__new__(MultiAgentWorkflowController)
+    controller._outcome_execution_capabilities = lambda _: {"analyze" if mode == "analysis" else "request"}
+    controller._execution_output_refs = lambda _: ["artifact:source.json"]
+
+    def read(_):
+        if mode == "missing":
+            raise OSError("missing")
+        return {"task_uid": "other" if mode == "other_task" else "task", "request": {}, "response": {}} if (
+            mode != "summary") else {"summary": "Policy says allowed"}
+
+    monkeypatch.setattr("modules.operation_plugins.web.usage_evidence.read_capture_document", read)
+    refs = controller._comparison_policy_source_refs(SimpleNamespace(task_uid="task"), [
+        SimpleNamespace(success=mode != "failed")])
+    assert refs == (["artifact:source.json"] if mode == "capture" else [])

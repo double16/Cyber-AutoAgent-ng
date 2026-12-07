@@ -75,6 +75,10 @@ planning:
         - unauthenticated_baseline
         - authenticated_credential_coverage
         - authorization_comparison
+      required_methods_by_workstream:
+        unauthenticated_baseline: [request]
+        authenticated_credential_coverage: [request]
+        authorization_comparison: [request]
       authentication_comparison_workstreams: [authorization_comparison]
       authentication_matrix_workstreams:
         authenticated_credential_coverage: [none]

@@ -3253,7 +3253,8 @@ def test_bound_create_tasks_tool_fans_out_distinct_snapshot_workstreams_atomical
     assert {task.acceptance.basis.item_ids for task in store.tasks} == {("endpoint-0",), ("endpoint-1",)}
 
 
-def test_bound_create_tasks_tool_resolves_controller_ownership_per_snapshot_group(fake_memory_client):
+@pytest.mark.parametrize("required_methods", [(), ("request",)])
+def test_bound_create_tasks_tool_resolves_controller_ownership_per_snapshot_group(fake_memory_client, required_methods):
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
         objective="Assess inventory",
@@ -3311,6 +3312,7 @@ def test_bound_create_tasks_tool_resolves_controller_ownership_per_snapshot_grou
             min_mapping_tasks=1,
             mapping_workstreams=frozenset({"unauthenticated_baseline"}),
             controller_mapping_workstreams=frozenset({"unauthenticated_baseline"}),
+            required_methods_by_workstream={"unauthenticated_baseline": required_methods},
         ),
         execution_owner_resolver=resolve_owner,
     )
@@ -3323,6 +3325,13 @@ def test_bound_create_tasks_tool_resolves_controller_ownership_per_snapshot_grou
         for task in store.tasks
     }
     assert owners_by_item_id == {"endpoint-0": "controller", "technology-bootstrap": "executor"}
+    for task in store.tasks:
+        requirements = task.acceptance.criteria[0].execution_requirements
+        assert bool(requirements) is bool(required_methods)
+        if required_methods:
+            assert requirements[0].capabilities == required_methods
+            assert requirements[0].item_ids == task.acceptance.basis.item_ids
+            assert requirements[0].subject_ref == "target:target-1"
     assert {task.recovery_context["phase_task_contract"]["workstream"] for task in store.tasks} == {
         "unauthenticated_baseline"
     }
@@ -5826,7 +5835,7 @@ def test_create_tasks_identifies_controller_generated_coverage_criterion_error(f
     monkeypatch.setattr(
         mod,
         "_phase_specific_coverage_criterion",
-        lambda *_args: (_ for _ in ()).throw(ValueError("controller criterion rejected")),
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(ValueError("controller criterion rejected")),
     )
     proposal = {
         "title": "Assess inventory",

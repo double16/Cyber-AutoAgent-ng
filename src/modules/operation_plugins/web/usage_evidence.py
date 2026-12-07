@@ -1,6 +1,7 @@
 """Web-owned matching of frozen request usages to actual execution inputs."""
 
 import json
+from dataclasses import dataclass, field
 from urllib.parse import parse_qsl, urlsplit
 
 import jsonschema
@@ -31,8 +32,8 @@ def normalized_usage(usage: dict, base: str) -> dict:
         host += f":{port}"
     value["url"] = parsed._replace(netloc=host, path=parsed.path or "/").geturl()
     value["headers"] = [{**entry, "name": entry["name"].lower()} for entry in value["headers"]]
-    for field in ("parameters", "headers"):
-        value[field] = sorted(value[field], key=lambda entry: json.dumps(entry, sort_keys=True))
+    for collection in ("parameters", "headers"):
+        value[collection] = sorted(value[collection], key=lambda entry: json.dumps(entry, sort_keys=True))
     return value
 
 
@@ -130,39 +131,66 @@ def request_bindings(usage: dict, request: dict) -> dict | None:
         return None
 
 
-def unsuccessful_operation_evidence(references: list[str], read_document) -> bool:
-    """Identify claims of intended success backed only by captured unsuccessful requests.
+@dataclass
+class ComparisonEvidenceReview:
+    """Recognized responses and non-response evidence remain independent."""
 
-    Unknown formats or independent policy evidence require semantic review and do not match.
-    This check does not infer a vulnerability, denial, or success from a status code.
-    """
-    responses = []
-    for reference in references:
+    responses: list[dict] = field(default_factory=list)
+    contextual_refs: list[str] = field(default_factory=list)
+    unreadable_refs: list[str] = field(default_factory=list)
+    unsupported_refs: list[str] = field(default_factory=list)
+
+    @property
+    def only_unsuccessful_responses(self) -> bool:
+        return bool(self.responses) and all(
+            isinstance(response.get("status_code", response.get("status")), int)
+            and 400 <= response.get("status_code", response.get("status")) <= 599
+            for response in self.responses
+        )
+
+
+def review_comparison_evidence(references: list[str], read_document) -> ComparisonEvidenceReview:
+    """Aggregate every citation without treating unknown documents as policy proof."""
+    review = ComparisonEvidenceReview()
+    for reference in dict.fromkeys(references):
         try:
             document = read_document(reference)
-        except (OSError, ValueError, TypeError):
-            return False
+        except OSError:
+            review.unreadable_refs.append(reference)
+            continue
+        except (ValueError, TypeError):
+            review.contextual_refs.append(reference)
+            continue
         if not isinstance(document, dict):
-            return False
+            review.unsupported_refs.append(reference)
+            continue
         if isinstance(document.get("response"), dict) and isinstance(document.get("request"), dict):
-            responses.append(document["response"])
+            responses = [document["response"]]
         elif "responses" in document:
             authenticated = document["responses"]
             anonymous = document.get("unauthenticated_responses", [])
             if not isinstance(authenticated, list) or not isinstance(anonymous, list):
-                return False
-            responses.extend(authenticated)
-            responses.extend(anonymous)
+                review.unsupported_refs.append(reference)
+                continue
+            responses = [*authenticated, *anonymous]
         elif "body" in document and ("status" in document or "status_code" in document):
-            responses.append(document)
+            responses = [document]
         else:
-            return False
-    return bool(responses) and all(
-        isinstance(response, dict)
-        and isinstance(response.get("status_code", response.get("status")), int)
-        and 400 <= response.get("status_code", response.get("status")) <= 599
-        for response in responses
-    )
+            review.contextual_refs.append(reference)
+            continue
+        for response in responses:
+            if (isinstance(response, dict)
+                    and type(response.get("status_code", response.get("status"))) is int
+                    and 100 <= response.get("status_code", response.get("status")) <= 599):
+                review.responses.append(response)
+            else:
+                review.unsupported_refs.append(reference)
+    return review
+
+
+def unsuccessful_operation_evidence(references: list[str], read_document) -> bool:
+    """Compatibility wrapper: additional context cannot erase known unsuccessful responses."""
+    return review_comparison_evidence(references, read_document).only_unsuccessful_responses
 
 
 def read_capture_document(reference: str):

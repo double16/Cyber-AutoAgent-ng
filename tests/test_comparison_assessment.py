@@ -331,9 +331,11 @@ def test_availability_cannot_satisfy_operation_support(worker_case, monkeypatch,
 
 def test_operation_support_refs_are_required_and_scoped():
     reference = "artifact:valid.txt"
+    policy = "artifact:policy.json"
     data = {"comparison_assessment": {
         "outcome": "supported", "reason": "Resource policy evidenced",
-        "operation_support": {"status": "established", "basis": "established_access_policy", "evidence_refs": []},
+        "operation_support": {"status": "established", "basis": "established_access_policy", "evidence_refs": [],
+                              "policy_evidence_refs": [policy]},
         "operation_evidence_refs": [reference], "comparison_evidence_refs": [reference],
     }}
     # Use a normalization boundary stub to isolate semantic schema validation from file availability.
@@ -342,14 +344,14 @@ def test_operation_support_refs_are_required_and_scoped():
     with patch.object(workflow, "canonical_artifact_reference", side_effect=lambda ref: ref):
         with pytest.raises(ValueError, match="requires artifact evidence"):
             workflow.MultiAgentWorkflowController._comparison_assessment_from_data(data, required=True,
-                                                                                   allowed_refs=[reference])
+                allowed_refs=[reference, policy], policy_source_refs=[policy])
         data["comparison_assessment"]["operation_support"]["evidence_refs"] = ["artifact:other.txt"]
         with pytest.raises(ValueError, match="unauthorized artifact"):
             workflow.MultiAgentWorkflowController._comparison_assessment_from_data(data, required=True,
-                                                                                   allowed_refs=[reference])
+                allowed_refs=[reference, policy], policy_source_refs=[policy])
         data["comparison_assessment"]["operation_support"]["evidence_refs"] = [reference]
         assert workflow.MultiAgentWorkflowController._comparison_assessment_from_data(
-            data, required=True, allowed_refs=[reference],
+            data, required=True, allowed_refs=[reference, policy], policy_source_refs=[policy],
         )["outcome"] == "supported"
 
 

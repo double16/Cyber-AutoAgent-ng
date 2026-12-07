@@ -1894,3 +1894,21 @@ establish intended behavior or an access policy using current-task artifacts. A 
 intended success citing only unsuccessful HTTP responses is downgraded to inconclusive. Independent
 policy evidence still requires semantic review. This does not infer a vulnerability or prove correct
 access enforcement from status codes.
+
+Comparison evidence review aggregates all citations. Contextual, unreadable, and unsupported
+references remain separate from recognized HTTP responses and never erase unsuccessful exchanges.
+
+New snapshot tasks derive execution requirements from the module's
+`required_methods_by_workstream` catalog. Optional requirement `capabilities` and `item_ids` bind
+proof to the assigned frozen usages; legacy requirements keep their original serialized form.
+For web usages, each assigned credential (and an anonymous side when required) must execute the
+matching request. Controller-owned read-only captures record receipts directly. These receipts
+prove execution availability independently of acceptance or authorization support.
+
+The evaluator may cite optional `operation_support.policy_evidence_refs` when using
+`established_access_policy`. These references must be independent of the comparison captures and
+come from current-task controller-observed request artifacts. Worker summaries, inventory files,
+and cross-task captures do not qualify. The source flag in the evaluator's citation catalog proves
+provenance only; the evaluator must still establish an explicit applicable policy. Unsupported
+policy claims become inconclusive without another model call. This deliberately leaves a gap
+when policy exists only in an unprovenanced document.

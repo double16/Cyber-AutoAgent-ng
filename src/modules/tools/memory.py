@@ -567,6 +567,8 @@ class ExecutionRequirement:
     id: str
     description: str
     subject_ref: str
+    capabilities: tuple[str, ...] = ()
+    item_ids: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         normalized_id = re.sub(r"\s+", "-", str(self.id or "").strip().lower())
@@ -576,6 +578,10 @@ class ExecutionRequirement:
             raise ValueError("execution requirement description required")
         if not str(self.subject_ref or "").strip():
             raise ValueError("execution requirement subject_ref required")
+        for name, values in (("capabilities", self.capabilities), ("item_ids", self.item_ids)):
+            if not isinstance(values, (tuple, list)) or any(not isinstance(v, str) or not v.strip() for v in values):
+                raise ValueError(f"execution requirement {name} must contain nonempty strings")
+            object.__setattr__(self, name, tuple(dict.fromkeys(values)))
         object.__setattr__(self, "id", normalized_id)
         object.__setattr__(self, "description", str(self.description).strip())
         object.__setattr__(self, "subject_ref", str(self.subject_ref).strip())
@@ -590,10 +596,17 @@ class ExecutionRequirement:
             id=str(obj.get("id", "")),
             description=str(obj.get("description", "")),
             subject_ref=str(obj.get("subject_ref", "")),
+            capabilities=obj.get("capabilities", ()),
+            item_ids=obj.get("item_ids", ()),
         )
 
-    def to_dict(self) -> dict[str, str]:
-        return {"id": self.id, "description": self.description, "subject_ref": self.subject_ref}
+    def to_dict(self) -> dict[str, Any]:
+        value = {"id": self.id, "description": self.description, "subject_ref": self.subject_ref}
+        if self.capabilities:
+            value["capabilities"] = list(self.capabilities)
+        if self.item_ids:
+            value["item_ids"] = list(self.item_ids)
+        return value
 
 
 @dataclass(frozen=True)
@@ -8892,10 +8905,12 @@ def _phase_specific_coverage_criterion(
     phase_objective: str,
     route_label: str,
     item_ids: list[str],
+    execution_requirements: tuple[ExecutionRequirement, ...] = (),
 ) -> AcceptanceCriterion:
     """Bind every expanded route task to its active phase's distinct work."""
 
-    criterion = _coverage_acceptance_criterion(group_kind, proposal_intent)
+    criterion = replace(_coverage_acceptance_criterion(group_kind, proposal_intent),
+                        execution_requirements=execution_requirements)
     phase_label = str(phase_title or "active phase").strip()
     phase_work = _route_scoped_phase_objective(phase_objective)
     if not phase_work:
@@ -8908,6 +8923,7 @@ def _phase_specific_coverage_criterion(
             f"{phase_work}. {criterion.description} for this assigned route only."
         ),
         evidence_requirements=criterion.evidence_requirements,
+        execution_requirements=criterion.execution_requirements,
     )
 
 
@@ -9627,6 +9643,19 @@ def _create_tasks_from_proposals(
                             phase_objective,
                             route_label,
                             remaining_ids,
+                            execution_requirements=tuple(ExecutionRequirement(
+                                id=f"assess-the-assigned-endpoint-execution-{index}",
+                                description=("Execute the assigned frozen item; capture alone does not "
+                                             "establish semantic support."),
+                                subject_ref=f"target:{group_target_id}",
+                                capabilities=tuple(
+                                    phase_task_contract.required_methods_by_workstream[proposal.workstream]
+                                ),
+                                item_ids=(item_id,),
+                            ) for index, item_id in enumerate(remaining_ids, 1))
+                            if phase_task_contract and phase_task_contract.required_methods_by_workstream.get(
+                                proposal.workstream
+                            ) else (),
                         )],
                     )
                 except ValueError as error:

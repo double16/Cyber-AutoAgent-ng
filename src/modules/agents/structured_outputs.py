@@ -203,6 +203,7 @@ class OperationSupportOutput(StrictStructuredOutput):
     status: Literal["established", "unestablished"]
     basis: Literal["observed_intended_behavior", "established_access_policy", "availability_only", "unestablished"]
     evidence_refs: list[ArtifactEvidenceReference] = Field(default_factory=list)
+    policy_evidence_refs: list[ArtifactEvidenceReference] = Field(default_factory=list)
 
 
 class ComparisonAssessmentOutput(StrictStructuredOutput):
