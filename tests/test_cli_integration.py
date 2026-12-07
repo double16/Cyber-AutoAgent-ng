@@ -2563,8 +2563,8 @@ def test_run_agent_until_terminal_state_uses_agent_callback_for_role_tool_calls(
     result = _run_agent_helper(agent, root_callback)
 
     assert result.reason == "callback_stop"
-    assert agent.calls == ["initial", ""]
-    assert all("MANDATORY ACTION" not in message for message in agent.calls)
+    assert agent.calls == ["initial", None]
+    assert all("MANDATORY ACTION" not in (message or "") for message in agent.calls)
     assert root_callback.tool_counts == {}
     assert role_callback.tool_counts == {"create_tasks": 2}
     role_callback.process_metrics.assert_called()
@@ -2608,10 +2608,10 @@ def test_run_agent_until_terminal_state_policy_stops_after_required_tool(monkeyp
 
     assert result.reason == "required_tool_done"
     assert result.message == "Required tool completed"
-    assert agent.calls == ["initial", ""]
+    assert agent.calls == ["initial", None]
     assert root_callback.tool_counts == {}
     assert role_callback.tool_counts == {"required_tool": 1}
-    assert all("MANDATORY ACTION" not in message for message in agent.calls)
+    assert all("MANDATORY ACTION" not in (message or "") for message in agent.calls)
     assert not logger.warning.called
 
 
@@ -3096,7 +3096,7 @@ def test_run_agent_until_terminal_state_policy_requires_all_tools(monkeypatch):
 
     assert result.reason == "callback_stop"
     assert role_callback.tool_counts == {"first_tool": 1}
-    assert any("MANDATORY ACTION" in message for message in agent.calls)
+    assert any("MANDATORY ACTION" in (message or "") for message in agent.calls)
 
 
 def test_run_agent_until_terminal_state_policy_ignores_configured_tools(monkeypatch):
@@ -3134,7 +3134,7 @@ def test_run_agent_until_terminal_state_policy_ignores_configured_tools(monkeypa
 
     assert result.reason == "callback_stop"
     assert role_callback.tool_counts == {"create_tasks": 1}
-    assert any("MANDATORY ACTION" in message for message in agent.calls)
+    assert any("MANDATORY ACTION" in (message or "") for message in agent.calls)
 
 
 def test_run_agent_until_terminal_state_duration_budget(monkeypatch):
@@ -4239,3 +4239,31 @@ def test_cli_target_loss_invalidates_tasks_and_skips_reports(monkeypatch, tmp_pa
         ["running"], "Target unavailable: example.com",
     )
     callback.ensure_report_generated.assert_not_called()
+
+
+@pytest.mark.parametrize("exhausted", [False, True])
+def test_sdk_continuation_uses_none_and_stops_exhausted_recovery(monkeypatch, exhausted):
+    monkeypatch.setattr(cyberautoagent, "interrupted", False)
+    monkeypatch.setattr(cyberautoagent, "print_status", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(cyberautoagent, "_ensure_prompt_within_budget", lambda _agent: None)
+    monkeypatch.setattr(cyberautoagent, "process_agent_metrics", lambda *_: None)
+    handler = SimpleNamespace(tool_counts={}, should_stop=lambda: False, emit_termination=lambda *_: None)
+    calls = []
+
+    def agent(message, **kwargs):
+        calls.append(message)
+        if len(calls) == 1:
+            handler.tool_counts["fixture"] = 1
+            state = {"tool_recovery_exhausted": {"reason": "policy_violation_limit"}} if exhausted else {}
+            return SimpleNamespace(state=state, stop_reason="", metrics=None)
+        assert message is None
+        return SimpleNamespace(state={}, stop_reason="limit_turns", metrics=None)
+
+    result = cyberautoagent.run_agent_until_terminal_state(
+        agent=agent, callback_handler=handler, current_message="start", initial_prompt="start",
+        budget_cfg=cyberautoagent.BudgetConfig(max_duration_minutes=1),
+        operation_start=time.time(), max_duration=None, logger=Mock(),
+        run_policy=cyberautoagent.AgentRunPolicy(min_tool_calls=2),
+    )
+    assert calls == (["start"] if exhausted else ["start", None])
+    assert result.reason == ("tool_recovery_exhausted" if exhausted else "stalled")

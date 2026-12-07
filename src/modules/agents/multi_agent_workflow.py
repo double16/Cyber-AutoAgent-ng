@@ -8898,6 +8898,9 @@ by the storage tool or listed above. Do not add criteria or broaden scope.
     ) -> bool:
         """Close a mechanically complete, non-finding task without another model turn."""
 
+        phase = next((item for item in plan.phases if item.id == task.phase), None)
+        if phase is not None and self._requires_comparison_assessment(phase, task):
+            return False  # Mechanical replay cannot establish comparison semantics.
         if task.kind in VALIDATION_TASK_KINDS or self._finding_candidate_acceptance_is_deterministic(task):
             return False
         criterion = task.acceptance.criteria[0] if len(task.acceptance.criteria) == 1 else None
@@ -13886,7 +13889,7 @@ applicability or a finding, and published proof of concepts must not be executed
     def _comparison_assessment_from_data(
         data: dict[str, Any], *, required: bool, allowed_refs: Iterable[str],
     ) -> dict[str, Any] | None:
-        """Validate structure and evidence scope without inferring semantic support from artifacts."""
+        """Validate scoped evidence and reject unsupported intended-success claims."""
         value = data.get("comparison_assessment")
         if value is None:
             if required:
@@ -13917,6 +13920,16 @@ applicability or a finding, and published proof of concepts must not be executed
         support.evidence_refs = list(dict.fromkeys(canonical_artifact_reference(ref) for ref in support.evidence_refs))
         if not set(support.evidence_refs) <= allowed:
             raise ValueError("operation_support contains unauthorized artifact evidence")
+        from modules.operation_plugins.web.usage_evidence import (
+            read_capture_document,
+            unsuccessful_operation_evidence,
+        )
+
+        if support.status == "established" and unsuccessful_operation_evidence(
+            support.evidence_refs, read_capture_document,
+        ):
+            support.status = "unestablished"
+            support.basis = "availability_only"
         established = support.status == "established" and support.basis in {
             "observed_intended_behavior", "established_access_policy",
         }
@@ -19568,7 +19581,13 @@ unestablished, and artifact evidence_refs. Availability alone cannot establish t
 Cite authorized current-task artifacts establishing suitable
 subject, method, and inputs, then the required identity comparison. Read response evidence when
 uncertain. Matching invalid-input or generic error responses and successful login alone do not
-establish access behavior. A supported denial or concealment result requires evidence that the
+establish access behavior. Do not record assessed_negative/no_vulnerability from those responses.
+A status-code difference alone (including 403 versus 401) does not establish correct enforcement.
+Successful public requests may support an accessibility observation without proving authorization.
+The assigned request_usage is authoritative: another method or body on the same URL cannot satisfy
+it. Resolve symbolic inputs and retain their concrete bindings; if a write cannot be safely executed,
+record the coverage gap rather than substituting GET.
+A supported denial or concealment result requires evidence that the
 request was appropriate and the response represents access policy. If suitable inputs cannot be
 established within scope, return inconclusive and request bounded repair or record the prerequisite gap.
 """
@@ -21271,6 +21290,7 @@ tools and durable evidence before relying on it."""
     ) -> tuple[list[tuple[ToolOutcome, frozenset[str]]], list[str]]:
         """Use explicit scope or one earlier artifact producer; never build transitive chains."""
 
+        candidates = self._usage_execution_candidates(task, candidates)
         direct = [(outcome, capabilities) for outcome, capabilities in candidates
                   if self._outcome_matches_execution_subject(plan, task, subject, outcome)]
         matched = list(direct)
@@ -21364,6 +21384,54 @@ tools and durable evidence before relying on it."""
             return reference if MultiAgentWorkflowController._execution_artifact_is_current_operation(reference) else None
         except (OSError, TypeError, ValueError, RuntimeError):
             return None
+
+    def _usage_execution_candidates(self, task, candidates):
+        """Delegate web request identity checks; generic receipts remain protocol-neutral."""
+        module = str(getattr(self.runtime.config, "module", "") or "")
+        if module not in {"web", "web_recon"} or task.acceptance.basis.kind != "snapshot":
+            return candidates
+        from modules.operation_plugins.web.usage_evidence import read_capture_document, request_bindings
+
+        usages = []
+        for reference in task.acceptance.basis.source_refs:
+            if not reference.startswith(("artifact:", "artifact_id:")):
+                continue
+            try:
+                manifest, digest = _load_inventory_manifest(reference)
+            except (OSError, TypeError, ValueError):
+                return []  # An unreadable frozen usage cannot become legacy route coverage.
+            if task.acceptance.basis.snapshot_hash and digest != task.acceptance.basis.snapshot_hash:
+                return []
+            usages.extend(item["attributes"].get("request_usage", {}) for item in manifest["items"]
+                          if item["id"] in task.acceptance.basis.item_ids
+                          and (item.get("attributes", {}).get("request_usage")
+                               or item.get("attributes", {}).get("interaction", {}).get("inputs")))
+        if not usages:
+            return candidates
+        matched, bindings = [], {}
+        for outcome, capabilities in candidates:
+            # Analysis can only inherit execution from an earlier matched producer below.
+            if capabilities and capabilities <= {"analyze"}:
+                matched.append((outcome, capabilities))
+                continue
+            if "request" not in capabilities:
+                continue  # Unknown tools need controller-observed execution provenance first.
+            requests = [self._execution_input(outcome)]
+            for reference in self._execution_output_refs(outcome):
+                try:
+                    capture = read_capture_document(reference)
+                except (OSError, ValueError, TypeError):
+                    continue
+                if isinstance(capture, dict) and capture.get("task_uid") == task.task_uid:
+                    if isinstance(capture.get("request"), dict):
+                        requests.append(capture["request"])
+            resolved = [result for usage in usages for request in requests
+                        if (result := request_bindings(usage, request)) is not None]
+            if resolved:
+                matched.append((outcome, capabilities))
+                bindings[outcome.tool_use_id] = resolved
+        self.state.patch_task(task.task_uid, recovery_context_updates={"request_usage_bindings": bindings})
+        return matched
 
     def _resolve_controller_execution_evidence(
         self,

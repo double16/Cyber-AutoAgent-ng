@@ -77,3 +77,8 @@ commands, reports, or logs. Do not refresh authentication solely because a resou
 
 Comparison evidence must cite actual request/response captures with the selected usage and identities.
 Inventory manifests and API schemas establish contract provenance, not an HTTP comparison.
+
+Preserve each assigned request_usage independently. Neighboring methods or bodies on the same path
+are related context only. Retain concrete bindings for symbolic inputs. Do not substitute GET evidence
+for a write usage; preserve an explicit gap when the assigned operation cannot be safely executed.
+Generic errors and invalid-input responses are observations, not negative authorization conclusions.

@@ -76,9 +76,17 @@ def test_controller_capture_is_not_acceptance_and_continuation_reuses_it(capture
     assert calls == ["request", "request"]
 
 
-@pytest.mark.parametrize("outcome", ["supported", "inconclusive", "invalid", "blocked"])
+@pytest.mark.parametrize("outcome", ["supported", "inconclusive", "invalid", "blocked", "unsupported_claim"])
 def test_controller_semantic_review_precedes_acceptance_or_repair(capture_case, monkeypatch, outcome):
     controller, task, store, plan, phase, calls, _manifest = capture_case
+    if outcome == "supported":
+        monkeypatch.setattr(workflow, "authenticated_http_request", lambda *_args, **_kwargs: (
+            calls.append("request") or json.dumps({"status_code": 200, "body": "valid resource", "headers": {}})
+        ))
+        monkeypatch.setattr(controller, "_current_unauthenticated_response", lambda *_args: {
+            "outcome": "response", "method": "GET", "url": _manifest["items"][0]["value"],
+            "status": 200, "body": "valid resource",
+        })
     # Initial capture retained across the controller entry point, so review cannot repeat target requests.
     result = controller._run_controller_web_authenticated_coverage(plan, phase, task)
     task = next(item for item in controller.state.list_tasks() if item.task_uid == "controller-capture")
@@ -91,15 +99,15 @@ def test_controller_semantic_review_precedes_acceptance_or_repair(capture_case, 
         return json.dumps({
             "status": "blocked" if outcome == "blocked" else "done",
             "comparison_assessment": {
-                "operation_support": operation_support("supported" if outcome == "supported" else "inconclusive", [reference]),
-                "outcome": "supported" if outcome == "supported" else "inconclusive",
+                "operation_support": operation_support("supported" if outcome in {"supported", "unsupported_claim"} else "inconclusive", [reference]),
+                "outcome": "supported" if outcome in {"supported", "unsupported_claim"} else "inconclusive",
                 "operation_evidence_refs": [reference], "comparison_evidence_refs": [reference],
                 "reason": "External prerequisite unavailable" if outcome == "blocked" else "Reviewed comparison",
             },
         })
 
     controller.text_runner = model
-    if outcome == "inconclusive":
+    if outcome in {"inconclusive", "unsupported_claim"}:
         def stop_at_worker(*_args, **_kwargs):
             raise RuntimeError("evidence repair entered")
         monkeypatch.setattr(controller, "_build_task_prompt", stop_at_worker)

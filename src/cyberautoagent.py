@@ -804,7 +804,7 @@ def _run_policy_allows_terminal_text(
     return actionless_attempt_count > run_policy.max_actionless_after_tools
 
 
-def _invoke_agent_with_turn_limit(agent: Any, message: str, max_model_turns: int) -> Any:
+def _invoke_agent_with_turn_limit(agent: Any, message: str | None, max_model_turns: int) -> Any:
     """Pass the SDK turn bound while remaining compatible with simple callable test doubles."""
 
     try:
@@ -823,7 +823,7 @@ def run_agent_until_terminal_state(
     *,
     agent: Any,
     callback_handler: Any,
-    current_message: str,
+    current_message: str | None,
     initial_prompt: str,
     budget_cfg: BudgetConfig,
     operation_start: float,
@@ -857,7 +857,7 @@ def run_agent_until_terminal_state(
         last_tool_call_count = sum(agent_callback_handler.tool_counts.values(), start=0)
         try:
             print_status(
-                f"Agent processing: {current_message[:100]}{' ...' if len(current_message) > 100 else ''}",
+                f"Agent processing: {(current_message or '[resume]')[:100]}",
                 "THINKING",
             )
             logger.debug("Agent processing: %s", current_message)
@@ -874,6 +874,14 @@ def run_agent_until_terminal_state(
 
             logger.debug("Agent result: %r", result)
             process_agent_metrics(agent_callback_handler, result)
+
+            recovery_state = getattr(result, "state", {})
+            exhaustion = recovery_state.get("tool_recovery_exhausted") if isinstance(recovery_state, dict) else None
+            if isinstance(exhaustion, dict):
+                return AgentRunResult(
+                    "tool_recovery_exhausted", "Tool recovery exhausted; controller disposition required",
+                    details=dict(exhaustion),
+                )
 
             result_state = getattr(result, "state", {})
             policy_terminal = result_state.get(POLICY_TERMINAL_STATE_KEY) if isinstance(result_state, dict) else None
@@ -1023,9 +1031,10 @@ def run_agent_until_terminal_state(
                 logger.info("Duration budget reached (elapsed=%ss)", int(elapsed))
                 raise BudgetLimitReached("Duration budget reached")
 
-            current_message = ""
+            current_message = None
 
             if actionless_attempt_count > 0:
+                current_message = ""
                 if actionless_attempt_count == 1:
                     logger.warning(
                         "Attempting to redirect model to emit valid tool calls because no tool calls were detected "

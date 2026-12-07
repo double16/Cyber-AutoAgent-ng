@@ -25661,3 +25661,23 @@ def test_structured_role_waits_for_probe_recovery():
     assert invoked.is_set()
     assert len(attempts) == 2
     assert monitor.failure is None
+
+
+@pytest.mark.parametrize("module", ["web", "web_recon"])
+def test_usage_policy_and_comparison_rules_survive_assembled_evaluation(worker_flow_case, module):
+    from modules.agents.prompt_context import fit_task_prompt
+
+    controller, task, *_ = worker_flow_case
+    controller.runtime.config.module = module
+    task = replace(task, recovery_context={"authentication_requirement": {"comparison": "account", "roles": ["user"]}})
+    controller.state.store_task(task)
+    plan = _plan()
+    prompt = controller._task_evaluator_system_prompt() + "\n" + controller._task_evaluator_prompt(
+        plan, plan.phases[0], task,
+    )
+    fitted = fit_task_prompt(prompt + "\n## Task history\n" + "advisory " * 10_000,
+                             "", [], "", len(prompt) + 1000, 0, lambda _: None, estimate_input=len)
+    assert "another method or body on the same URL cannot satisfy" in fitted
+    assert "Do not record assessed_negative/no_vulnerability" in fitted
+    assert "status-code difference alone" in fitted
+    assert "retain their concrete bindings" in fitted

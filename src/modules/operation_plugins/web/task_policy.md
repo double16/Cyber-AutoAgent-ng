@@ -12,7 +12,9 @@ Authorization comparison criteria require evidence that the intended application
 with its inventory-defined method and required inputs. Matching invalid-input responses or generic errors alone
 are inconclusive; establish suitable parameter values within scope and use a bounded correction when
 operation inputs were wrong. Legitimate denial or resource concealment can support a negative result
-when the evidence establishes that behavior.
+when the evidence establishes that behavior. Do not record no_vulnerability from generic errors,
+invalid inputs or SPA shells. Successful public requests may remain accessibility observations without
+establishing correct authorization enforcement.
 
 Controller captures may await semantic acceptance. Assess the retained request and response evidence before
 requesting new execution. Pending acceptance alone is not an evidence gap. Refresh authentication only for a
@@ -62,6 +64,12 @@ query/header inputs, and body together under attributes.request_usage; endpoint 
 are not executable combinations. Bare API constants are discovery candidates, not parameterless GETs.
 Keep symbolic values and resolve required inputs through scoped prerequisite work before execution.
 Source-defined requests and API contracts establish declarations, not successful server behavior.
+
+When a task authorizes execution of a frozen request_usage, preserve its recorded method, URL,
+headers and body combination. Resolve symbolic inputs to suitable concrete values and retain those bindings with execution evidence.
+Related usages on the same route do not count toward the assigned usage. Prefer structured HTTP
+request tools or task-bound request/response captures; shell output alone cannot prove a method/body
+combination. If an assigned write cannot be safely executed, preserve an explicit coverage gap.
 
 When assigned paths look like an API (/api or versioned API prefixes), JSON API responses were observed,
 or API documentation is linked, call api_manifest_inventory. Include explicit manifest/Swagger UI

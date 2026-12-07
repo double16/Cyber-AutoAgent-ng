@@ -1874,3 +1874,23 @@ captures in evaluator citations. `authenticated_http_request` returns a `capture
 request, independently of console buffering. Captures retain application inputs, identity references,
 response evidence and fingerprints; controller-owned authentication material is not copied into
 request headers. HAR and these request captures can be converted using `http_capture` format.
+
+Retained SDK conversations resume with a `None` prompt. Explicit recovery instructions remain
+nonempty user messages. Invocation-level tool recovery exhaustion returns to the workflow controller
+for task disposition before any subsequent model invocation; completed tool outcomes remain retained.
+
+Frozen web request usages are matched independently of endpoint paths. Investigation views prioritize
+assigned usage metadata and classify different source methods/bodies as related context. Related
+operations do not contribute assigned input candidates or source excerpts. Execution receipt matching
+requires the assigned method, authority, path and declared inputs/body, and retains concrete symbolic
+bindings in task recovery metadata. Unknown legacy records remain readable; their missing inputs
+cannot be reconstructed by guessing. JSON schema bodies require matching media types and valid
+JSON shapes; schema validation does not retrieve remote references. Unsupported encodings and
+ambiguous repeated query inputs remain execution gaps requiring a suitable adapter. HTTP status
+does not affect this execution-availability check.
+
+Comparison tasks cannot complete through mechanical missing-observation replay. Evaluators must
+establish intended behavior or an access policy using current-task artifacts. A claim of observed
+intended success citing only unsuccessful HTTP responses is downgraded to inconclusive. Independent
+policy evidence still requires semantic review. This does not infer a vulnerability or prove correct
+access enforcement from status codes.

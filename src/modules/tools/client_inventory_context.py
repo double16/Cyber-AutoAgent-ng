@@ -99,6 +99,14 @@ def client_inventory_context(
                                     "status": index["route_analysis_status"]})
                 for link in index.get("literal_links", []):
                     if _route(urljoin(endpoint["value"], link["url"])) == _route(endpoint["value"]):
+                        from modules.operation_plugins.web.usage_evidence import declaration_matches
+                        from modules.tools.http_request_usages import request_usage
+
+                        assigned = endpoint.get("attributes", {}).get("request_usage")
+                        navigation = {"request_usage": request_usage("GET", urljoin(endpoint["value"], link["url"]))}
+                        if assigned and not declaration_matches(assigned, navigation, endpoint["value"]):
+                            entries.append({"type": "related_client_link", "reference": reference, **link})
+                            continue
                         entries.append({"type": "client_link", "item_id": record["id"],
                                         "reference": reference, **link, "server_behavior": "unestablished"})
                         declared.append({"source_artifact": reference, "source_location": link["source_location"],
@@ -123,7 +131,12 @@ def client_inventory_context(
             entries.append({"type": "client_route_definition", "reference": reference,
                             "relationship": "client_route_calls", **operation["_route_definition"]})
         if not operation.get("_route_context"):
-            entries.append({"type": "client_operation", "item_id": record["id"], "declaration": operation,
+            from modules.operation_plugins.web.usage_evidence import declaration_matches
+
+            assigned = endpoint.get("attributes", {}).get("request_usage")
+            related = bool(assigned) and not declaration_matches(assigned, operation, endpoint["value"])
+            entries.append({"type": "related_client_operation" if related else "client_operation",
+                            "item_id": record["id"], "declaration": operation,
                             "evidence_kind": operation.get("evidence_kind", "client_source"),
                             "server_behavior": "unestablished"})
             try:
@@ -133,6 +146,8 @@ def client_inventory_context(
                                     "declared_url": operation["url"], "reference": reference})
             except (KeyError, TypeError, ValueError):
                 entries.append({"type": "diagnostic", "code": "invalid_operation_url", "item_id": record["id"]})
+        if not operation.get("_route_context") and related:
+            continue  # Related declarations must not contribute assigned excerpts or input candidates.
         location = operation.get("source_location", {})
         if not reference or not location or read_source is None:
             continue

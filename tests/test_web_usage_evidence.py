@@ -1,0 +1,313 @@
+"""Request identity establishes execution only; semantic support remains separate."""
+
+from copy import deepcopy
+
+import pytest
+
+from modules.operation_plugins.web.usage_evidence import (
+    declaration_matches,
+    read_capture_document,
+    request_bindings,
+    unsuccessful_operation_evidence,
+)
+from modules.tools.http_request_usages import literal, request_usage, symbolic
+
+BASE = "https://target.test"
+
+
+def test_declarations_require_complete_same_usage():
+    usage = request_usage("PUT", BASE + "/file?path=x", body=literal("a"))
+    declaration = {"request_usage": request_usage("PUT", "/file?path=x", body=literal("a"))}
+    assert declaration_matches(usage, declaration, BASE)
+    for key, value in [("method", "GET"), ("body", literal("b")), ("parameters", [])]:
+        other = deepcopy(declaration)
+        other["request_usage"][key] = value
+        assert not declaration_matches(usage, other, BASE)
+    assert not declaration_matches(usage, {}, BASE)
+    assert not declaration_matches(usage, {"request_usage": {}}, BASE)
+
+
+def test_bindings_preserve_frozen_usage():
+    usage = request_usage("PUT", BASE + "/file?path=__CLIENT_DYNAMIC__", body=symbolic("payload"))
+    before = deepcopy(usage)
+    request = {"method": "PUT", "url": BASE + "/file?path=owned.txt", "body": "marker"}
+    assert request_bindings(usage, request) == {"query:path": "owned.txt", "body": "marker"}
+    assert usage == before
+    assert request_bindings(usage, {**request, "method": "GET"}) is None
+    assert request_bindings(usage, {**request, "body": None}) is None
+    assert request_bindings(usage, {**request, "url": BASE + "/file?path=__CLIENT_DYNAMIC__"}) is None
+
+
+@pytest.mark.parametrize(
+    "url", ["https://other.test/file", "https://target.test:444/file", BASE + "/elsewhere", BASE + "/file/more"]
+)
+def test_request_must_match_origin_and_path(url):
+    assert request_bindings(request_usage("GET", BASE + "/file"), {"method": "GET", "url": url}) is None
+
+
+@pytest.mark.parametrize("placeholder", ["{id}", "__CLIENT_DYNAMIC__"])
+def test_dynamic_path_needs_concrete_value(placeholder):
+    usage = request_usage("GET", BASE + "/users/" + placeholder)
+    assert request_bindings(usage, {"method": "GET", "url": BASE + "/users/7"}) == {"path:2": "7"}
+    for tail in [placeholder, ""]:
+        assert request_bindings(usage, {"method": "GET", "url": BASE + "/users/" + tail}) is None
+
+
+def test_literal_headers_body_optional_and_missing_inputs():
+    usage = request_usage(
+        "POST",
+        BASE + "/file?q=x",
+        headers=[
+            {"name": "Accept", "location": "header", "value": literal("text/plain")},
+            {"name": "optional", "location": "query", "required": False},
+            {"name": "id", "location": "path"},
+        ],
+        body=literal("{}"),
+    )
+    request = {"method": "POST", "url": BASE + "/file?q=x", "headers": {"ACCEPT": "text/plain"}, "body": "{}"}
+    assert request_bindings(usage, request) == {"query:q": "x", "header:Accept": "text/plain"}
+    for modified in [{"headers": {}}, {"body": "[]"}, {"url": BASE + "/file"}, {"url": BASE + "/file?q=y"}]:
+        assert request_bindings(usage, {**request, **modified}) is None
+    assert request_bindings(request_usage("GET", BASE), {"method": "GET", "url": BASE, "body": ""}) is None
+    assert request_bindings(usage, {}) is None
+    assert request_bindings(usage, {"url": "https://[invalid", "method": "GET"}) is None
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 500, 503])
+def test_unsuccessful_responses_do_not_prove_intended_success(status):
+    for document in [
+        {"request": {}, "response": {"status_code": status}},
+        {"responses": [{"status": status}], "unauthenticated_responses": [{"status": status}]},
+        {"status": status, "body": "error"},
+    ]:
+        assert unsuccessful_operation_evidence(["artifact:x"], lambda _: document)
+
+
+@pytest.mark.parametrize(
+    "document",
+    [{"status": 200, "body": "ok"}, {"status": "500", "body": "error"}, {"policy": "explicit"}, [], {"responses": []}],
+)
+def test_success_policy_and_unknown_evidence_require_semantic_review(document):
+    assert not unsuccessful_operation_evidence(["artifact:x"], lambda _: document)
+    assert not unsuccessful_operation_evidence([], lambda _: document)
+
+
+def test_unreadable_evidence_remains_availability_failure():
+    def read(_):
+        raise OSError("missing")
+
+    assert not unsuccessful_operation_evidence(["artifact:x"], read)
+
+
+def test_read_capture_document_uses_standard_resolver(monkeypatch, tmp_path):
+    path = tmp_path / "capture.json"
+    path.write_text('{"request":{}}')
+    monkeypatch.setattr("modules.tools.artifact.resolve_operation_artifact_path", lambda _: str(path))
+    assert read_capture_document("artifact:x") == {"request": {}}
+
+
+@pytest.mark.parametrize("method,accepted", [("GET", False), ("PUT", True)])
+def test_controller_receipts_require_assigned_request(monkeypatch, method, accepted):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from modules.agents import multi_agent_workflow as workflow
+
+    controller = object.__new__(workflow.MultiAgentWorkflowController)
+    controller.runtime = SimpleNamespace(config=SimpleNamespace(module="web"))
+    controller.state = SimpleNamespace(patch_task=Mock())
+    usage = request_usage("PUT", BASE + "/file?path=x", body=literal("marker"))
+    task = SimpleNamespace(
+        task_uid="task",
+        acceptance=SimpleNamespace(
+            basis=SimpleNamespace(
+                kind="snapshot",
+                source_refs=("artifact:inventory.json",),
+                item_ids=("endpoint",),
+                snapshot_hash="hash",
+            )
+        ),
+    )
+    manifest = {"items": [{"id": "endpoint", "attributes": {"request_usage": usage}}]}
+    monkeypatch.setattr(workflow, "_load_inventory_manifest", lambda _: (manifest, "hash"))
+    controller._execution_input = lambda _: {"method": method, "url": BASE + "/file?path=x", "body": "marker"}
+    controller._execution_output_refs = lambda _: set()
+    candidate = (SimpleNamespace(tool_use_id="tool"), frozenset({"request"}))
+    assert controller._usage_execution_candidates(task, [candidate]) == ([candidate] if accepted else [])
+    stored = controller.state.patch_task.call_args.kwargs["recovery_context_updates"]["request_usage_bindings"]
+    assert bool(stored) == accepted
+
+
+def test_comparison_assessment_downgrades_unsuccessful_intended_behavior(monkeypatch):
+    from modules.agents.multi_agent_workflow import MultiAgentWorkflowController
+
+    monkeypatch.setattr("modules.operation_plugins.web.comparison.reject_inventory_comparison_evidence", lambda _: None)
+    monkeypatch.setattr("modules.agents.multi_agent_workflow.canonical_artifact_reference", lambda value: value)
+    monkeypatch.setattr(
+        "modules.operation_plugins.web.usage_evidence.read_capture_document",
+        lambda _: {"request": {}, "response": {"status_code": 500}},
+    )
+    assessment = {
+        "outcome": "supported",
+        "reason": "identical errors",
+        "operation_support": {
+            "status": "established",
+            "basis": "observed_intended_behavior",
+            "evidence_refs": ["artifact:capture.json"],
+        },
+        "operation_evidence_refs": ["artifact:capture.json"],
+        "comparison_evidence_refs": ["artifact:capture.json"],
+    }
+    result = MultiAgentWorkflowController._comparison_assessment_from_data(
+        {"comparison_assessment": assessment},
+        required=True,
+        allowed_refs=["artifact:capture.json"],
+    )
+    assert result["outcome"] == "inconclusive"
+    assert result["operation_support"]["status"] == "unestablished"
+    assessment["operation_support"]["basis"] = "established_access_policy"
+    monkeypatch.setattr(
+        "modules.operation_plugins.web.usage_evidence.read_capture_document",
+        lambda _: {"policy": "independent explicit access policy"},
+    )
+    result = MultiAgentWorkflowController._comparison_assessment_from_data(
+        {"comparison_assessment": assessment},
+        required=True,
+        allowed_refs=["artifact:capture.json"],
+    )
+    assert result["outcome"] == "supported"  # Independent policy still requires semantic validation.
+
+
+def test_mechanical_replay_cannot_complete_comparison_task():
+    from types import SimpleNamespace
+
+    from modules.agents.multi_agent_workflow import MultiAgentWorkflowController
+
+    controller = object.__new__(MultiAgentWorkflowController)
+    controller._requires_comparison_assessment = lambda *_: True
+    phase = SimpleNamespace(id=3)
+    assert not controller._replay_missing_observation_acceptance(
+        SimpleNamespace(phases=[phase]),
+        SimpleNamespace(phase=3),
+        [],
+    )
+
+
+def test_schema_body_requires_matching_encoding_and_valid_shape():
+    usage = request_usage(
+        "POST",
+        BASE + "/object",
+        body={
+            "state": "schema",
+            "media_type": "application/json",
+            "required": True,
+            "schema": {"schema": {"type": "object", "required": ["name"], "properties": {"name": {"type": "string"}}}},
+        },
+    )
+    request = {
+        "method": "POST",
+        "url": BASE + "/object",
+        "headers": {"Content-Type": "application/json"},
+        "body": '{"name":"example"}',
+    }
+    assert request_bindings(usage, request) == {"body": request["body"]}
+    for body in ["{}", "not-json", '{"name":12}']:
+        assert request_bindings(usage, {**request, "body": body}) is None
+    assert request_bindings(usage, {**request, "headers": {"Content-Type": "text/plain"}}) is None
+    usage["body"]["media_type"] = "multipart/form-data"
+    assert request_bindings(usage, {**request, "headers": {"Content-Type": "multipart/form-data"}}) is None
+    usage["body"]["required"] = False
+    assert request_bindings(usage, {**request, "body": None}) == {}
+
+
+def test_ambiguous_queries_unknown_locations_and_remote_schema_stay_gaps():
+    assert request_bindings(request_usage("GET", BASE + "/?q=x"), {"method": "GET", "url": BASE + "/?q=x&q=y"}) is None
+    usage = request_usage("GET", BASE, parameters=[{"name": "x", "location": "cookie", "value": literal("y")}])
+    assert request_bindings(usage, {"method": "GET", "url": BASE + "?x=y"}) is None
+    usage = request_usage(
+        "POST",
+        BASE,
+        body={
+            "state": "schema",
+            "media_type": "application/json",
+            "schema": {"$ref": "https://outside.invalid/schema.json"},
+        },
+    )
+    assert (
+        request_bindings(
+            usage, {"method": "POST", "url": BASE, "headers": {"Content-Type": "application/json"}, "body": "{}"}
+        )
+        is None
+    )
+
+
+def test_normalization_preserves_authority_and_root_equivalence():
+    usage = request_usage("GET", "https://TARGET.test:443")
+    assert declaration_matches(usage, {"request_usage": request_usage("GET", "/")}, "https://target.test")
+    assert request_bindings(usage, {"method": "GET", "url": "https://target.test/"}) == {}
+    usage = request_usage("GET", "https://[::1]:8443/")
+    assert declaration_matches(usage, {"request_usage": usage}, "https://[::1]:8443/")
+
+
+@pytest.mark.parametrize(
+    "mode", ["missing", "changed", "legacy", "capture", "other_task", "unknown", "analysis", "other_module"]
+)
+def test_controller_usage_filter_preserves_provenance_and_legacy_gaps(monkeypatch, mode):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from modules.agents import multi_agent_workflow as workflow
+
+    controller = object.__new__(workflow.MultiAgentWorkflowController)
+    controller.runtime = SimpleNamespace(
+        config=SimpleNamespace(module="code_security" if mode == "other_module" else "web")
+    )
+    controller.state = SimpleNamespace(patch_task=Mock())
+    usage = request_usage("PUT", BASE + "/file?path=x", body=literal("marker"))
+    attributes = {"request_usage": usage} if mode != "legacy" else {"interaction": {"inputs": [{"name": "path"}]}}
+    task = SimpleNamespace(
+        task_uid="task",
+        acceptance=SimpleNamespace(
+            basis=SimpleNamespace(
+                kind="snapshot",
+                source_refs=("artifact:inventory.json",),
+                item_ids=("endpoint",),
+                snapshot_hash="hash",
+            )
+        ),
+    )
+
+    def load(_):
+        if mode == "missing":
+            raise OSError("missing")
+        return {"items": [{"id": "endpoint", "attributes": attributes}]}, "different" if mode == "changed" else "hash"
+
+    monkeypatch.setattr(workflow, "_load_inventory_manifest", load)
+    request = {"method": "PUT", "url": BASE + "/file?path=x", "body": "marker"}
+    controller._execution_input = lambda _: {}
+    controller._execution_output_refs = lambda _: {"artifact:capture.json"}
+    monkeypatch.setattr(
+        "modules.operation_plugins.web.usage_evidence.read_capture_document",
+        lambda _: {
+            "task_uid": "other" if mode == "other_task" else "task",
+            "request": request,
+        },
+    )
+    capabilities = frozenset() if mode == "unknown" else frozenset({"analyze" if mode == "analysis" else "request"})
+    candidate = (SimpleNamespace(tool_use_id="tool"), capabilities)
+    accepted = mode in {"capture", "analysis", "other_module"}
+    assert controller._usage_execution_candidates(task, [candidate]) == ([candidate] if accepted else [])
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        {"responses": None},
+        {"responses": "invalid"},
+        {"responses": [None]},
+        {"responses": ["invalid"]},
+        {"responses": [], "unauthenticated_responses": None},
+    ],
+)
+def test_malformed_comparison_capture_does_not_crash_semantic_review(document):
+    assert not unsuccessful_operation_evidence(["artifact:x"], lambda _: document)

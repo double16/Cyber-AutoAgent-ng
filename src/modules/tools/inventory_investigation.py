@@ -72,10 +72,12 @@ def investigation_entries(
 
 def prioritize_entries(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Keep subject-local declarations and bounded verbatim source blocks ahead of metadata."""
-    records, groups, trailing, candidates = [], [], [], []
+    records, groups, trailing, candidates, usages = [], [], [], [], []
     for entry in entries:
         kind = entry["type"]
-        if kind == "input_candidate":
+        if kind in {"request_usage", "usage_evidence"}:
+            usages.append(entry)
+        elif kind == "input_candidate":
             candidates.append(entry)
         elif kind == "record":
             records.append(entry)
@@ -102,7 +104,7 @@ def prioritize_entries(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
         count = 2 if group[0]["type"] != "source_excerpt" else 1
         heads.extend(group[:count])
         tails.extend(group[count:])
-    return records[:1] + candidates + heads + tails + records[1:] + trailing
+    return usages + records[:1] + candidates + heads + tails + records[1:] + trailing
 
 
 def investigation_page(
