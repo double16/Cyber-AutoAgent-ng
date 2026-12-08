@@ -5,9 +5,19 @@ import json
 import os
 import tempfile
 from pathlib import Path
+from urllib.parse import parse_qsl, urlsplit
 from uuid import uuid4
 
-from modules.utils.redaction import redact
+from modules.utils.redaction import SENSITIVE_KEY_PATTERN, redact
+
+
+def raw_request_authentication_mode(url: str, headers: dict) -> str:
+    """Raw exchanges cannot establish a credential identity from supplied secrets."""
+    parsed = urlsplit(url)
+    names = [*headers, *(name for name, _value in parse_qsl(parsed.query))]
+    if parsed.username is not None or any(SENSITIVE_KEY_PATTERN.search(name) for name in names):
+        return "unknown"
+    return "anonymous"
 
 
 def capture_http_exchange(
@@ -20,8 +30,14 @@ def capture_http_exchange(
     headers: dict,
     body: str | None,
     response: dict,
+    authentication_mode: str = "authenticated",
+    tool_use_id: str = "",
 ) -> str:
     """Persist one exchange atomically. Authentication values are never included in request headers."""
+    if authentication_mode not in {"authenticated", "anonymous", "unknown"}:
+        raise ValueError("Invalid capture authentication mode")
+    if (authentication_mode == "authenticated") != bool(credential_id):
+        raise ValueError("Authenticated captures require a credential ID; other modes forbid one")
     directory = Path(root) / "artifacts" / "http_captures"
     directory.mkdir(parents=True, exist_ok=True)
     name = f"{uuid4().hex}.json"
@@ -29,7 +45,8 @@ def capture_http_exchange(
     payload = redact(
         {
             "task_uid": task_uid,
-            "authentication_context": {"mode": "authenticated", "credential_id": credential_id},
+            "tool_use_id": tool_use_id,
+            "authentication_context": {"mode": authentication_mode, "credential_id": credential_id},
             "request": request,
             "response": response,
             "request_fingerprint": hashlib.sha256(json.dumps(request, sort_keys=True).encode()).hexdigest(),

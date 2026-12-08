@@ -8,6 +8,7 @@ import jsonschema
 from referencing import Registry
 from referencing.exceptions import Unresolvable
 
+from modules.operation_plugins.web.request_usage import request_contract_diagnostics
 from modules.tools.http_request_usages import request_usage
 
 
@@ -53,6 +54,8 @@ def request_bindings(usage: dict, request: dict) -> dict | None:
 
     Response status is deliberately irrelevant here: this establishes execution, not support.
     """
+    if request_contract_diagnostics(usage):
+        return None
     try:
         actual = urlsplit(request["url"])
         expected = urlsplit(usage["url"])
@@ -129,6 +132,35 @@ def request_bindings(usage: dict, request: dict) -> dict | None:
         return bindings
     except (KeyError, TypeError, ValueError, AttributeError):
         return None
+
+
+def missing_request_inputs(usage: dict, request: dict) -> list[str]:
+    """Report execution mismatch fields without exposing input values or inferring support."""
+    if request_bindings(usage, request) is not None:
+        return []
+    fields = []
+    if request.get("method", "").upper() != usage.get("method"):
+        fields.append("method")
+    actual = urlsplit(request.get("url", ""))
+    expected = urlsplit(usage.get("url", ""))
+    if (actual.scheme, actual.netloc, actual.path) != (expected.scheme, expected.netloc, expected.path):
+        fields.append("url")
+    query = dict(parse_qsl(urlsplit(request.get("url", "")).query, keep_blank_values=True))
+    headers = {name.lower(): value for name, value in (request.get("headers") or {}).items()}
+    for entry in [*usage.get("parameters", []), *usage.get("headers", [])]:
+        location, name = entry.get("location", "query"), entry["name"]
+        values = headers if location == "header" else query
+        if location in {"query", "header"} and entry.get("required", True):
+            if (name.lower() if location == "header" else name) not in values:
+                fields.append(f"{location}:{name}")
+            elif entry.get("value", {}).get("state") == "literal":
+                value = values[name.lower() if location == "header" else name]
+                if str(value) != str(entry["value"]["value"]):
+                    fields.append(f"{location}:{name}")
+    body = usage.get("body", {})
+    if body.get("state", "absent") != "absent" and body.get("required", True) and request.get("body") is None:
+        fields.append("body")
+    return fields or ["input_shape_or_value"]
 
 
 @dataclass

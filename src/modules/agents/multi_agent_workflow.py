@@ -93,6 +93,7 @@ from modules.agents.hypothesis_review import (
 from modules.agents.hypothesis_tasks import build_assignments
 from modules.agents.native_structured import (
     StructuredPayload,
+    StructuredReviewPrompt,
     invoke_structured,
     retained_finalization_prompt,
 )
@@ -107,6 +108,7 @@ from modules.agents.run_policy import AgentRunPolicy
 from modules.agents.structured_outputs import (
     WORKFLOW_OUTPUT_MODELS,
     ComparisonAssessmentOutput,
+    ComparisonCitationRegistry,
     ComparisonTaskDecisionOutput,
     HypothesisCheckpointDecisionOutput,
     HypothesisTaskDecisionOutput,
@@ -835,8 +837,15 @@ def default_structured_runner(runtime: AgentRuntimeResources) -> AgentStructured
             include_tool_catalog=role == "task_executor",
         )
         try:
-            _attach_role_prompt_fitter(agent, runtime, role, prompt)
+            _attach_role_prompt_fitter(
+                agent, runtime, role,
+                prompt.investigation if isinstance(prompt, StructuredReviewPrompt) else prompt,
+            )
             def check_artifact_limit():
+                if isinstance(prompt, StructuredReviewPrompt):
+                    from modules.agents.native_structured import FINALIZATION_GUIDANCE
+
+                    _attach_role_prompt_fitter(agent, runtime, role, prompt.decision_contract + FINALIZATION_GUIDANCE)
                 artifact_read_limit_hook = getattr(agent, "_cyber_evaluator_artifact_read_limit_hook", None)
                 if getattr(artifact_read_limit_hook, "exhausted", False):
                     callback = getattr(agent, "_cyber_callback_handler", None)
@@ -848,7 +857,14 @@ def default_structured_runner(runtime: AgentRuntimeResources) -> AgentStructured
                     error.limit_events = tuple(getattr(artifact_read_limit_hook, "limit_events", ()))
                     raise error
             result = invoke_structured(
-                agent, prompt, output_model, investigate=bool(tools), before_finalize=check_artifact_limit,
+                agent, prompt.decision_contract if isinstance(prompt, StructuredReviewPrompt) else prompt,
+                output_model, investigate=bool(tools), before_finalize=check_artifact_limit,
+                investigation_prompt=prompt.investigation if isinstance(prompt, StructuredReviewPrompt) else None,
+                investigation_system_prompt=(
+                    "Review existing task-local evidence only. Python owns execution and workflow transitions. "
+                    "Use only supplied inspection tools within controller limits. Return concise evidence notes."
+                    if isinstance(prompt, StructuredReviewPrompt) else None
+                ),
             )
             check_artifact_limit()
             output = getattr(result, "structured_output", None)
@@ -865,6 +881,8 @@ def default_structured_runner(runtime: AgentRuntimeResources) -> AgentStructured
                     invocation_reasoning(role) or active_settings.reasoning_level.value
                 )
             )
+            classification = getattr(error, "max_token_classification", classification)
+            failure_snapshot = getattr(error, "max_token_failure_snapshot", failure_snapshot)
             error.max_token_classification = classification
             error.max_token_failure_snapshot = failure_snapshot
             callback_handler = getattr(runtime, "callback_handler", None)
@@ -4082,6 +4100,11 @@ class MultiAgentWorkflowController:
 
         items = {str(item["id"]): item for item in manifest["items"]}
         assigned = [items[item_id] for item_id in item_ids]
+        from modules.operation_plugins.web.request_usage import controller_usage_input
+
+        # Ownership covers every assigned requirement, not just the first endpoint.
+        for item in assigned:
+            controller_usage_input(item.get("attributes", {}))
         endpoint_by_id = {str(item["id"]): item for item in manifest["items"] if item.get("kind") == "endpoint"}
         source = next((item for item in assigned if item.get("kind") in {"endpoint", "service"}), assigned[0])
         if source.get("kind") == "parameter":
@@ -6403,6 +6426,16 @@ class MultiAgentWorkflowController:
                 )
                 max_token_synthesis_cycle = max_token_synthesis_recovery_active
                 cycle_tools = tools if closure_tools is None else closure_tools
+                if execution_prerequisite_recovery_active:
+                    missing = self._missing_recovery_capabilities(task, cycle_tools)
+                    if missing:
+                        task = self.state.patch_task(task.task_uid, recovery_context_updates={
+                            "execution_capability_gaps": missing,
+                        })
+                        decision = WorkflowDecision(status="partial_failure", reason=(
+                            "Execution recovery has no supplied provider for: " + ", ".join(missing)
+                        ))
+                        break
                 registration_attempt = None
                 registration_policy = None
                 if self._is_credential_provisioning_task(task):
@@ -7848,7 +7881,7 @@ class MultiAgentWorkflowController:
                                 next_cycle=cycle + 1,
                             )
                             self._record_efficiency_correction("source_artifact_repair")
-                        elif missing_output and not output_prerequisite_recovery_used:
+                        elif missing_output and not missing_execution and not output_prerequisite_recovery_used:
                             output_prerequisite_recovery_active = True
                             output_prerequisite_recovery_used = True
                             pending_acceptance_payload = self._acceptance_payload_from_outcome(
@@ -8133,11 +8166,14 @@ class MultiAgentWorkflowController:
             task,
         )
         updated_task = self.state.mark_task(current_task, decision.status, decision.reason)
+        if updated_task.status == "partial_failure":
+            self._schedule_request_contract_repair(updated_task)
         from modules.techniques.integration import evaluate_task_techniques
 
         evaluate_task_techniques(self.runtime, updated_task, decision.reason, tool_outcomes, plan=plan)
         self._emit_task_done(updated_task, finding_resolution=resolution)
         if updated_task.status in {"done", "superseded"}:
+            self._complete_request_contract_repair(updated_task)
             if updated_task.replacement_of:
                 self._reconcile_superseded_tasks(updated_task.phase)
             self._reconcile_completed_contract_prerequisite(plan, updated_task)
@@ -8642,31 +8678,37 @@ output and replay it itself after this turn. Do not call or attempt to describe 
             for criterion in task.acceptance.criteria
             for requirement in criterion.execution_requirements
         ) or "none"
-        diagnostic_rows = []
-        if tool_outcomes:
-            expected = set(canonical_procedure_methods(
-                procedure.methods if procedure is not None else ("analyze",), self._task_execution_targets(plan, task),
-            ))
-            candidates = [(outcome, self._outcome_execution_capabilities(outcome)) for outcome in tool_outcomes
-                          if outcome.success and outcome.tool_name not in _NON_EXECUTION_RECEIPT_TOOLS]
-            for criterion in task.acceptance.criteria:
-                for requirement in criterion.execution_requirements:
-                    matched, _linked = self._execution_subject_matches(plan, task, requirement.subject_ref, candidates)
-                    observed = set().union(*(capabilities for _outcome, capabilities in matched))
-                    diagnostic_rows.append((requirement.id, sorted(observed), sorted(expected - observed),
-                                            sorted(outcome.tool_use_id for outcome, _caps in matched)))
+        # Use the resolver's persisted decision; prompt rendering must not rerun matching.
+        diagnostic_rows = [
+            {"requirement_id": key, **value}
+            for key, value in task.recovery_context.get("execution_requirement_diagnostics", {}).items()
+            if value["reason"] != "matched"
+        ]
+        fields = ("requirement_id", "item_ids", "reason", "missing_capabilities",
+                  "subject_matched_tool_use_ids", "output_evidence_available", "missing_identities", "request_mismatches")
         diagnostics = (
-            f"execution_bindings[{len(diagnostic_rows)}]"
-            "{requirement_id,observed_capabilities,missing_capabilities,matched_tool_use_ids}:\n"
-            + "\n".join("  " + ",".join(sanitize_toon_value(
-                json.dumps(value) if isinstance(value, list) else value
-            ) for value in row) for row in diagnostic_rows)
+            f"execution_bindings[{len(diagnostic_rows)}]{{{','.join(fields)}}}:\n"
+            + "\n".join("  " + ",".join(sanitize_toon_value(json.dumps(row.get(field)))
+                                       for field in fields) for row in diagnostic_rows)
         )
         return f"""## Execution Evidence Recovery
 Start fresh actor cycle {next_cycle} for the existing task. Do not replay prior reasoning or broaden scope.
 
-Assigned objective: {task.objective}
+Assigned objective: {self._pre_auth_task_prompt_data(task)["objective"]}
 {self._executable_target_scope_text(plan, task)}
+Assigned authentication requirement: {json.dumps(task.recovery_context.get("authentication_requirement", {}))}
+Repair only this assigned workstream; phase instructions do not add authentication or comparison work.
+Missing request inputs: {self._request_mismatch_context(task)}
+Missing identities: {json.dumps(task.recovery_context.get("request_usage_identity_gaps", []))}
+Resolve symbolic inputs from frozen sources or scoped evidence; never invent bindings.
+Issue a corrected request when the frozen inputs can be resolved. Artifact searches alone do not
+repair request execution. If source declarations conflict, preserve both declarations and record
+the contract inconsistency; do not move parameters between locations or guess a request format.
+If prerequisites remain unavailable, retain an evidence-backed coverage gap and leave execution unresolved.
+Follow the controller reason for each unresolved requirement: correct missing request inputs from scoped
+sources, obtain missing authorized identity, or supply the missing capability. For missing_output, preserve
+the matched execution and persist its observed result; do not repeat the request. Contract conflicts and
+unavailable prerequisites require a precise coverage gap. Matched requirements need no repair.
 Frozen execution methods: {methods}
 Frozen execution bindings: {requirements}
 Retained task-local evidence:
@@ -8678,6 +8720,16 @@ the prior acceptance submission and will validate and replay it itself after thi
 describe record_task_acceptance. Reuse matched acquisition and analysis; repair only the missing capability,
 artifact output, or subject binding rather than repeating a completed request.
 """
+
+    @staticmethod
+    def _request_mismatch_context(task: Task) -> str:
+        """Render repeated mismatch records compactly without changing persisted JSON."""
+        rows = task.recovery_context.get("request_usage_mismatches", [])
+        fields = ("usage_id", "tool_use_id", "missing_inputs", "evidence_refs", "contract_diagnostics")
+        lines = [f"request_mismatches[{len(rows)}]{{{','.join(fields)}}}:"]
+        lines.extend("  " + ",".join(sanitize_toon_value(json.dumps(row.get(field, [])))
+                                    for field in fields) for row in rows)
+        return "\n".join(lines)
 
     def _missing_acceptance_recovery_prompt(
         self,
@@ -10658,6 +10710,13 @@ Return exactly one decision for each candidate.
         """Show prompt roles assigned auth metadata without implying that a session is validated."""
 
         data = task.to_dict()
+        from modules.operation_plugins.web.request_usage import baseline_prompt_scope
+
+        scope = baseline_prompt_scope(task.recovery_context)
+        if scope:
+            data["objective"] = scope
+            for criterion in data.get("acceptance", {}).get("criteria", []):
+                criterion["description"] = scope
         auth_context = data.get("auth_context")
         if isinstance(auth_context, dict) and auth_context:
             data["auth_context"] = {
@@ -13502,6 +13561,15 @@ expose session material or secret values in text, artifacts, observations, or ta
             "Use the task-bound credential ID for authenticated discovery; retain missing-context gaps."
         )
 
+    def _task_evaluator_policy_guidance(self, task: Task) -> str:
+        """Module-owned review policy; legacy modules retain their complete constraints."""
+        module = str(getattr(self.runtime.config, "module", "") or "")
+        if re.fullmatch(r"[a-zA-Z0-9_-]+", module):
+            path = Path(__file__).resolve().parent.parent / "operation_plugins" / module / "review_policy.md"
+            if path.is_file():
+                return path.read_text(encoding="utf-8").strip()
+        return self._task_policy_guidance(task)
+
     def _task_policy_guidance(self, task: Task) -> str:
         """Render the same module-owned task policy for builders, critics, and workers."""
 
@@ -13520,6 +13588,11 @@ expose session material or secret values in text, artifacts, observations, or ta
         procedure = task.acceptance.basis.procedure
         if procedure is not None:
             lines.append("Required procedure capabilities: " + ", ".join(procedure.methods) + ".")
+        from modules.operation_plugins.web.request_usage import baseline_prompt_scope
+
+        scope = baseline_prompt_scope(task.recovery_context)
+        if scope:
+            lines.append(scope)
         module = str(getattr(self.runtime.config, "module", "") or "")
         if re.fullmatch(r"[a-zA-Z0-9_-]+", module):
             policy_path = Path(__file__).resolve().parent.parent / "operation_plugins" / module / "task_policy.md"
@@ -14115,6 +14188,22 @@ applicability or a finding, and published proof of concepts must not be executed
                 instructions=repair_context(previous_review, hypothesis_binding(task)["sha256"]),
             )
 
+        citation_registry = ComparisonCitationRegistry(
+            self.runtime.operation_id, task.task_uid, list(comparison_refs), task.acceptance.manifest_hash,
+        ) if comparison_required else None
+
+        if citation_registry is not None:
+            self.state.patch_task(task.task_uid, recovery_context_updates={
+                "comparison_citation_registry": {
+                    "operation_id": self.runtime.operation_id, "task_uid": task.task_uid,
+                    "snapshot_id": task.acceptance.manifest_hash, "entries": dict(citation_registry.entries),
+                },
+            })
+
+        def prepare_evaluation(payload):
+            resolved = citation_registry.resolve(payload) if citation_registry else payload
+            return prepare_review(resolved) if self._is_hypothesis_producer(task) else resolved
+
         def validate_evaluation(payload: dict[str, Any]) -> Any:
             result = self._validate_task_evaluator_decision_payload(
                 payload, allowed=("done", "partial_failure", "blocked"),
@@ -14133,25 +14222,35 @@ applicability or a finding, and published proof of concepts must not be executed
                 plan, phase, task, worker_context, tool_outcomes, resolved_acceptance_results,
                 review_binding=review_binding,
             )
+            investigation_prompt = (self._task_evaluator_prompt(
+                plan, phase, task, worker_context, tool_outcomes, resolved_acceptance_results,
+                investigation=True,
+            ) if not review_binding else None)
+            decision_contract = (self._task_evaluator_prompt(
+                plan, phase, task, decision_only=True,
+            ) if investigation_prompt is not None else None)
+            citation_context = ""
             if comparison_required:
                 catalog = "\n".join(
-                    f"  {sanitize_toon_value(ref)},{str(ref in policy_sources).lower()}"
-                    for ref in sorted(set(comparison_refs))
+                    f"  {key},{sanitize_toon_value(ref)},{str(ref in policy_sources).lower()}"
+                    for key, ref in citation_registry.entries
                 )
-                evaluator_prompt += (
+                citation_context = (
                     "\n## Authorized comparison citations\n"
-                    "Copy exact references below; never invent or shorten paths. "
+                    "Return only the supplied registry-scoped IDs in comparison citation fields. "
+                    "Select the smallest relevant set; never repeat an ID. Membership is not support. "
                     "Use empty lists when no authorized evidence supports the judgment.\n"
                     "source_candidate indicates controller-observed source provenance only, not policy "
                     "authority. Policy evidence must establish a specific applicable claim independently "
                     "of the compared application responses; otherwise leave policy_evidence_refs empty.\n"
-                    f"artifacts[{len(set(comparison_refs))}]{{reference,source_candidate}}:\n{catalog}\n"
+                    f"artifacts[{len(set(comparison_refs))}]{{id,reference,source_candidate}}:\n{catalog}\n"
                 )
 
-            from modules.techniques.delivery import delivered_guidance
-
-            if not self._is_hypothesis_producer(task):
-                evaluator_prompt += delivered_guidance(self.runtime, task)
+            evaluator_prompt += citation_context
+            if investigation_prompt is not None:
+                evaluator_prompt = StructuredReviewPrompt(
+                    evaluator_prompt, investigation_prompt, decision_contract=decision_contract + citation_context,
+                )
         except WorkflowInvariantError as error:
             return WorkflowDecision(
                 status="partial_failure", reason=f"Task evaluation input invalid: {self._short(str(error), 300)}",
@@ -14167,12 +14266,13 @@ applicability or a finding, and published proof of concepts must not be executed
                     self._task_evaluator_system_prompt(),
                     tool_factory=lambda: self._task_evaluator_tools(task, resolved_acceptance_results),
                     data_validator=validate_evaluation,
-                    data_preprocessor=prepare_review if self._is_hypothesis_producer(task) else None,
+                    data_preprocessor=prepare_evaluation,
                     cycle=cycle,
                     cycle_total=cycle_total,
-                    canonical_output_model=HypothesisTaskDecisionOutput if review_binding else None,
+                    canonical_output_model=(HypothesisTaskDecisionOutput if review_binding
+                                            else ComparisonTaskDecisionOutput if comparison_required else None),
                     output_model_override=(review_binding.output_model if review_binding
-                                           else ComparisonTaskDecisionOutput if comparison_required else None),
+                                           else citation_registry.output_model if comparison_required else None),
                     evaluator_fallback_context={
                         "task_uid": task.task_uid,
                         "task_title": task.title,
@@ -17480,6 +17580,8 @@ Allowed evidence references:
 
             data_preprocessor = data_preprocessor or normalize_task_prompt_checklist
             canonical_output_model = TaskPromptCritiqueOutput
+        investigation_prompt = prompt.investigation if isinstance(prompt, StructuredReviewPrompt) else None
+        decision_contract = prompt.decision_contract if isinstance(prompt, StructuredReviewPrompt) else None
         construction_budget = None
         construction_reasoning = None
         if role in _PROMPT_FITTING_ROLES:
@@ -17576,7 +17678,9 @@ Allowed evidence references:
                             data = self._run_with_target_guard(
                                 structured_runner,
                                 role,
-                                current_prompt,
+                                (StructuredReviewPrompt(current_prompt, investigation_prompt,
+                                                         decision_contract=decision_contract)
+                                 if investigation_prompt is not None and attempt_tools else current_prompt),
                                 attempt_tools,
                                 system_prompt,
                                 output_model,
@@ -17710,6 +17814,10 @@ Allowed evidence references:
                 else:
                     recovery_tokens = current_settings.max_tokens + 2048
 
+                retained = retained_finalization_prompt(str(prompt), error)
+                if retained is not None:
+                    artifact_synthesis_active = True
+                    current_prompt = retained
                 retry_base_prompt = current_prompt if artifact_synthesis_active else prompt
                 current_prompt = self._json_max_token_retry_prompt(retry_base_prompt, kind)
                 continue
@@ -18212,10 +18320,12 @@ criterion. Return the JSON decision immediately.
 
     @staticmethod
     def _json_max_token_retry_prompt(original_prompt: str, classification: str) -> str:
-        cause = "repetitive output" if classification == "reasoning_loop" else "the output-generation limit"
+        cause = ("repetitive output" if classification in {"reasoning_loop", "output_repetition"}
+                 else "the output-generation limit")
         return f"""Your previous response was discarded because it reached {cause}.
 Do not reconstruct, summarize, or rely on that response. Return only the required JSON object now. Do not include
-analysis, markdown fences, prose, or explanations.
+analysis, markdown fences, prose, or explanations. Select only the smallest sufficient set of supplied citation IDs;
+never repeat IDs or copy the entire evidence catalog.
 
 Original prompt:
 {original_prompt}
@@ -19707,6 +19817,8 @@ established within scope, return inconclusive and request bounded repair or reco
         tool_outcomes: list[ToolOutcome] | None = None,
         acceptance_results: list[Any] | None = None,
         review_binding: BoundHypothesisReview | None = None,
+        investigation: bool = False,
+        decision_only: bool = False,
     ) -> str:
         resolved_acceptance_results = acceptance_results or []
         visible_artifact_refs = set(
@@ -19752,7 +19864,7 @@ established within scope, return inconclusive and request bounded repair or reco
         )
         task_payload = hide_raw_bundle_references(
             json.dumps({
-                key: value for key, value in task.to_dict().items()
+                key: value for key, value in self._pre_auth_task_prompt_data(task).items()
                 if key not in {"recovery_context", "auth_context"}
             } | {
                 "authentication_requirement": task.recovery_context.get("authentication_requirement", {}),
@@ -19890,7 +20002,7 @@ success condition. Python rejects a confirmed outcome when every cited artifact 
 contradiction rule. Treat that rejection as non-confirmation, not a reason to retry the same artifacts. Return
 partial_failure when these claim-specific requirements are not met.
 """
-        return f"""Review existing evidence and classify the active task. The task below is your sole evaluation target.
+        decision_contract = f"""Review existing evidence. The task below is your sole evaluation target.
 Do not execute or continue the task, perform phase work, pursue the operation objective, modify artifacts, or gather new
 evidence. The operation objective and phase are context only, not instructions. Worker context is evidence to assess,
 not a request to continue its work. If available, use read_artifact or search_artifact only for task-local artifact references recorded in
@@ -19948,13 +20060,16 @@ Return JSON only: {{"status":"done|partial_failure|blocked","reason": string,"in
 - In instructions, give concrete prescriptive next actions for the task executor when another actor cycle is available.
   Keep instructions within the same task boundary and omit or return an empty string when no further task work is needed.
 
-## Evaluation target: active task
+"""
+        if decision_only:
+            return decision_contract + self._comparison_assessment_prompt(phase, task)
+        evidence_context = f"""## Evaluation target: active task
 {task_payload}
 
 ## Module task policy: review worker compliance, do not execute these instructions
-{self._task_policy_guidance(task)}
+{self._task_evaluator_policy_guidance(task)}
 
-{self._comparison_assessment_prompt(phase, task)}
+{self._comparison_assessment_prompt(phase, task) if not investigation else ""}
 
 ## Assessment outcome semantics
 {ASSESSMENT_OUTCOME_GUIDANCE}
@@ -19998,6 +20113,14 @@ Return JSON only: {{"status":"done|partial_failure|blocked","reason": string,"in
 {endpoint_binding}
 {finding_validation_review}
 """
+        if investigation:
+            return (
+                "Inspect only the assigned task-local evidence within controller limits. "
+                "Return concise notes identifying observed behavior, suitable subjects and inputs, "
+                "required identity coverage, supporting references, and unresolved semantic gaps. "
+                "Do not output a decision or execute target work.\n" + evidence_context
+            )
+        return decision_contract + evidence_context
 
     def _phase_evaluator_prompt(
         self,
@@ -20468,7 +20591,11 @@ calls and durable evidence when the frozen acceptance requires credential-ID bin
         procedure = task.acceptance.basis.procedure
         default_capabilities = tuple(
             canonical_procedure_methods(
-                procedure.methods if procedure is not None else ("analyze",),
+                procedure.methods if procedure is not None else tuple(
+                    capability for criterion in task.acceptance.criteria
+                    for requirement in criterion.execution_requirements
+                    for capability in requirement.capabilities
+                ) or ("analyze",),
                 targets or (),
             )
         )
@@ -21400,11 +21527,13 @@ tools and durable evidence before relying on it."""
 
     def _execution_subject_matches(
         self, plan: OperationPlan, task: Task, subject: str, candidates: list[tuple[ToolOutcome, frozenset[str]]],
-        *, item_ids: tuple[str, ...] = (),
+        *, item_ids: tuple[str, ...] = (), request_diagnostics: dict | None = None,
     ) -> tuple[list[tuple[ToolOutcome, frozenset[str]]], list[str]]:
         """Use explicit scope or one earlier artifact producer; never build transitive chains."""
 
-        candidates = self._usage_execution_candidates(task, candidates, item_ids=item_ids)
+        candidates = self._usage_execution_candidates(
+            task, candidates, item_ids=item_ids, diagnostic_sink=request_diagnostics,
+        )
         direct = [(outcome, capabilities) for outcome, capabilities in candidates
                   if self._outcome_matches_execution_subject(plan, task, subject, outcome)]
         matched = list(direct)
@@ -21499,12 +21628,18 @@ tools and durable evidence before relying on it."""
         except (OSError, TypeError, ValueError, RuntimeError):
             return None
 
-    def _usage_execution_candidates(self, task, candidates, *, item_ids=()):
+    def _usage_execution_candidates(self, task, candidates, *, item_ids=(), diagnostic_sink=None):
         """Delegate web request identity checks; generic receipts remain protocol-neutral."""
         module = str(getattr(self.runtime.config, "module", "") or "")
         if module not in {"web", "web_recon"} or task.acceptance.basis.kind != "snapshot":
             return candidates
-        from modules.operation_plugins.web.usage_evidence import read_capture_document, request_bindings
+        from modules.operation_plugins.web.request_usage import request_contract_diagnostics
+        from modules.operation_plugins.web.usage_evidence import (
+            missing_request_inputs,
+            read_capture_document,
+            request_bindings,
+        )
+        from modules.tools.http_evidence_capture import raw_request_authentication_mode
 
         usages = []
         for reference in task.acceptance.basis.source_refs:
@@ -21513,8 +21648,12 @@ tools and durable evidence before relying on it."""
             try:
                 manifest, digest = _load_inventory_manifest(reference)
             except (OSError, TypeError, ValueError):
-                return []  # An unreadable frozen usage cannot become legacy route coverage.
+                if diagnostic_sink is not None:
+                    diagnostic_sink["source_error"] = "frozen_source_unavailable"
+                return []
             if task.acceptance.basis.snapshot_hash and digest != task.acceptance.basis.snapshot_hash:
+                if diagnostic_sink is not None:
+                    diagnostic_sink["source_error"] = "frozen_snapshot_mismatch"
                 return []
             usages.extend(item["attributes"].get("request_usage", {}) for item in manifest["items"]
                           if item["id"] in (item_ids or task.acceptance.basis.item_ids)
@@ -21523,6 +21662,7 @@ tools and durable evidence before relying on it."""
         if not usages:
             return candidates
         matched, bindings = [], {}
+        mismatches = []
         required_identities = set(task.auth_context.get("credential_ids", [])) if item_ids else set()
         if item_ids and (not required_identities or self._comparison_includes_anonymous(task)):
             required_identities.add("anonymous")
@@ -21536,16 +21676,24 @@ tools and durable evidence before relying on it."""
                 continue  # Unknown tools need controller-observed execution provenance first.
             request = self._execution_input(outcome)
             requests = [request]
-            application_headers = {name.lower() for name in (request.get("headers") or {})}
-            anonymous = outcome.tool_name == "http_request" and not application_headers.intersection({
-                "cookie", "authorization", "proxy-authorization",
-            }) if item_ids else False
+            anonymous = (
+                bool(item_ids) and outcome.tool_name == "http_request"
+                and raw_request_authentication_mode(str(request.get("url", "")), request.get("headers") or {})
+                == "anonymous"
+            )
             request_identities = ["anonymous" if anonymous else None]
+            invalid_capture = False
             for reference in self._execution_output_refs(outcome):
                 try:
                     capture = read_capture_document(reference)
                 except (OSError, ValueError, TypeError):
                     continue
+                if isinstance(capture, dict) and "request" in capture and "task_uid" in capture:
+                    if capture["task_uid"] != task.task_uid or (
+                        capture.get("tool_use_id") and capture["tool_use_id"] != outcome.tool_use_id
+                    ):
+                        invalid_capture = True
+                        continue
                 if isinstance(capture, dict) and capture.get("task_uid") == task.task_uid:
                     if isinstance(capture.get("request"), dict):
                         requests.append(capture["request"])
@@ -21553,19 +21701,34 @@ tools and durable evidence before relying on it."""
                         request_identities.append(context.get("credential_id") or (
                             "anonymous" if context.get("mode") == "anonymous" else None
                         ))
+            if invalid_capture:
+                continue
             for index, usage in enumerate(usages):
                 for request, identity in zip(requests, request_identities, strict=True):
                     if identity and request_bindings(usage, request) is not None:
                         seen_identities[index].add(identity)
             resolved = [result for usage in usages for request in requests
                         if (result := request_bindings(usage, request)) is not None]
+            if not resolved:
+                mismatches.extend({"usage_id": usage.get("id", ""),
+                                   "tool_use_id": outcome.tool_use_id,
+                                   "missing_inputs": missing_request_inputs(usage, request),
+                                   "contract_diagnostics": request_contract_diagnostics(usage),
+                                   "evidence_refs": sorted(self._execution_output_refs(outcome))}
+                                  for usage in usages for request in requests)
             if resolved:
                 matched.append((outcome, capabilities))
                 bindings[outcome.tool_use_id] = resolved
         gaps = sorted(set().union(*(required_identities - seen for seen in seen_identities)))
-        self.state.patch_task(task.task_uid, recovery_context_updates={
+        usage_diagnostics = {
             "request_usage_bindings": bindings, "request_usage_identity_gaps": gaps,
-        })
+            "request_usage_mismatches": mismatches,
+            "execution_coverage_gaps": {"missing_identities": gaps, "unmatched_requests": mismatches},
+        }
+        if diagnostic_sink is not None:
+            diagnostic_sink.update(usage_diagnostics)
+        else:
+            self.state.patch_task(task.task_uid, recovery_context_updates=usage_diagnostics)
         return [(outcome, capabilities) for outcome, capabilities in matched
                 if not gaps or capabilities <= {"analyze"}]
 
@@ -21601,8 +21764,10 @@ tools and durable evidence before relying on it."""
             expected_capabilities = set(requirement.capabilities) or default_capabilities
             if requirement.item_ids and not set(requirement.item_ids) <= set(task.acceptance.basis.item_ids):
                 continue
+            request_diagnostics = {}
             matched, linked_ids = self._execution_subject_matches(
                 plan, task, requirement.subject_ref, candidates, item_ids=requirement.item_ids,
+                request_diagnostics=request_diagnostics,
             )
             route_collection_matches = (
                 self._enumeration_receipt_outcomes(plan, task, requirement, candidates)
@@ -21625,6 +21790,26 @@ tools and durable evidence before relying on it."""
                     *self._valid_inventory_output_refs_linked_to_execution(plan, tool_outcomes, matched),
                 ]))
             diagnostics[requirement.id] = {
+                "item_ids": list(requirement.item_ids),
+                "expected_capabilities": sorted(expected_capabilities),
+                "request_mismatches": request_diagnostics.get("request_usage_mismatches", []),
+                "missing_identities": request_diagnostics.get("request_usage_identity_gaps", []),
+                "request_bindings": request_diagnostics.get("request_usage_bindings", {}),
+                "reason": (
+                    request_diagnostics["source_error"] if request_diagnostics.get("source_error")
+                    else "contract_inconsistent" if any(
+                        row.get("contract_diagnostics")
+                        for row in request_diagnostics.get("request_usage_mismatches", [])
+                    )
+                    else "request_mismatch" if (
+                        request_diagnostics.get("request_usage_mismatches")
+                        and not request_diagnostics.get("request_usage_bindings")
+                    )
+                    else "missing_identity" if request_diagnostics.get("request_usage_identity_gaps")
+                    else "subject_or_request_mismatch" if not matched
+                    else "missing_capability" if expected_capabilities - observed_capabilities
+                    else "missing_output" if not references else "matched"
+                ),
                 "observed_capabilities": sorted(observed_capabilities),
                 "missing_capabilities": sorted(expected_capabilities - observed_capabilities),
                 "subject_matched_tool_use_ids": sorted(outcome.tool_use_id for outcome, _caps in matched),
@@ -21644,6 +21829,7 @@ tools and durable evidence before relying on it."""
                 unknown_producer = any(not capabilities for _outcome, capabilities in matched)
                 if not unknown_producer or requirement.capabilities:
                     continue
+            diagnostics[requirement.id]["reason"] = "matched"
             resolved[requirement.id] = references
             details[requirement.id] = {
                 "artifact_refs": references,
@@ -21690,6 +21876,20 @@ tools and durable evidence before relying on it."""
                     },
                 },
             )
+        current_task = next((item for item in self.state.list_tasks() if item.task_uid == task.task_uid), task)
+        all_diagnostics = {**current_task.recovery_context.get("execution_requirement_diagnostics", {}), **diagnostics}
+        unresolved = [row for row in all_diagnostics.values() if row["reason"] != "matched"]
+        mismatches = [item for row in unresolved for item in row["request_mismatches"]]
+        gaps = sorted({identity for row in unresolved for identity in row["missing_identities"]})
+        self.state.patch_task(task.task_uid, recovery_context_updates={
+            "execution_requirement_diagnostics": all_diagnostics,
+            "request_usage_mismatches": mismatches,
+            "request_usage_identity_gaps": gaps,
+            "request_usage_bindings": {
+                key: value for row in all_diagnostics.values() for key, value in row["request_bindings"].items()
+            },
+            "execution_coverage_gaps": {"missing_identities": gaps, "unmatched_requests": mismatches},
+        })
         self._emit_controller_execution_evidence(task, criterion, resolved, details, expected_capabilities, diagnostics)
         return resolved
 
@@ -21792,14 +21992,14 @@ tools and durable evidence before relying on it."""
         """
 
         procedure = task.acceptance.basis.procedure
-        if procedure is None:
-            return []
         references = []
         matching_outcomes = []
         if requirement is not None and matched_outcomes is None:
             candidates = [(outcome, self._outcome_execution_capabilities(outcome)) for outcome in tool_outcomes
                           if outcome.success and outcome.tool_name not in _NON_EXECUTION_RECEIPT_TOOLS]
-            matched, _linked = self._execution_subject_matches(plan, task, requirement.subject_ref, candidates)
+            matched, _linked = self._execution_subject_matches(
+                plan, task, requirement.subject_ref, candidates, item_ids=requirement.item_ids,
+            )
             matched_outcomes = [outcome for outcome, _caps in matched]
         for outcome in tool_outcomes:
             if not outcome.success or outcome.tool_name in _NON_EXECUTION_RECEIPT_TOOLS:
@@ -21810,7 +22010,7 @@ tools and durable evidence before relying on it."""
             for reference in self._artifact_refs_from_tool_outcomes([outcome]):
                 if not self._execution_artifact_is_current_operation(reference):
                     continue
-                if procedure.output_kind == "inventory_manifest":
+                if procedure is not None and procedure.output_kind == "inventory_manifest":
                     try:
                         self._load_controller_inventory_manifest(plan, reference)
                     except ValueError:
@@ -21840,6 +22040,114 @@ tools and durable evidence before relying on it."""
                     references.append(reference)
         return references
 
+    @staticmethod
+    def _missing_recovery_capabilities(task: Task, tools: list[Any]) -> list[str]:
+        """Reject only demonstrably absent providers; runtime additions remain eligible."""
+        diagnostics = task.recovery_context.get("execution_requirement_diagnostics", {})
+        required = (
+            {capability for row in diagnostics.values() if row["reason"] != "matched"
+             for capability in row["missing_capabilities"]}
+            if diagnostics else
+            {capability for criterion in task.acceptance.criteria
+             for requirement in criterion.execution_requirements for capability in requirement.capabilities}
+        )
+        names = {get_tool_name(tool) for tool in tools}
+        # Unknown providers may expose capabilities at runtime, including through MCP.
+        passive = {"editor", "file_editor", "read_artifact", "search_artifact", "get_inventory_item"}
+        if names - set(_TOOL_EXECUTION_CAPABILITIES) - passive:
+            return []
+        available = set().union(*(_TOOL_EXECUTION_CAPABILITIES.get(name, frozenset()) for name in names - passive))
+        return sorted(required - available)
+
+    def _schedule_request_contract_repair(self, task: Task) -> Task | None:
+        """Schedule bounded source investigation without changing frozen acceptance."""
+        context = task.recovery_context
+        if context.get("request_contract_repair_of"):
+            return None
+        diagnostics = [row for row in context.get("request_usage_mismatches", [])
+                       if row.get("contract_diagnostics")]
+        if not diagnostics:
+            return None
+        key = hashlib.sha256(f"{task.task_uid}|{task.acceptance.manifest_hash}".encode()).hexdigest()
+        existing = next((candidate for candidate in self.state.list_tasks()
+                         if candidate.recovery_context.get("request_contract_repair_key") == key), None)
+        if existing is not None:
+            return existing
+        repair = Task(
+            task_uid=str(uuid.uuid4()), title="Resolve inconsistent request source declarations",
+            objective=(
+                "Inspect the assigned frozen source declarations and scoped client usages. Preserve authoritative "
+                "manifest declarations exactly. Produce a source-backed inventory manifest with separately evidenced "
+                "request usages, or record the unresolved contract gap. Do not guess parameter locations or rewrite "
+                "the parent snapshot. Any replacement assessment must reference a newly validated snapshot."
+            ),
+            acceptance=AcceptanceContract(mode="outcome", basis=AcceptanceBasis(
+                kind="procedure", description="Bounded investigation of inconsistent request declarations",
+                source_refs=task.acceptance.basis.source_refs,
+                procedure=DiscoveryProcedure(methods=("analyze",), limits={"max_items": len(diagnostics)},
+                                             stop_condition="first_limit_reached", gap_policy="record_unassessed",
+                                             output_kind="inventory_manifest"),
+            ), criteria=(AcceptanceCriterion(
+                id="resolved-request-contract", description=(
+                    "Retain a source-backed inventory manifest or explicit unresolved contract gaps. "
+                    "Do not claim the parent assessment is complete."
+                ), evidence_requirements=(EvidenceRequirement(kind="inventory_manifest"),),
+            ),)), phase=task.phase, status="pending", target_scope=task.target_scope,
+            target_ids=list(task.target_ids), recovery_context={
+                "request_contract_repair_of": task.task_uid, "request_contract_repair_key": key,
+                "request_contract_diagnostics": diagnostics,
+                "authentication_requirement": {"comparison": "none", "roles": []},
+            },
+        )
+        return self.state.store_task(repair)
+
+    def _complete_request_contract_repair(self, repair: Task) -> Task | None:
+        """Bind an assessment successor only to a validated, unambiguous new inventory."""
+        parent_uid = repair.recovery_context.get("request_contract_repair_of")
+        if not parent_uid or repair.status != "done":
+            return None
+        tasks = self.state.list_tasks()
+        existing = next((task for task in tasks if task.recovery_context.get("request_contract_repair_result")
+                         == repair.task_uid), None)
+        if existing:
+            return existing
+        parent = next((task for task in tasks if task.task_uid == parent_uid), None)
+        if parent is None or parent.acceptance.basis.kind != "snapshot":
+            return None
+        from modules.operation_plugins.web.request_usage import repaired_usage_items
+
+        sources = [*repair.evidence, *(ref for result in self.state.list_task_acceptance_results(repair.task_uid)
+                                      for ref in result.evidence_refs)]
+        try:
+            original, _ = _load_inventory_manifest(parent.acceptance.basis.source_refs[0])
+        except (OSError, TypeError, ValueError):
+            return None
+        for reference in dict.fromkeys(sources):
+            if not reference.startswith(("artifact:", "artifact_id:")):
+                continue
+            try:
+                manifest, digest = _load_inventory_manifest(reference)
+            except (OSError, TypeError, ValueError):
+                continue
+            mapping = repaired_usage_items(original, manifest, parent.acceptance.basis.item_ids)
+            if not mapping or digest == parent.acceptance.basis.snapshot_hash:
+                continue
+            criteria = tuple(replace(criterion, execution_requirements=tuple(
+                replace(requirement, item_ids=tuple(mapping[item] for item in requirement.item_ids))
+                for requirement in criterion.execution_requirements
+            )) for criterion in parent.acceptance.criteria)
+            successor = replace(parent, task_uid=str(uuid.uuid4()), status="pending", status_reason=None,
+                                evidence=[], created_at=None, updated_at=None, auth_context={},
+                                replacement_of=parent.task_uid,
+                                supersedes_criteria=[criterion.id for criterion in criteria],
+                                acceptance=replace(parent.acceptance, frozen_at="", manifest_hash="", criteria=criteria,
+                                                   basis=replace(parent.acceptance.basis, source_refs=(reference,),
+                                                                 snapshot_hash=digest, item_ids=tuple(mapping.values()))),
+                                recovery_context={**self._replacement_assignment_context(parent),
+                                                  "request_contract_repair_result": repair.task_uid})
+            return self.state.store_task(successor)
+        return None
+
     def _execution_recovery_tools(
         self,
         plan: OperationPlan,
@@ -21867,7 +22175,11 @@ tools and durable evidence before relying on it."""
         procedure = task.acceptance.basis.procedure
         expected_capabilities = set(
             canonical_procedure_methods(
-                procedure.methods if procedure is not None else ("analyze",),
+                procedure.methods if procedure is not None else tuple(
+                    capability for criterion in task.acceptance.criteria
+                    for requirement in criterion.execution_requirements
+                    for capability in requirement.capabilities
+                ) or ("analyze",),
                 self._task_execution_targets(plan, task),
             )
         )
@@ -21878,8 +22190,7 @@ tools and durable evidence before relying on it."""
                 allowed.append(tool)
                 continue
             if (
-                tool_name == "shell"
-                or tool_name in _NON_EVIDENCE_RECOVERY_TOOLS
+                tool_name in _NON_EVIDENCE_RECOVERY_TOOLS
                 or tool_name in _NON_EXECUTION_RECEIPT_TOOLS
             ):
                 continue
@@ -21972,6 +22283,11 @@ tools and durable evidence before relying on it."""
     ) -> None:
         """Emit structured proof-resolution telemetry to the log and current task trace."""
 
+        # Exact bindings remain sensitive internal state, never log or trace payloads.
+        diagnostics = {
+            key: {field: value for field, value in row.items() if field != "request_bindings"}
+            for key, row in (diagnostics or {}).items()
+        }
         required_ids = {requirement.id for requirement in criterion.execution_requirements}
         outcome = "matched" if required_ids.issubset(resolved) else "unresolved"
         event = {

@@ -49,3 +49,26 @@ def test_capture_failure_removes_staging_file(tmp_path, monkeypatch):
             response={},
         )
     assert list((Path(tmp_path) / "artifacts/http_captures").iterdir()) == []
+
+
+@pytest.mark.parametrize("mode,credential", [("invalid", ""), ("anonymous", "id"), ("authenticated", "")])
+def test_capture_rejects_inconsistent_identity(tmp_path, mode, credential):
+    with pytest.raises(ValueError):
+        capture_http_exchange(
+            str(tmp_path), task_uid="task", credential_id=credential, method="GET",
+            url="https://target.test", headers={}, body=None, response={}, authentication_mode=mode,
+        )
+    assert not (tmp_path / "artifacts").exists()
+
+
+@pytest.mark.parametrize("url,headers,expected", [
+    ("https://target.test/path?q=value", {"Accept": "application/json"}, "anonymous"),
+    ("https://target.test/path?api_key=value", {}, "unknown"),
+    ("https://user:pass@target.test", {}, "unknown"),
+    ("https://target.test", {"Cookie": "value"}, "unknown"),
+    ("https://target.test", {"X-Api-Key": "value"}, "unknown"),
+])
+def test_raw_request_identity_is_conservative(url, headers, expected):
+    from modules.tools.http_evidence_capture import raw_request_authentication_mode
+
+    assert raw_request_authentication_mode(url, headers) == expected

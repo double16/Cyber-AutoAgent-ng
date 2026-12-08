@@ -445,3 +445,16 @@ def test_prompt_budget_allocates_generation_without_rewriting_inputs(monkeypatch
     request.assert_called_once_with(agent.model, 40)
     allocate.assert_called_once_with("request")
     set_tokens.assert_called_once_with(agent.model, 20)
+
+
+def test_role_trace_attributes_follow_scoped_operation_without_leaking():
+    from modules.techniques.events import TechniqueEvents
+
+    runner = roles.TechniqueRoleRunner("ollama", "fixture", trace_attributes={"custom": "value"})
+    assert runner._trace_attributes("judge") == {"custom": "value", "agent.role": "judge"}
+    with TechniqueEvents().scope(operation_id="operation", task_uid="task"):
+        attributes = runner._trace_attributes("judge")
+        assert attributes["langfuse.session.id"] == "operation"
+        assert attributes["session.id"] == "operation"
+        assert attributes["cyber.task.uid"] == "task"
+    assert "session.id" not in runner._trace_attributes("judge")

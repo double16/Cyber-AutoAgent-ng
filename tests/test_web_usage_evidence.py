@@ -1,5 +1,6 @@
 """Request identity establishes execution only; semantic support remains separate."""
 
+import json
 from copy import deepcopy
 
 import pytest
@@ -48,6 +49,8 @@ def test_request_must_match_origin_and_path(url):
 @pytest.mark.parametrize("placeholder", ["{id}", "__CLIENT_DYNAMIC__"])
 def test_dynamic_path_needs_concrete_value(placeholder):
     usage = request_usage("GET", BASE + "/users/" + placeholder)
+    if placeholder == "{id}":
+        usage["parameters"] = [{"name": "id", "location": "path", "value": symbolic("id")}]
     assert request_bindings(usage, {"method": "GET", "url": BASE + "/users/7"}) == {"path:2": "7"}
     for tail in [placeholder, ""]:
         assert request_bindings(usage, {"method": "GET", "url": BASE + "/users/" + tail}) is None
@@ -107,7 +110,8 @@ def test_read_capture_document_uses_standard_resolver(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("method,accepted", [("GET", False), ("PUT", True)])
-def test_controller_receipts_require_assigned_request(monkeypatch, method, accepted):
+@pytest.mark.parametrize("evidence_refs", [set(), {"artifact:z.json", "artifact:a.json"}])
+def test_controller_receipts_require_assigned_request(monkeypatch, method, accepted, evidence_refs):
     from types import SimpleNamespace
     from unittest.mock import Mock
 
@@ -131,11 +135,19 @@ def test_controller_receipts_require_assigned_request(monkeypatch, method, accep
     manifest = {"items": [{"id": "endpoint", "attributes": {"request_usage": usage}}]}
     monkeypatch.setattr(workflow, "_load_inventory_manifest", lambda _: (manifest, "hash"))
     controller._execution_input = lambda _: {"method": method, "url": BASE + "/file?path=x", "body": "marker"}
-    controller._execution_output_refs = lambda _: set()
+    controller._execution_output_refs = lambda _: evidence_refs
+    monkeypatch.setattr("modules.operation_plugins.web.usage_evidence.read_capture_document", lambda _: {})
     candidate = (SimpleNamespace(tool_use_id="tool"), frozenset({"request"}))
     assert controller._usage_execution_candidates(task, [candidate]) == ([candidate] if accepted else [])
-    stored = controller.state.patch_task.call_args.kwargs["recovery_context_updates"]["request_usage_bindings"]
+    updates = controller.state.patch_task.call_args.kwargs["recovery_context_updates"]
+    stored = updates["request_usage_bindings"]
     assert bool(stored) == accepted
+    # Exercise the durable state boundary even when the state implementation is mocked.
+    assert json.loads(json.dumps(updates)) == updates
+    mismatches = updates["execution_coverage_gaps"]["unmatched_requests"]
+    assert mismatches == updates["request_usage_mismatches"]
+    if not accepted:
+        assert mismatches[0]["evidence_refs"] == sorted(evidence_refs)
 
 
 def test_comparison_assessment_downgrades_unsuccessful_intended_behavior(monkeypatch):
@@ -461,3 +473,105 @@ def test_policy_source_catalog_is_controller_provenanced(monkeypatch, mode):
     refs = controller._comparison_policy_source_refs(SimpleNamespace(task_uid="task"), [
         SimpleNamespace(success=mode != "failed")])
     assert refs == (["artifact:source.json"] if mode == "capture" else [])
+
+
+def test_missing_request_inputs_reports_required_inputs_without_values():
+    from modules.operation_plugins.web.usage_evidence import missing_request_inputs
+
+    usage = {"method": "GET", "url": "http://example.test",
+             "headers": [{"name": "X-Product", "location": "header"}],
+             "parameters": [{"name": "optional", "required": False}],
+             "body": {"state": "symbolic"}}
+    assert missing_request_inputs(usage, {}) == ["method", "url", "header:X-Product", "body"]
+    request = {"method": "GET", "url": "http://example.test", "headers": {"x-product": "fixture"}, "body": "x"}
+    assert missing_request_inputs(usage, request) == []
+
+
+@pytest.mark.parametrize("actual_request,expected", [
+    ({"method": "POST", "url": "http://example.test"}, ["method", "header:X-Product"]),
+    ({"method": "GET", "url": "http://example.test", "headers": {"X-Product": "wrong"}}, ["header:X-Product"]),
+    ({"method": "GET", "url": "http://other.test", "headers": {"X-Product": "fixture"}}, ["url"]),
+])
+def test_request_input_diagnostics_do_not_relax_matching(actual_request, expected):
+    from modules.operation_plugins.web.usage_evidence import missing_request_inputs, request_bindings
+
+    usage = {"method": "GET", "url": "http://example.test", "headers": [
+        {"location": "header", "name": "X-Product", "value": {"state": "literal", "value": "fixture"}}
+    ]}
+    assert missing_request_inputs(usage, actual_request) == expected
+    assert request_bindings(usage, actual_request) is None
+
+
+@pytest.mark.parametrize("body,actual,expected", [
+    ({"state": "absent"}, "unexpected", ["input_shape_or_value"]),
+    ({"state": "literal", "value": "expected"}, "wrong", ["input_shape_or_value"]),
+    ({"state": "symbolic"}, None, ["body"]),
+])
+def test_request_body_diagnostics_preserve_uncertain_mismatch(body, actual, expected):
+    from modules.operation_plugins.web.usage_evidence import missing_request_inputs
+
+    usage = {"method": "POST", "url": "http://example.test", "body": body}
+    assert missing_request_inputs(usage, {"method": "POST", "url": usage["url"], "body": actual}) == expected
+
+
+def test_optional_and_path_inputs_do_not_become_missing_query_fields():
+    from modules.operation_plugins.web.usage_evidence import missing_request_inputs
+
+    usage = {"method": "GET", "url": "http://example.test", "parameters": [
+        {"location": "path", "name": "id"}, {"name": "optional", "required": False}
+    ]}
+    assert missing_request_inputs(usage, {"method": "POST", "url": usage["url"]}) == ["method"]
+
+
+@pytest.mark.parametrize("capture_task,capture_call", [("other-task", "call"), ("task", "other-call"), ("task", "call")])
+def test_request_capture_must_belong_to_task_and_invocation(monkeypatch, capture_task, capture_call):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from modules.agents import multi_agent_workflow as workflow
+
+    controller = object.__new__(workflow.MultiAgentWorkflowController)
+    controller.runtime = SimpleNamespace(config=SimpleNamespace(module="web"))
+    controller.state = SimpleNamespace(patch_task=Mock())
+    usage = request_usage("GET", BASE + "/file")
+    task = SimpleNamespace(task_uid="task", auth_context={}, acceptance=SimpleNamespace(basis=SimpleNamespace(
+        kind="snapshot", source_refs=["artifact:inventory.json"], item_ids=["item"], snapshot_hash="frozen",
+    )))
+    monkeypatch.setattr(workflow, "_load_inventory_manifest", lambda _: (
+        {"items": [{"id": "item", "attributes": {"request_usage": usage}}]}, "frozen",
+    ))
+    controller._execution_input = lambda _: {"method": "GET", "url": BASE + "/file"}
+    controller._execution_output_refs = lambda _: {"artifact:capture.json"}
+    monkeypatch.setattr("modules.operation_plugins.web.usage_evidence.read_capture_document", lambda _: {
+        "task_uid": capture_task, "tool_use_id": capture_call,
+        "request": {"method": "GET", "url": BASE + "/file"},
+        "authentication_context": {"mode": "anonymous"},
+    })
+    candidate = (SimpleNamespace(tool_name="http_request", tool_use_id="call"), frozenset({"request"}))
+    sink = {}
+    result = controller._usage_execution_candidates(task, [candidate], item_ids=["item"], diagnostic_sink=sink)
+    assert bool(result) == (capture_task == "task" and capture_call == "call")
+    controller.state.patch_task.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["unreadable", "changed"])
+def test_frozen_source_failure_has_controller_diagnostic(monkeypatch, failure):
+    from types import SimpleNamespace
+
+    from modules.agents import multi_agent_workflow as workflow
+
+    controller = object.__new__(workflow.MultiAgentWorkflowController)
+    controller.runtime = SimpleNamespace(config=SimpleNamespace(module="web"))
+    task = SimpleNamespace(acceptance=SimpleNamespace(basis=SimpleNamespace(
+        kind="snapshot", source_refs=["artifact:inventory.json"], snapshot_hash="frozen",
+    )))
+
+    def load(_):
+        if failure == "unreadable":
+            raise OSError("missing")
+        return {}, "different"
+
+    monkeypatch.setattr(workflow, "_load_inventory_manifest", load)
+    sink = {}
+    assert controller._usage_execution_candidates(task, [], diagnostic_sink=sink) == []
+    assert sink["source_error"] == ("frozen_source_unavailable" if failure == "unreadable" else "frozen_snapshot_mismatch")

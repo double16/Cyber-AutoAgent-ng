@@ -6,6 +6,27 @@ from modules.operation_plugins.web.request_usage import controller_usage_input
 from modules.tools.http_request_usages import literal, request_usage
 
 
+@pytest.mark.parametrize("encoded", [False, True])
+def test_conflicting_contract_preserves_source(encoded):
+    from copy import deepcopy
+
+    from modules.operation_plugins.web.request_usage import request_contract_diagnostics
+
+    path = "%7Bemail%7D" if encoded else "{email}"
+    usage = request_usage("GET", f"https://target.test/users/{path}", parameters=[
+        {"name": "email", "location": "query", "value": literal("a@example.test")},
+    ])
+    original = deepcopy(usage)
+    assert request_contract_diagnostics(usage) == [
+        {"reason": "undeclared_path_placeholder", "input_name": "email"},
+    ]
+    with pytest.raises(ValueError, match="Inconsistent"):
+        controller_usage_input({"request_usage": usage})
+    assert usage == original
+    usage["parameters"][0]["location"] = "path"
+    assert request_contract_diagnostics(usage) == []
+
+
 def test_resolved_query_and_legacy_empty_inputs():
     usage = request_usage("GET", "https://target.test/api/file?path=a&type=text%2Fplain")
     assert controller_usage_input({"request_usage": usage}) == (
@@ -20,6 +41,23 @@ def test_resolved_query_and_legacy_empty_inputs():
         controller_usage_input({"request_usage": usage})
 
 
+def test_baseline_scope_is_typed_and_module_owned():
+    from modules.operation_plugins.web.request_usage import baseline_prompt_scope
+
+    assert baseline_prompt_scope({}) is None
+    assert baseline_prompt_scope({"phase_task_contract": {
+        "module": "network", "workstream": "unauthenticated_baseline",
+    }}) is None
+    assert baseline_prompt_scope({"phase_task_contract": {
+        "module": "web", "workstream": "authorization_comparison",
+    }}) is None
+    scope = baseline_prompt_scope({"phase_task_contract": {
+        "module": "web", "workstream": "unauthenticated_baseline",
+    }})
+    assert "separate workstreams" in scope
+    assert "contract conflicts" in scope
+
+
 def test_headers_and_bodies_go_to_executor_instead_of_being_dropped():
     for usage in [
         request_usage(
@@ -31,6 +69,59 @@ def test_headers_and_bodies_go_to_executor_instead_of_being_dropped():
     ]:
         with pytest.raises(ValueError, match="adapter"):
             controller_usage_input({"request_usage": usage})
+
+
+def test_baseline_prompt_view_preserves_frozen_data():
+    from copy import deepcopy
+    from types import SimpleNamespace
+
+    from modules.agents.multi_agent_workflow import MultiAgentWorkflowController
+
+    context = {"phase_task_contract": {"module": "web", "workstream": "unauthenticated_baseline"}}
+    original = {"objective": "Authenticate all roles", "acceptance": {
+        "criteria": [{"id": "criterion", "description": "Compare accounts", "execution_requirements": []}],
+    }, "recovery_context": context}
+    task = SimpleNamespace(recovery_context=context, to_dict=lambda: deepcopy(original))
+    rendered = MultiAgentWorkflowController._pre_auth_task_prompt_data(task)
+    assert "Authenticate all roles" not in rendered["objective"]
+    assert rendered["acceptance"]["criteria"][0]["description"] == rendered["objective"]
+    assert original["acceptance"]["criteria"][0]["description"] == "Compare accounts"
+
+
+def test_controller_group_checks_parameter_requirements():
+    from modules.agents.multi_agent_workflow import MultiAgentWorkflowController
+
+    manifest = {"items": [
+        {"id": "endpoint", "kind": "endpoint", "value": "https://target.test/", "attributes": {
+            "interaction": {"operations": ["GET"]},
+        }},
+        {"id": "parameter", "kind": "parameter", "attributes": {
+            "endpoint_id": "endpoint", "interaction": {"inputs": [{"name": "q", "location": "query"}]},
+        }},
+    ]}
+    assert MultiAgentWorkflowController._controller_baseline_input(manifest, ["endpoint"]) == (
+        "https://target.test/", ["GET"],
+    )
+    with pytest.raises(ValueError, match="Legacy"):
+        MultiAgentWorkflowController._controller_baseline_input(manifest, ["endpoint", "parameter"])
+
+
+def test_repaired_inventory_requires_unique_source_backed_mapping():
+    from copy import deepcopy
+
+    from modules.operation_plugins.web.request_usage import repaired_usage_items
+
+    item = {"id": "old", "target_id": "target", "attributes": {"endpoint_group": "group"}}
+    original = {"items": [item]}
+    new = {"id": "new", "target_id": "target", "attributes": {
+        "endpoint_group": "group", "request_usage": request_usage("GET", "https://target.test/users"),
+        "usage_evidence": [{"kind": "client_source"}],
+    }}
+    assert repaired_usage_items(original, {"items": [new]}, ("old",)) == {"old": "new"}
+    assert repaired_usage_items(original, {"items": []}, ("old",)) == {}
+    assert repaired_usage_items(original, {"items": [new, deepcopy(new)]}, ("old",)) == {}
+    new["attributes"]["usage_evidence"] = []
+    assert repaired_usage_items(original, {"items": [new]}, ("old",)) == {}
 
 
 def test_usage_grouping_is_independent_of_endpoint_path():

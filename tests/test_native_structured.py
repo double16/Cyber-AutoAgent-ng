@@ -363,3 +363,55 @@ def test_failed_finalization_retains_deferred_context_for_bounded_correction():
     assert "Exact critic decision and referenced findings" in repaired
     assert "boundary remains conditional" in repaired
     assert "Exact critic decision" not in str(model.calls[0])
+
+
+@pytest.mark.parametrize("target", ["https://target.test/api", "tcp://target.test:22", "/src/app.py"])
+def test_explicit_investigation_prompt_withholds_decision_contract(target):
+    model = Provider()
+    agent = Agent(model=model, callback_handler=None, system_prompt="Return final JSON only")
+    result = invoke_structured(
+        agent, "FINAL_DECISION_CONTRACT", Answer, investigate=True,
+        investigation_prompt=f"Inspect {target}; retain evidence notes",
+        investigation_system_prompt="Inspect evidence and return notes only",
+    )
+    assert result.structured_output.values == [1, 2]
+    assert "FINAL_DECISION_CONTRACT" not in str(model.calls[0])
+    assert "Return final JSON only" not in model.calls[0][3]
+    assert "FINAL_DECISION_CONTRACT" in str(model.calls[-1])
+    assert target in str(model.calls[-1])
+
+
+def test_structured_review_prompt_keeps_decision_only_input_separate():
+    from modules.agents.native_structured import StructuredReviewPrompt
+
+    prompt = StructuredReviewPrompt("COMPATIBILITY_FULL", "INSPECTION_CONTEXT", decision_contract="DECISION_ONLY")
+    assert str(prompt) == "COMPATIBILITY_FULL"
+    assert prompt.investigation == "INSPECTION_CONTEXT"
+    assert prompt.decision_contract == "DECISION_ONLY"
+    assert StructuredReviewPrompt("FINAL", "NOTES").decision_contract == "FINAL"
+
+
+def test_truncated_finalization_tail_never_becomes_retained_evidence():
+    from strands.tools.registry import ToolRegistry
+
+    class PartialAgent:
+        def __init__(self):
+            self.model = Provider()
+            self.messages = []
+            self.tool_registry = ToolRegistry()
+            self.system_prompt = "Review"
+            self.calls = 0
+
+        def __call__(self, prompt, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                self.messages.append({"role": "assistant", "content": [{"text": "COMPLETE_INSPECTION_NOTES"}]})
+                return SimpleNamespace(stop_reason="end_turn")
+            self.messages.append({"role": "assistant", "content": [{"text": "TRUNCATED_FINAL_DECISION"}]})
+            raise MaxTokensReachedException("length")
+
+    with pytest.raises(MaxTokensReachedException) as caught:
+        invoke_structured(PartialAgent(), "Review task", Answer, investigate=True)
+    retained = retained_finalization_prompt("Review task", caught.value)
+    assert "COMPLETE_INSPECTION_NOTES" in retained
+    assert "TRUNCATED_FINAL_DECISION" not in retained

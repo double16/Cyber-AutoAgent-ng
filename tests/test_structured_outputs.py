@@ -308,3 +308,64 @@ def test_plan_decoder_requires_criteria_without_breaking_legacy_input():
     assert "criteria" in schema["required"]
     assert PlanPhaseOutput(id=1, title="Map scope", produces_hypotheses=False).criteria == ""
     assert set(PlanOutput.model_json_schema()["required"]) == set(PlanOutput.model_json_schema()["properties"])
+
+
+def test_comparison_citation_registry_is_task_bound():
+    from modules.agents.structured_outputs import ComparisonCitationRegistry
+
+    registry = ComparisonCitationRegistry("operation", "task", ["artifact:a", "artifact:b"])
+    key = registry.entries[0][0]
+    payload = {"comparison_assessment": {"operation_evidence_refs": [key, key]}}
+    assert registry.resolve(payload)["comparison_assessment"]["operation_evidence_refs"] == ["artifact:a"]
+    foreign = ComparisonCitationRegistry("operation", "other", ["artifact:a", "artifact:b"])
+    with pytest.raises(ValueError):
+        foreign.resolve(payload)
+    empty = ComparisonCitationRegistry("operation", "task", [])
+    with pytest.raises(ValueError):
+        empty.resolve(payload)
+    assert "enum" in str(registry.output_model.model_json_schema())
+
+
+def test_citation_wire_schema_and_canonical_resolution():
+    from dataclasses import FrozenInstanceError
+
+    from modules.agents.structured_outputs import ComparisonCitationRegistry, ComparisonTaskDecisionOutput
+
+    registry = ComparisonCitationRegistry("op", "task", ["artifact:b", "artifact:a"])
+    assert registry.entries == ComparisonCitationRegistry("op", "task", ["artifact:a", "artifact:b"]).entries
+    with pytest.raises(FrozenInstanceError):
+        registry.entries = ()
+    key = registry.entries[0][0]
+    payload = {"status": "done", "comparison_assessment": {
+        "outcome": "supported", "reason": "Observed behavior, not policy authority",
+        "operation_support": {"status": "established", "basis": "observed_intended_behavior", "evidence_refs": [key]},
+        "operation_evidence_refs": [key], "comparison_evidence_refs": [key],
+    }}
+    wire = registry.output_model.model_validate(payload).model_dump()
+    canonical = ComparisonTaskDecisionOutput.model_validate(registry.resolve(wire))
+    assert canonical.comparison_assessment.operation_evidence_refs == ["artifact:a"]
+    for bad in ["ev:invented:E1", "memory:abc", "artifact:a", None]:
+        payload["comparison_assessment"]["operation_evidence_refs"] = [bad]
+        with pytest.raises(ValueError):
+            registry.output_model.model_validate(payload)
+        with pytest.raises(ValueError):
+            registry.resolve(payload)
+    payload["comparison_assessment"]["operation_evidence_refs"] = [key] * 3
+    with pytest.raises(ValueError):
+        registry.output_model.model_validate(payload)
+    empty = ComparisonCitationRegistry("op", "task", [])
+    assert empty.resolve({"comparison_assessment": {"operation_evidence_refs": []}})
+
+
+def test_citation_registry_binds_snapshot_and_evidence_set():
+    from modules.agents.structured_outputs import ComparisonCitationRegistry
+
+    original = ComparisonCitationRegistry("op", "task", ["artifact:a"], "snapshot1")
+    payload = {"comparison_assessment": {"operation_evidence_refs": [original.entries[0][0]]}}
+    for registry in (
+        ComparisonCitationRegistry("other", "task", ["artifact:a"], "snapshot1"),
+        ComparisonCitationRegistry("op", "task", ["artifact:a"], "snapshot2"),
+        ComparisonCitationRegistry("op", "task", ["artifact:a", "artifact:b"], "snapshot1"),
+    ):
+        with pytest.raises(ValueError):
+            registry.resolve(payload)

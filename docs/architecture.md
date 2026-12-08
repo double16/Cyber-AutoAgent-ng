@@ -1912,3 +1912,71 @@ and cross-task captures do not qualify. The source flag in the evaluator's citat
 provenance only; the evaluator must still establish an explicit applicable policy. Unsupported
 policy claims become inconclusive without another model call. This deliberately leaves a gap
 when policy exists only in an unprovenanced document.
+
+
+### Bounded evaluator citations and structured finalization
+
+Comparison evaluators receive a controller-owned evidence registry with short IDs such as
+`ev:<registry-digest>:E1`. The registry binds the operation, task, frozen acceptance manifest and
+sorted authorized artifact references. It stays unchanged during bounded retries. Its exact mapping
+and binding are retained in task recovery context for internal diagnosis. Persisted comparison
+assessments contain canonical artifact paths, not model aliases.
+
+The model-facing schema enumerates exact IDs and bounds each citation array by registry size.
+Python independently rejects unknown, foreign or stale IDs, resolves valid IDs, and removes duplicates
+before canonical validation. Citation membership establishes source availability only. Relevance,
+intended-operation support and independent policy authority remain separate semantic requirements.
+Memory references may support general review reasoning but are not comparison artifact citations.
+
+For ordinary task evaluators, investigation receives evidence context and a notes-only contract;
+decision instructions are supplied during tool-free finalization. Each stage uses live prompt fitting.
+Finalization retries retain successful inspected evidence without repeating investigation. Full worker
+technique playbooks are not automatically delivered to evaluators. Web evaluation uses module-owned
+review policy; modules without one retain their existing policy constraints.
+
+Native output-limit diagnostics classify the actual failed provider output separately from reasoning.
+An unfinished JSON array with repeated complete strings is output repetition, not reasoning exhaustion.
+The existing bounded retry requests a minimal selection from the same registry; it does not increase
+the output allowance for repetition or publish truncated decisions. Sensitive internal diagnostics
+retain bounded excerpts; logs and trace exports retain their existing secret-redaction boundary.
+
+Technique agents inherit operation and task correlation from the active technique event scope.
+Standalone calls have no operation session unless explicitly supplied. Native output repetition
+recovery retains inspected evidence and retries once without increasing its generation allowance.
+
+Execution recovery takes precedence over missing-output repair. Recovery retains the frozen workstream
+and authentication requirement, and web-owned matching records missing input fields and identity gaps
+in task recovery context with observed artifact references. These diagnostics do not establish semantic
+support or satisfy execution requirements. Authorized request providers remain available during repair.
+
+Web baseline ownership checks every assigned item before issuing a request. Legacy parameter records
+with unresolved inputs require executor resolution rather than a bare controller request. Path placeholders
+without declared path parameters are contract inconsistencies, including when the same name is declared
+in the query. Source declarations and frozen snapshots remain unchanged. Request matching rejects those
+inconsistencies; repair diagnostics retain them separately from authorization conclusions.
+Builder and critic task views render the typed anonymous baseline scope without changing stored acceptance.
+Execution repair records absent capabilities and stops when no supplied provider can execute them;
+unknown runtime providers remain eligible for discovery. Failed requests with contradictory source
+declarations schedule one bounded, deduplicated inventory investigation per parent contract. Investigation
+does not supersede the assessment. After successful investigation, a successor assessment is created only
+when every parent item maps uniquely to a source-backed usage in a newly validated snapshot. Ambiguous,
+unchanged, or still inconsistent inventories leave the original coverage gap unresolved. Successors retain
+replacement lineage while clearing prior receipts, evidence, and authenticated contexts.
+
+Snapshot execution receipts do not require a discovery procedure. Explicit execution requirements
+continue to require matched task-local execution and durable current-operation output. Controller
+requirement diagnostics are persisted for bounded execution repair.
+
+For active operation tasks, raw `http_request` results include `capture_ref` pointing to an atomic
+request/response artifact. Captures bind the task and tool invocation, including HTTP error responses.
+Transport failures produce no completed exchange. Raw requests carrying recognizable authentication
+material have unknown identity; credential-backed authenticated requests retain their validated identity.
+If capture storage fails, the response remains available with `capture_error` so repair can preserve it
+without repeating the request.
+
+The controller records `execution_requirement_diagnostics` per requirement, including assigned item IDs,
+matched invocations, missing capabilities, output availability, and request/identity mismatches. Repair
+prompts render only unresolved rows from that resolution pass. Matching does not run again during prompt
+rendering, and mismatches from multiple requirements remain available together. Completed execution with
+missing output requires output repair; unavailable inputs, identities, or providers remain coverage gaps.
+These diagnostics establish provenance and availability, while semantic acceptance is assessed separately.

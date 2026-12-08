@@ -120,12 +120,25 @@ class RoleTurnLimit(HookProvider):
 
 class TechniqueRoleRunner:
     def __init__(self, provider: str, model_id: str, callback_factory=None, hooks: list | None = None,
-                 *, diagnostics=None) -> None:
+                 *, diagnostics=None, trace_attributes: dict | None = None) -> None:
         self.provider = provider
         self.model_id = model_id
         self.callback_factory = callback_factory
         self.hooks = hooks or []
         self.diagnostics = diagnostics
+        self.trace_attributes = dict(trace_attributes or {})
+
+    def _trace_attributes(self, role: str) -> dict:
+        from modules.techniques.events import TechniqueEvents
+
+        context = TechniqueEvents.current_context()
+        attributes = {**self.trace_attributes, "agent.role": role}
+        if context.get("operation_id"):
+            attributes.update({"langfuse.session.id": context["operation_id"],
+                               "session.id": context["operation_id"]})
+        if context.get("task_uid"):
+            attributes["cyber.task.uid"] = context["task_uid"]
+        return attributes
 
     def __call__(self, role: str, prompt: str, tools: list[Any]) -> str:
         scope = self.diagnostics.role(role, self.provider, self.model_id) if self.diagnostics else nullcontext()
@@ -202,7 +215,7 @@ class TechniqueRoleRunner:
                         if required_records else []),
                       *([evidence_hook] if evidence_hook is not None else []),
                       *([diagnostic_hook] if diagnostic_hook else [])],
-            "trace_attributes": {"agent.role": role},
+            "trace_attributes": self._trace_attributes(role),
         }
         if not model_uses_server_side_state(model):
             kwargs["conversation_manager"] = NullConversationManager()

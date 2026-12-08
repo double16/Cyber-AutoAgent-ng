@@ -11,7 +11,7 @@ from modules.agents import multi_agent_workflow as workflow
 from modules.operation_plugins.web.comparison import comparison_contract_matches
 from modules.tools import memory
 from modules.tools.memory import AcceptanceBasis, AcceptanceContract, AcceptanceCriterion, EvidenceRequirement
-from tests.helpers.comparison import operation_support
+from tests.helpers.comparison import comparison_wire_runner, operation_support
 from tests.test_authentication_comparisons import matrix_case as matrix_case
 from tests.test_worker_flows import _use_sqlite_workflow_state
 from tests.test_worker_flows import worker_case as worker_case
@@ -106,7 +106,7 @@ def test_controller_semantic_review_precedes_acceptance_or_repair(capture_case, 
             },
         })
 
-    controller.text_runner = model
+    controller.text_runner = comparison_wire_runner(model)
     if outcome in {"inconclusive", "unsupported_claim"}:
         def stop_at_worker(*_args, **_kwargs):
             raise RuntimeError("evidence repair entered")
@@ -249,7 +249,7 @@ def test_controller_handoff_uses_one_execution_repair(capture_case, monkeypatch,
             artifact_refs=(repaired_ref,), output_summary=repaired_ref,
         )])
 
-    controller.text_runner = evaluator
+    controller.text_runner = comparison_wire_runner(evaluator)
     controller.work_runner = actor
     controller._run_task_in_trace(plan, phase, task)
     updated = next(item for item in store.get_tasks("OP_AUTH") if item.task_uid == task.task_uid)
@@ -294,7 +294,7 @@ def test_controller_compares_two_accounts_without_anonymous_or_initial_executor(
             "operation_evidence_refs": refs, "comparison_evidence_refs": refs, "reason": "Intended operation compared",
         }})
 
-    controller.text_runner = evaluate
+    controller.text_runner = comparison_wire_runner(evaluate)
     controller._run_task_in_trace(plan, phase, task)
     current = next(item for item in store.get_tasks("OP_AUTH") if item.task_uid == task.task_uid)
     assert current.status == "done", current.status_reason
