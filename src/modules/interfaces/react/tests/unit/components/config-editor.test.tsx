@@ -158,7 +158,7 @@ describe('ConfigEditor', () => {
         expect(textFromTree(view.toJSON())).toContain('Primary Model');
 
         sendInput('', {return: true});
-        expect(textFromTree(view.toJSON())).toContain('select:AWS Bedrock');
+        expect(textFromTree(view.toJSON())).toContain('select:LiteLLM|Ollama (Local)|AWS Bedrock');
         act(() => {
             view.root.findAllByType('button').find(button => button.props.children === 'select-first')!.props.onClick();
         });
@@ -424,8 +424,13 @@ describe('ConfigEditor', () => {
             };
             view.update(<ConfigEditor onClose={jest.fn()}/>);
         });
-        expect(textFromTree(view.toJSON())).toContain('Ready');
+        expect(textFromTree(view.toJSON())).toContain('Agents ready; embedding model missing');
         expect(textFromTree(view.toJSON())).toContain('Full stack mode');
+        act(() => {
+            config = {...config, embeddingModel: 'mxbai-embed-large:latest'};
+            view.update(<ConfigEditor onClose={jest.fn()}/>);
+        });
+        expect(textFromTree(view.toJSON())).toContain('Status: Ready');
     });
 
     it('initializes missing MCP settings with defaults', async () => {

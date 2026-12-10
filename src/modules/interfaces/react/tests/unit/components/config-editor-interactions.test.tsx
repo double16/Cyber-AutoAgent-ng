@@ -47,9 +47,9 @@ it.each(['ollama', 'litellm'])('switches to %s with provider model defaults', as
   expect(updateConfig).toHaveBeenLastCalledWith(expect.objectContaining({modelProvider: provider, temperature: null, embeddingModel: expect.any(String)}));
 });
 it('cleans bearer and API credentials and saves numeric edits via keyboard', async () => {
-  await open(0,12, {awsBearerToken: 'existing'});
+  await open(0,13, {awsBearerToken: 'existing'});
   act(() => editor.onSubmit(' ab c\n+/=!@ ')); expect(updateConfig).toHaveBeenLastCalledWith({awsBearerToken: 'abc+/='});
-  await open(0,10, {awsAccessKeyId: 'existing'});
+  await open(0,11, {awsAccessKeyId: 'existing'});
   act(() => editor.onSubmit(' a b\n')); expect(updateConfig).toHaveBeenLastCalledWith({awsAccessKeyId: 'ab'});
   await open(1,0); act(() => editor.onChange('12')); send('s', {ctrl: true});
   expect(updateConfig).toHaveBeenCalledWith({budgetMaxDuration: 12});
@@ -147,6 +147,20 @@ it('validates embedding dimensions without saving invalid values', async () => {
   expect(updateConfig).not.toHaveBeenCalledWith({embeddingDimensions: -2});
   act(() => editor.onSubmit('1024'));
   expect(updateConfig).toHaveBeenLastCalledWith({embeddingDimensions: 1024});
+});
+
+it('refreshes embedding credentials when changing providers without changing the agent', async () => {
+  await open(0, 2, {modelProvider: 'ollama', embeddingProvider: 'ollama'});
+  expect(document.body.textContent).not.toContain('Gemini API Key');
+  act(() => selects.at(-1).onSelect({value: 'gemini'}));
+  expect(config.embeddingProvider).toBe('gemini');
+  expect(document.body.textContent).toContain('Gemini API Key');
+  // The provider selector stays at the same position for an Ollama agent.
+  send('', {return: true});
+  act(() => selects.at(-1).onSelect({value: ''}));
+  expect(config.embeddingProvider).toBe('');
+  expect(document.body.textContent).not.toContain('Gemini API Key');
+  expect(config.modelProvider).toBe('ollama');
 });
 
 it('cleans and masks separate agent and embedding keys', async () => {

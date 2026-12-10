@@ -79,6 +79,7 @@ const CONFIG_FIELDS: ConfigField[] = [
       { label: 'LiteLLM', value: 'litellm' },
       { label: 'Ollama (Local)', value: 'ollama' },
       { label: 'AWS Bedrock', value: 'bedrock' },
+      { label: 'Google Gemini', value: 'gemini' },
     ],
   },
   { key: 'embeddingApiBase', label: 'Embedding API Base', type: 'text', section: 'Models' },
@@ -811,7 +812,7 @@ export const ConfigEditor: React.FC<ConfigEditorProps> = ({ onClose }) => {
     }
 
     return fields;
-  }, [sections, selectedSectionIndex, config.modelProvider, config.modelId]);
+  }, [sections, selectedSectionIndex, config.modelProvider, config.modelId, config.embeddingProvider]);
 
   // Basic pre-save validation for required fields and dependent settings
   const validateBeforeSave = useCallback(() => {
