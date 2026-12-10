@@ -3,6 +3,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from modules.storage import embeddings
 from modules.tools import memory
 
 
@@ -28,6 +29,13 @@ class FakeQdrant:
 
     def collection_exists(self, _name):
         return self.exists
+
+    def get_collection(self, name):
+        return SimpleNamespace(config=SimpleNamespace(
+            params=SimpleNamespace(vectors=memory.qdrant_models.VectorParams(
+                size=3, distance=memory.qdrant_models.Distance.COSINE)),
+            metadata=None,
+        ))
 
     def create_collection(self, **kwargs):
         self.created.append(kwargs)
@@ -352,7 +360,7 @@ def test_list_pagination_fetches_prefix_and_slices_page(monkeypatch, tmp_path):
 
 def test_litellm_embedding_adapter_supports_object_response(monkeypatch):
     monkeypatch.setattr(
-        memory.litellm,
+        embeddings.litellm,
         "embedding",
         Mock(
             return_value=SimpleNamespace(data=[SimpleNamespace(embedding=[0.1, 0.2])])
@@ -366,7 +374,7 @@ def test_litellm_embedding_adapter_supports_object_response(monkeypatch):
 
 def test_litellm_embedding_adapter_supports_mapping_response(monkeypatch):
     monkeypatch.setattr(
-        memory.litellm,
+        embeddings.litellm,
         "embedding",
         Mock(return_value={"data": [{"embedding": [0.3, 0.4]}]}),
     )
@@ -474,3 +482,32 @@ def test_build_embeddings_bypasses_proxies(monkeypatch):
     client.config = {"embedding_provider": "bedrock", "embedding_model": "model-b"}
     client._build_embeddings()
     assert captured["bedrock"]["config"].proxies == {}
+
+
+@pytest.mark.parametrize("dimensions,model,expected", [
+    (3, "first", None), (4, "first", "dimensions differ"), (3, "second", "model differs"),
+])
+def test_existing_collection_embedding_compatibility(dimensions, model, expected):
+    from qdrant_client import QdrantClient
+
+    backend = QdrantClient(":memory:")
+    backend.create_collection(
+        "compatibility",
+        vectors_config=memory.qdrant_models.VectorParams(size=3, distance=memory.qdrant_models.Distance.COSINE),
+        metadata={"embedding_identity": {"provider": "litellm", "model": "first"}},
+    )
+    client = memory.QdrantMemoryClient.__new__(memory.QdrantMemoryClient)
+    client.qdrant = backend
+    client.collection_name = "compatibility"
+    client.embedding_dimensions = dimensions
+    client.qdrant_url = ""
+    client.config = {"embedding_provider": "litellm", "embedding_model": model}
+    try:
+        if expected:
+            with pytest.raises(ValueError, match=expected):
+                client._ensure_collection()
+        else:
+            client._ensure_collection()
+        assert backend.get_collection("compatibility").config.params.vectors.size == 3
+    finally:
+        backend.close()

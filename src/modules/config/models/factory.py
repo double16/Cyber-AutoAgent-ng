@@ -757,6 +757,9 @@ def create_litellm_model(
 
     # Prepare client args based on model prefix
     client_args: dict[str, Any] = {}
+    from modules.config.connections import connection_args
+
+    client_args.update(connection_args(config_manager.env, "LLM"))
 
     # Configure AWS Bedrock models via LiteLLM
     if model_id.startswith(("bedrock/", "sagemaker/")):
@@ -855,7 +858,8 @@ def create_litellm_model(
             reasoning_effort = config_manager.getenv("REASONING_EFFORT") or reasoning_level.value
             if reasoning_effort and capabilities.pass_reasoning_effort:
                 client_args["reasoning_effort"] = reasoning_effort
-            if capabilities.supports_reasoning:
+            supported_params = litellm.get_supported_openai_params(model=model_id) or []
+            if capabilities.supports_reasoning and "thinking" in supported_params:
                 client_args["thinking"] = {"type": "enabled", "budget_tokens": floor(llm_max * 0.80)}
     except Exception:
         # If capability resolution fails, do not attach the param

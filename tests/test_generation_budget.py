@@ -259,7 +259,9 @@ def test_litellm_native_structured_output_forwards_actual_generation_limit(monke
         return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content='{"status":"done"}'))])
 
     monkeypatch.setattr(sdk.litellm, "acompletion", completion)
-    model = sdk.LiteLLMModel(model_id="fixture", params={"max_tokens": 8192, "temperature": 0.2},
+    model = sdk.LiteLLMModel(model_id="fixture",
+                             client_args={"api_base": "http://localhost:10100/inference/v1", "api_key": "chat-fixture"},
+                             params={"max_tokens": 8192, "temperature": 0.2},
                              context_window_limit=40000)
     model._output_tokens = 8192
     model._cyber_llm_role = "task_executor"
@@ -269,6 +271,8 @@ def test_litellm_native_structured_output_forwards_actual_generation_limit(monke
     assert captured[0]["max_tokens"] == 4200
     assert captured[0]["temperature"] == 0.2
     assert captured[0]["stream"] is False
+    assert captured[0]["api_base"] == "http://localhost:10100/inference/v1"
+    assert captured[0]["api_key"] == "chat-fixture"
     assert "max_tokens" not in model.client_args
 
 

@@ -82,6 +82,12 @@ const baseConfig = {
     azureApiBase: 'https://azure.example',
     azureApiVersion: '2026-01-01',
     embeddingModel: 'embed',
+    llmApiBase: 'http://127.0.0.1:10100/inference/v1',
+    llmApiKey: 'chat-fixture',
+    embeddingProvider: 'litellm',
+    embeddingApiBase: 'http://127.0.0.1:11434',
+    embeddingApiKey: 'embed-fixture',
+    embeddingDimensions: 1024,
     maxTokens: 10000,
     temperature: 0.2,
     topP: 0.9,
@@ -174,6 +180,14 @@ describe('DirectDockerService broad environment construction', () => {
         expect(createContainer).toHaveBeenCalledTimes(1);
         const spec = createContainer.mock.calls[0][0] as any;
         expect(spec.Image).toBe('cyber:test');
+        expect(spec.Env).toEqual(expect.arrayContaining([
+            'CYBER_AGENT_LLM_API_BASE=http://127.0.0.1:10100/inference/v1',
+            'CYBER_AGENT_LLM_API_KEY=chat-fixture',
+            'CYBER_AGENT_EMBEDDING_PROVIDER=litellm',
+            'CYBER_AGENT_EMBEDDING_API_BASE=http://127.0.0.1:11434',
+            'CYBER_AGENT_EMBEDDING_API_KEY=embed-fixture',
+            'CYBER_AGENT_EMBEDDING_DIMENSIONS=1024',
+        ]));
         expect(spec.Cmd).toEqual(expect.arrayContaining([
             '--module', 'web_scan',
             '--target', 'https://example.com/a b',

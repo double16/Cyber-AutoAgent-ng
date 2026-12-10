@@ -90,6 +90,12 @@ describe('PythonExecutionService broad environment construction', () => {
             azureApiBase: 'https://azure.example',
             azureApiVersion: '2026-01-01',
             embeddingModel: 'embed',
+            llmApiBase: 'http://127.0.0.1:10100/inference/v1',
+            llmApiKey: 'chat-fixture',
+            embeddingProvider: 'litellm',
+            embeddingApiBase: 'http://127.0.0.1:11434',
+            embeddingApiKey: 'embed-fixture',
+            embeddingDimensions: 1024,
             maxTokens: 1000,
             temperature: 0,
             topP: 0.8,
@@ -158,6 +164,12 @@ describe('PythonExecutionService broad environment construction', () => {
         expect(opts.env.AWS_BEARER_TOKEN_BEDROCK).toBe('BEARER');
         expect(opts.env.OLLAMA_CONTEXT_LENGTH).toBe('4096');
         expect(opts.env.OPENAI_API_KEY).toBe('openai');
+        expect(opts.env.CYBER_AGENT_LLM_API_BASE).toBe('http://127.0.0.1:10100/inference/v1');
+        expect(opts.env.CYBER_AGENT_LLM_API_KEY).toBe('chat-fixture');
+        expect(opts.env.CYBER_AGENT_EMBEDDING_PROVIDER).toBe('litellm');
+        expect(opts.env.CYBER_AGENT_EMBEDDING_API_BASE).toBe('http://127.0.0.1:11434');
+        expect(opts.env.CYBER_AGENT_EMBEDDING_API_KEY).toBe('embed-fixture');
+        expect(opts.env.CYBER_AGENT_EMBEDDING_DIMENSIONS).toBe('1024');
         expect(opts.env.AZURE_OPENAI_ENDPOINT).toBe('https://azure.example');
         expect(opts.env.CYBER_AGENT_SWARM_MODEL).toBe('swarm');
         expect(opts.env.CYBER_RATE_LIMIT_MAX_CONCURRENT).toBe('2');

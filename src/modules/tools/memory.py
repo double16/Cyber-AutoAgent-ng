@@ -70,7 +70,6 @@ from typing import (  # noqa: UP035 - `List` preserves a runtime tool schema con
 )
 from urllib.parse import parse_qsl, urljoin, urlsplit, urlunsplit
 
-import litellm
 import yaml
 from langchain_aws import BedrockEmbeddings
 from langchain_google_genai import GoogleGenerativeAIEmbeddings
@@ -97,6 +96,7 @@ from modules.config.types import get_default_base_dir
 from modules.handlers.utils import filter_none_values, sanitize_toon_value
 from modules.storage import SQLiteMigrationRunner
 from modules.storage.credential_encryption import CredentialEncryptionError, CredentialPayloadCipher
+from modules.storage.embeddings import LiteLLMEmbeddings as _LiteLLMEmbeddings
 from modules.storage.qdrant import QDRANT_WRITE_LOCK as _QDRANT_WRITE_LOCK
 from modules.storage.workflow_json import (
     StoredWorkflowDataError,
@@ -11168,22 +11168,6 @@ def memory_retrieve(
         return f"Error: {e!s}"
 
 
-class _LiteLLMEmbeddings:
-    """Minimal embedding adapter for providers routed through LiteLLM."""
-
-    def __init__(self, model: str) -> None:
-        if not model:
-            raise ValueError("A LiteLLM embedding model is required")
-        self.model = model
-
-    def embed_query(self, text: str) -> list[float]:
-        response = litellm.embedding(model=self.model, input=[text])
-        data = response.data if hasattr(response, "data") else response["data"]
-        item = data[0]
-        embedding = item.embedding if hasattr(item, "embedding") else item["embedding"]
-        return list(embedding)
-
-
 class QdrantMemoryClient:
     """Qdrant-backed semantic memory with mandatory target scoping."""
 
@@ -11208,7 +11192,11 @@ class QdrantMemoryClient:
         self.embeddings = self.config.get("embeddings") or self._build_embeddings()
         self.qdrant_url = str(os.getenv("QDRANT_URL", "")).strip()
         self.qdrant = self._build_client()
-        self._ensure_collection()
+        try:
+            self._ensure_collection()
+        except Exception:
+            self.close()
+            raise
         if not silent:
             location = os.getenv("QDRANT_URL") or _get_memory_base_path(self.config)
             print(f"[+] Memory Backend: Qdrant ({'service' if os.getenv('QDRANT_URL') else 'local'})")
@@ -11261,13 +11249,26 @@ class QdrantMemoryClient:
         return QdrantClient(path=path)
 
     def _ensure_collection(self) -> None:
-        if not self.qdrant.collection_exists(self.collection_name):
+        identity = {
+            "provider": self.config.get("embedding_provider"),
+            "model": self.config.get("embedding_model"),
+        }
+        if self.qdrant.collection_exists(self.collection_name):
+            info = self.qdrant.get_collection(self.collection_name)
+            vectors = info.config.params.vectors
+            if not isinstance(vectors, qdrant_models.VectorParams) or vectors.size != self.embedding_dimensions:
+                raise ValueError("Qdrant embedding dimensions differ; select a new collection or re-embed")
+            previous = (info.config.metadata or {}).get("embedding_identity")
+            if previous and previous != identity:
+                raise ValueError("Qdrant embedding model differs; select a new collection or re-embed")
+        else:
             self.qdrant.create_collection(
                 collection_name=self.collection_name,
                 vectors_config=qdrant_models.VectorParams(
                     size=self.embedding_dimensions,
                     distance=qdrant_models.Distance.COSINE,
                 ),
+                metadata={"embedding_identity": identity},
             )
         if not self.qdrant_url:
             return

@@ -47,9 +47,9 @@ it.each(['ollama', 'litellm'])('switches to %s with provider model defaults', as
   expect(updateConfig).toHaveBeenLastCalledWith(expect.objectContaining({modelProvider: provider, temperature: null, embeddingModel: expect.any(String)}));
 });
 it('cleans bearer and API credentials and saves numeric edits via keyboard', async () => {
-  await open(0,10, {awsBearerToken: 'existing'});
+  await open(0,12, {awsBearerToken: 'existing'});
   act(() => editor.onSubmit(' ab c\n+/=!@ ')); expect(updateConfig).toHaveBeenLastCalledWith({awsBearerToken: 'abc+/='});
-  await open(0,8, {awsAccessKeyId: 'existing'});
+  await open(0,10, {awsAccessKeyId: 'existing'});
   act(() => editor.onSubmit(' a b\n')); expect(updateConfig).toHaveBeenLastCalledWith({awsAccessKeyId: 'ab'});
   await open(1,0); act(() => editor.onChange('12')); send('s', {ctrl: true});
   expect(updateConfig).toHaveBeenCalledWith({budgetMaxDuration: 12});
@@ -121,4 +121,52 @@ it('validates bug bounty header maps and rejects non-object input', async () => 
   expect(updateConfig).toHaveBeenLastCalledWith({bugBountyHeaders: {'X-Test': 'researcher'}});
   await open(1,8); act(() => editor.onSubmit(''));
   expect(updateConfig).toHaveBeenLastCalledWith({bugBountyHeaders: {}});
+});
+
+it('keeps independent embeddings when switching agent provider', async () => {
+  await open(0, 0, {embeddingProvider: 'litellm', embeddingModel: 'ollama/embed', embeddingApiBase: 'http://ollama:11434'});
+  act(() => selects.at(-1).onSelect({value: 'ollama'}));
+  expect(updateConfig).toHaveBeenLastCalledWith(expect.not.objectContaining({embeddingModel: expect.anything()}));
+  expect(config.embeddingModel).toBe('ollama/embed');
+  expect(config.embeddingApiBase).toBe('http://ollama:11434');
+});
+it('offers independent embedding adapters and edits the chat endpoint', async () => {
+  await open(0, 2, {modelProvider: 'litellm'});
+  act(() => editor.onSubmit('file:///tmp/invalid'));
+  expect(updateConfig).not.toHaveBeenCalledWith({llmApiBase: 'file:///tmp/invalid'});
+  act(() => editor.onSubmit('http://127.0.0.1:10100/inference/v1'));
+  expect(updateConfig).toHaveBeenLastCalledWith({llmApiBase: 'http://127.0.0.1:10100/inference/v1'});
+  await open(0, 4, {modelProvider: 'litellm'});
+  expect(selects.at(-1).items.map((item: any) => item.value)).toEqual(['', 'litellm', 'ollama', 'bedrock', 'gemini']);
+  act(() => selects.at(-1).onSelect({value: 'litellm'}));
+  expect(config.embeddingProvider).toBe('litellm');
+});
+it('validates embedding dimensions without saving invalid values', async () => {
+  await open(0, 7, {modelProvider: 'litellm', embeddingProvider: 'litellm'});
+  act(() => editor.onSubmit('-2'));
+  expect(updateConfig).not.toHaveBeenCalledWith({embeddingDimensions: -2});
+  act(() => editor.onSubmit('1024'));
+  expect(updateConfig).toHaveBeenLastCalledWith({embeddingDimensions: 1024});
+});
+
+it('cleans and masks separate agent and embedding keys', async () => {
+  await open(0, 3, {modelProvider: 'litellm', llmApiKey: 'hidden-agent-key'});
+  expect(document.body.textContent).not.toContain('hidden-agent-key');
+  act(() => editor.onSubmit(' chat key\n'));
+  expect(updateConfig).toHaveBeenLastCalledWith({llmApiKey: 'chatkey'});
+  await open(0, 6, {modelProvider: 'litellm', embeddingProvider: 'litellm', embeddingApiKey: 'hidden-embedding-key'});
+  expect(document.body.textContent).not.toContain('hidden-embedding-key');
+  act(() => editor.onSubmit(' embed key\n'));
+  expect(updateConfig).toHaveBeenLastCalledWith({embeddingApiKey: 'embedkey'});
+});
+
+it('updates inherited role models and preserves explicit role overrides', async () => {
+  await open(0, 1, {modelProvider: 'litellm', modelId: 'bedrock/default', evaluationModel: 'bedrock/default', swarmModel: 'bedrock/default'});
+  act(() => editor.onSubmit('openai/local-chat'));
+  expect(config.evaluationModel).toBe('openai/local-chat');
+  expect(config.swarmModel).toBe('openai/local-chat');
+  await open(0, 1, {modelProvider: 'litellm', modelId: 'openai/main', evaluationModel: 'openai/judge', swarmModel: 'openai/worker'});
+  act(() => editor.onSubmit('openai/next'));
+  expect(config.evaluationModel).toBe('openai/judge');
+  expect(config.swarmModel).toBe('openai/worker');
 });

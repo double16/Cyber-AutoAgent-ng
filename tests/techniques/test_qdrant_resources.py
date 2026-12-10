@@ -27,7 +27,7 @@ def test_embedding_injection_and_default_constructor_loading(monkeypatch):
     embedded = Mock()
     assert qdrant.build_embeddings({"embeddings": embedded}) is embedded
     constructor = Mock(return_value=embedded)
-    monkeypatch.setattr("modules.tools.memory._LiteLLMEmbeddings", constructor)
+    monkeypatch.setattr("modules.storage.embeddings.LiteLLMEmbeddings", constructor)
     monkeypatch.setenv("CYBER_AGENT_PROVIDER", "litellm")
     monkeypatch.setenv("CYBER_AGENT_EMBEDDING_MODEL", "configured-model")
     assert qdrant.build_embeddings({}) is embedded

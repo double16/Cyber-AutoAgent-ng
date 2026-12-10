@@ -2,6 +2,7 @@
 
 ### Features
 
+- Configure independent chat and embedding endpoints and credentials.
 - Add a web technique for image metadata extraction, manipulation and synthetic fixture creation
   with ImageMagick and ExifTool, including controlled downstream application injection tests.
 - Upgrade Stagehand to >=4.5.0,<5 with provider callbacks, schema validation, and JSON repair fallback.

@@ -250,6 +250,10 @@ them with a purpose-built, reviewed process.
 | `QDRANT_COLLECTION` | `cyber_autoagent_memories` | Semantic-memory collection name. Unset, empty, or whitespace-only values use the Python default. |
 | `CYBER_AGENT_OUTPUT_DIR` | `./outputs` | Parent of the local `qdrant` directory and operation outputs. |
 | `CYBER_AGENT_EMBEDDING_MODEL` | provider default | Embedding model used for Qdrant vectors. |
+| `CYBER_AGENT_EMBEDDING_PROVIDER` | agent provider | Independent adapter: `litellm`, `ollama`, `bedrock`.|
+| `CYBER_AGENT_EMBEDDING_API_BASE` | provider default | LiteLLM or native Ollama embedding endpoint. |
+| `CYBER_AGENT_EMBEDDING_API_KEY` | provider credentials | Explicit LiteLLM embedding key, independent of chat credentials. |
+| `CYBER_AGENT_EMBEDDING_DIMENSIONS` | model/provider default | Positive vector size; mismatches require re-embedding or a new collection. |
 | `MEMORY_LIST_LIMIT` | `100` | Maximum default records returned by bounded list operations. |
 
 These variables are represented in `.env.example`; Docker Compose forwards the service-related values.
