@@ -10794,7 +10794,9 @@ def test_task_acceptance_gate_skips_evaluator_and_lists_missing_criteria():
     assert "assess-the-assigned-endpoint" in state.tasks[0].status_reason
 
 
-def test_missing_acceptance_replays_mechanically_complete_evidence(monkeypatch, tmp_path):
+@pytest.mark.parametrize("cycles", [1, 3])
+@pytest.mark.parametrize("evaluation", ["done", "blocked"])
+def test_missing_acceptance_replays_mechanically_complete_evidence(monkeypatch, tmp_path, cycles, evaluation):
     artifact = tmp_path / "endpoint.html"
     artifact.write_text("endpoint response", encoding="utf-8")
     task = TaskModel(
@@ -10833,7 +10835,7 @@ def test_missing_acceptance_replays_mechanically_complete_evidence(monkeypatch, 
         if role == "task_prompt_builder":
             return '{"prompt":"assess endpoint","tools":[]}'
         if role == "task_evaluator":
-            return '{"status":"done","reason":"acceptance recorded"}'
+            return json.dumps({"status": evaluation, "reason": "Independent evaluation result"})
         raise AssertionError(role)
 
     def work_runner(role, prompt, tools, system_prompt, run_policy):
@@ -10882,7 +10884,7 @@ def test_missing_acceptance_replays_mechanically_complete_evidence(monkeypatch, 
             ],
         )
 
-    runtime = _runtime(env_ints={"CYBER_WORKFLOW_TASK_EXECUTION_CYCLES": 1})
+    runtime = _runtime(env_ints={"CYBER_WORKFLOW_TASK_EXECUTION_CYCLES": cycles})
     controller = MultiAgentWorkflowController(
         runtime=runtime,
         budget=BudgetConfig(max_duration_minutes=60),
@@ -10898,7 +10900,10 @@ def test_missing_acceptance_replays_mechanically_complete_evidence(monkeypatch, 
     assert len(calls) == 1
     event = next(event for event in runtime.callback_handler.events if event["type"] == "controller_acceptance_replay")
     assert event["outcome"] == "recorded"
-    assert state.tasks[0].status == "done"
+    assert state.tasks[0].status == evaluation
+    assert event["cycle"] == 1
+    assert event["stage"] == "before_missing_acceptance"
+    assert event["criterion_id"] == "assess-the-assigned-endpoint"
 
 
 def test_missing_acceptance_without_durable_evidence_does_not_get_terminal_recovery():
@@ -26428,6 +26433,10 @@ def test_rejected_publication_selects_artifact_repair_tools(monkeypatch, has_edi
         assert {"editor", "recon_output_to_inventory_manifest", "record_task_acceptance"} <= names[1]
         assert "shell" not in names[1]
         assert "edit a corrected copy" in prompts[1]
+        assert "Current repair tools:" in prompts[1]
+        assert "at most 8 inspection calls" in prompts[1]
+        assert "publication_repair_" in prompts[1]
+        assert "non-empty items" in prompts[1]
         assert "Tool Selection Policy" not in prompts[1]
         assert "at most one" not in prompts[1]
     else:
@@ -26505,3 +26514,97 @@ def test_absent_anonymous_capture_is_execution_gap_not_credential_gap(execution_
     prompt = controller._execution_prerequisite_recovery_prompt(plan, current, [], next_cycle=2)
     assert "does not\nrequire obtaining credentials" in prompt
     assert "gap cannot satisfy this frozen execution requirement" in prompt
+
+
+@pytest.mark.parametrize("profile", ["HTTP response", "TCP response", "Source inspection"])
+def test_missing_acceptance_replay_fingerprint_tracks_content_receipts_and_contract(tmp_path, monkeypatch, profile):
+    artifact = tmp_path / "evidence.txt"
+    artifact.write_text("first")
+    task = Task(task_uid="fingerprint", title=profile, objective=profile, phase=1, status="active")
+    controller = MultiAgentWorkflowController(runtime=_runtime(), budget=BudgetConfig(max_duration_minutes=60),
+                                            state_store=FakeState(_plan(), tasks=[task]))
+    monkeypatch.setattr(controller, "_acceptance_recovery_context", lambda *args: [
+        {"reference": "artifact:evidence.txt", "source": "tool_outcome"},
+    ])
+    monkeypatch.setattr(workflow_mod, "canonical_artifact_reference", lambda ref: ref)
+    monkeypatch.setattr(workflow_mod, "_artifact_path_from_ref", lambda ref: str(artifact))
+    initial = controller._missing_acceptance_replay_fingerprint(task, [])
+    assert initial == controller._missing_acceptance_replay_fingerprint(task, [])
+    artifact.write_text("other")  # Equal-size replacement still invalidates the identity.
+    changed = controller._missing_acceptance_replay_fingerprint(task, [])
+    assert initial != changed
+    task.recovery_context["execution_evidence_receipts"] = {"proof": ["artifact:evidence.txt"]}
+    assert changed != controller._missing_acceptance_replay_fingerprint(task, [])
+    artifact.unlink()
+    assert initial != controller._missing_acceptance_replay_fingerprint(task, [])
+
+
+@pytest.mark.parametrize("exclusion", ["comparison", "multiple", "pending", "submission", "validation"])
+def test_missing_acceptance_replay_preserves_other_acceptance_owners(monkeypatch, exclusion):
+    task = Task(task_uid="owned", title="Owned", objective="Review", phase=1, status="active",
+                acceptance=AcceptanceContract(mode="outcome", basis=AcceptanceBasis(
+                    kind="procedure", description="Inspect task-local evidence", source_refs=["target:target-1"],
+                    procedure={"methods": ["review"], "limits": {"max_items": 1},
+                               "stop_condition": "first_limit_reached", "gap_policy": "record_unassessed",
+                               "output_kind": "artifact"},
+                ), criteria=[AcceptanceCriterion(
+                    id="review", description="Review the evidence",
+                    evidence_requirements=[EvidenceRequirement(kind="artifact")],
+                )]))
+    state = FakeState(_plan(), tasks=[task], acceptance_complete=False)
+    controller = MultiAgentWorkflowController(runtime=_runtime(), budget=BudgetConfig(max_duration_minutes=60),
+                                            state_store=state)
+    outcomes = []
+    if exclusion == "comparison":
+        monkeypatch.setattr(controller, "_requires_comparison_assessment", lambda *args: True)
+    elif exclusion == "multiple":
+        task = replace(task, acceptance=replace(task.acceptance, manifest_hash="", criteria=[
+            *task.acceptance.criteria, replace(task.acceptance.criteria[0], id="other"),
+        ]))
+    elif exclusion == "pending":
+        task.recovery_context["pending_controller_acceptance"] = {"status": "satisfied"}
+    elif exclusion == "submission":
+        outcomes = [ToolOutcome(1, "rejected", "record_task_acceptance", False, False, "{}", "rejected")]
+    else:
+        task = replace(task, kind="finding_validation")
+    assert not controller._replay_missing_observation_acceptance(_plan(), task, outcomes)
+    assert not state.acceptance_results.get(task.task_uid)
+
+
+def test_unchanged_rejected_replay_is_not_repeated(monkeypatch, tmp_path):
+    artifact = tmp_path / "evidence.txt"
+    artifact.write_text("Task-local evidence")
+    task = Task(task_uid="retry-replay", title="Review", objective="Review source", phase=1, status="active",
+                acceptance=AcceptanceContract(mode="outcome", basis=AcceptanceBasis(
+                    kind="procedure", description="Inspect task-local evidence", source_refs=["target:target-1"],
+                    procedure={"methods": ["review"], "limits": {"max_items": 1},
+                               "stop_condition": "first_limit_reached", "gap_policy": "record_unassessed",
+                               "output_kind": "artifact"},
+                ), criteria=[AcceptanceCriterion(
+                    id="review", description="Review evidence",
+                    evidence_requirements=[EvidenceRequirement(kind="artifact")],
+                )]))
+    state = FakeState(_plan(), tasks=[task], acceptance_complete=False)
+    state.record_task_acceptance = Mock(side_effect=ValueError("Missing required proof"))
+    calls = []
+
+    def worker(*args):
+        calls.append(args)
+        return workflow_mod.TaskExecutorCycleResult(text="Retained evidence only", outcomes=[ToolOutcome(
+            len(calls), f"call-{len(calls)}", "read_source", True, False,
+            f"inspect chunk {len(calls)}", "saved artifact:artifacts/evidence.txt",
+        )])
+
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(env_ints={"CYBER_WORKFLOW_TASK_EXECUTION_CYCLES": 3}),
+        budget=BudgetConfig(max_duration_minutes=60), state_store=state,
+        text_runner=lambda role, *args: ('{"prompt":"review","tools":[]}' if role == "task_prompt_builder"
+                                        else '{"status":"blocked","reason":"Proof missing"}'),
+        work_runner=worker,
+    )
+    monkeypatch.setattr(workflow_mod, "canonical_artifact_reference", lambda ref: ref)
+    monkeypatch.setattr(workflow_mod, "_artifact_path_from_ref", lambda ref: str(artifact))
+    controller._run_task(_plan(), _plan().phases[0], task)
+    assert len(calls) > 1
+    state.record_task_acceptance.assert_called_once()
+    assert state.tasks[0].status != "done"

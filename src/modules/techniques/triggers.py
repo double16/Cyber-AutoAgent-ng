@@ -336,13 +336,23 @@ class RecommendationContext:
             self.state["subject_identity"] = identity
 
     def inspect(self, reference: str, *, origin: ObservationOrigin = "source", scope: str = "shared") -> None:
-        from modules.tools.artifact import resolve_operation_artifact_path
+        from modules.tools.artifact import _resolve_operation_directory_path, resolve_operation_artifact_path
 
         origin = self.artifact_origins.get(reference, origin)
         if origin in {"analysis", "guidance"}:
             return
+        reason = "invalid_reference"
         try:
+            if _resolve_operation_directory_path(reference) is not None:
+                reason = "directory"
+                raise ValueError("Capture is a directory")
             path = Path(resolve_operation_artifact_path(reference))
+            reason = "missing_file"
+            if path.is_dir():
+                reason = "directory"
+            if not path.is_file():
+                raise ValueError("Capture is not a regular file")
+            reason = "io_error"
             with path.open("rb") as capture:
                 prefix = capture.read(12)
             if prefix.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"GIF87a", b"GIF89a",
@@ -351,11 +361,20 @@ class RecommendationContext:
             if prefix.startswith(b"RIFF") and prefix[8:12] == b"WEBP":
                 return
             if path.stat().st_size > 16_000_000:
+                reason = "size_limit"
                 raise ValueError("Capture exceeds the 16 MB inspection limit")
+            reason = "encoding"
             self.observe(path.read_text(encoding="utf-8"), reference,
                          origin=origin, scope=scope)
         except (OSError, ValueError, UnicodeError) as error:
-            self.state["limitations"].append(f"Capture unavailable: {reference}: {type(error).__name__}")
+            limitation = f"Capture unavailable: {reference}: {reason}"
+            if limitation not in self.state["limitations"]:
+                self.state["limitations"].append(limitation)
+                self.service.events.emit(
+                    "technique_warning", **self.event_context, stage="capture",
+                    category=type(error).__name__, reason=reason, artifact_ref=reference,
+                    diagnostic="Capture unavailable", retry_pending=False,
+                )
             self._save()
 
     def remember_artifacts(self, references: list[str], origin: ObservationOrigin) -> None:
@@ -457,20 +476,30 @@ class RecommendationContext:
 class TechniqueObservationHook(HookProvider):
     def __init__(self, context: RecommendationContext) -> None:
         self.context = context
+        self.failed_input = None
 
     def register_hooks(self, registry, **kwargs) -> None:
         registry.add_callback(AfterToolCallEvent, self.after_tool, order=HookOrder.SDK_FIRST)
         registry.add_callback(BeforeModelCallEvent, self.before_model, order=HookOrder.SDK_FIRST)
 
     def before_model(self, event) -> None:
+        identity = json.dumps(self.context.lookup.model_dump(), sort_keys=True)
         try:
+            if self.failed_input == identity:
+                return
             before = self.context.render()
             self.context.flush()
             rendered = self.context.render()
             if rendered and rendered != before:
                 event.agent.messages.append({"role": "user", "content": [{"text": rendered}]})
-        except Exception:
-            logger.warning("Technique matching unavailable; original executor input preserved")
+        except Exception as error:
+            self.failed_input = identity
+            self.context.service.events.emit(
+                "technique_warning", **self.context.event_context, stage="matching",
+                category=type(error).__name__, diagnostic="Technique matching unavailable",
+                retry_pending=False,
+            )
+            logger.warning("Technique matching unavailable; original executor input preserved: %s", type(error).__name__)
         finally:
             # Matching runs before the executor model; its terminal activity must not
             # leave the UI idle while the executor processes the updated input.
@@ -513,7 +542,7 @@ class TechniqueObservationHook(HookProvider):
         self.context.remember_artifacts(references, origin)
         if origin in {"analysis", "guidance"}:
             return
-        input_references = extract_artifact_references(json.dumps(event.tool_use.get("input", {})))
+        input_references = extract_artifact_references(event.tool_use.get("input", {}))
         if any(self.context.artifact_origins.get(ref) in {"analysis", "guidance"}
                for ref in [*references, *input_references]):
             return

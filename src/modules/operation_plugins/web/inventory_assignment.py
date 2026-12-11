@@ -316,7 +316,14 @@ def discovery_review(manifest: dict, assignments: list) -> dict:
                     ):
                         input_errors.append({"item_id": identifier, "target_id": target,
                             "code": "missing_binding_evidence", "field": "attributes.input_binding_evidence",
-                            "reason": "Concrete input bindings require supporting canonical artifact references"})
+                            "expected_type": "non-empty list of artifact-reference strings",
+                            "actual_type": type(binding_refs).__name__,
+                            "invalid_entries": [index for index, ref in enumerate(binding_refs)
+                                                if not isinstance(ref, str) or not ref.startswith(
+                                                    ("artifact:", "artifact_id:"))]
+                                               if isinstance(binding_refs, list) else [],
+                            "reason": ("Expected a non-empty list of artifact-reference strings, for example "
+                                       '["artifact:artifacts/capture.json"]. Structured objects are invalid.')})
                         continue
                 resolved.append(item)
         subjects.append({"item_id": identifier, "target_id": target, "retained": bool(retained),

@@ -424,3 +424,23 @@ def test_other_terminal_reasons_keep_completion_message(terminal):
     )
     hook._before_tool(queued)
     assert queued.cancel_tool == "Worker completed; return control to the workflow controller."
+
+
+@pytest.mark.parametrize("status", ["success", "error"])
+def test_inspection_limit_preserves_publication_calls(status):
+    hook = TerminalToolHook("task_executor")
+    policy = AgentRunPolicy(max_tool_calls=12, max_inspection_calls=1,
+                            inspection_tool_names={"read_artifact"})
+    hook.configure(policy)
+    first = _event("read_artifact", "{}", status=status)
+    hook._after_tool(first)
+    blocked = _event("read_artifact", "{}")
+    hook._before_tool(blocked)
+    assert "Inspection limit" in blocked.cancel_tool
+    publication = _event("editor", "{}")
+    hook._before_tool(publication)
+    assert not hasattr(publication, "cancel_tool")
+    hook.configure(policy)
+    fresh = _event("read_artifact", "{}")
+    hook._before_tool(fresh)
+    assert not hasattr(fresh, "cancel_tool")

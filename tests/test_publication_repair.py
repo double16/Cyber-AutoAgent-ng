@@ -373,3 +373,23 @@ def test_input_resolution_persists_gap_or_concrete_usage_without_execution(
     assert not current.acceptance.criteria[0].execution_requirements
     assert store.get_acceptance_results("op1", task.task_uid)[0].status == "satisfied"
     assert original.read_bytes() == original_bytes
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_early_replay_uses_publication_validator_and_real_acceptance_store(publication_case, valid):
+    from modules.operation_plugins.web.review_facts import validate_publication
+
+    controller, task, store, plan, manifest, original = publication_case
+    if not valid:
+        manifest["items"][0]["attributes"]["source_subject_ids"] = []
+        original.write_text(json.dumps(manifest))
+    task = replace(task, evidence=["artifact:original.json"])
+    store.store_task("op1", task)
+    recorded = controller._replay_missing_observation_acceptance(
+        plan, task, [], cycle=1,
+        publication_validator=lambda current, refs: validate_publication(
+            current, refs, workflow._load_inventory_manifest,
+        ),
+    )
+    assert recorded is valid
+    assert bool(controller.state.list_task_acceptance_results(task.task_uid)) is valid

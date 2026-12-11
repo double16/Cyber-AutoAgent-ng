@@ -46,7 +46,7 @@ from collections import Counter, defaultdict
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from copy import deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -6028,6 +6028,8 @@ class MultiAgentWorkflowController:
             max_agent_calls=1,
             max_model_turns=12,
             max_tool_calls=12,
+            max_inspection_calls=8,
+            inspection_tool_names={"read_artifact", "search_artifact", "get_inventory_item"},
             terminal_reason="task_publication_repair_done",
             terminal_message="Changed publication validated and acceptance recorded",
             terminal_check=publication_repair_terminal,
@@ -6167,6 +6169,7 @@ class MultiAgentWorkflowController:
         finding_recovery_ref = ""
         acceptance_recovery_evidence: list[dict[str, str]] = []
         previous_progress_signature: str | None = None
+        seen_acceptance_replays: set[str] = set()
         seen_progress_actions: set[str] = set()
         seen_stagnation_actions: set[str] = set()
         repeat_loop_signatures: set[str] = set()
@@ -6734,6 +6737,18 @@ class MultiAgentWorkflowController:
                         + "\nRetained evidence: " + json.dumps(sorted(self._durable_references_from_outcomes(tool_outcomes)))
                         + "\nPublication diagnostics: " + json.dumps(publication_repair_diagnostics)
                         + "\n" + repair_excerpt(publication_repair_diagnostics, _load_inventory_manifest)
+                    )
+                if publication_repair_cycle:
+                    from uuid import uuid4
+
+                    repair_output = f"artifact:artifacts/publication_repair_{uuid4().hex}.json"
+                    cycle_prompt_base += (
+                        "\nCurrent repair tools: " + ", ".join(sorted(self._tool_names(cycle_tools)))
+                        + "\nWrite the corrected publication to this unused output: " + repair_output
+                        + "\nLimit: 12 total tool calls, at most 8 inspection calls. "
+                        "Use retained excerpts first; leave calls for editing, validation and acceptance. "
+                        "For an unresolved gap, retain the assigned item in non-empty items and add "
+                        "unassessed_gaps with exact item_id, target_id and a non-empty reason."
                     )
                 cycle_prompt = (
                     cycle_prompt_base.rstrip()
@@ -7415,6 +7430,29 @@ class MultiAgentWorkflowController:
                     )
                 else:
                     acceptance_results = self.state.list_task_acceptance_results(task.task_uid)
+                    if (self._missing_acceptance_criteria(task, acceptance_results)
+                            and not validation_tool and not candidate_acceptance_owned
+                            and not self._is_hypothesis_producer(task)
+                            and registration_attempt is None
+                            and not any(outcome.tool_name == "record_task_acceptance" for outcome in tool_outcomes)):
+                        task = next((item for item in self.state.list_tasks()
+                                     if item.task_uid == task.task_uid), task)
+                        replay_identity = self._missing_acceptance_replay_fingerprint(task, tool_outcomes)
+                        if replay_identity not in seen_acceptance_replays:
+                            seen_acceptance_replays.add(replay_identity)
+                            self._emit_workflow_event({
+                                "type": "acceptance_reconciliation", "task_uid": task.task_uid,
+                                "cycle": cycle, "stage": "before_missing_acceptance",
+                                "criterion_ids": [criterion.id for criterion in task.acceptance.criteria],
+                            })
+                            self._replay_missing_observation_acceptance(
+                                plan, task, tool_outcomes, cycle=cycle,
+                                publication_validator=(validate_worker_publication
+                                                       if task.recovery_context.get("inventory_resolution") else None),
+                            )
+                            task = next((item for item in self.state.list_tasks()
+                                         if item.task_uid == task.task_uid), task)
+                            acceptance_results = self.state.list_task_acceptance_results(task.task_uid)
                     missing_criteria = self._missing_acceptance_criteria(task, acceptance_results)
                     validation_missing = not self._validation_submitted(task)
                     max_acceptance_attempts = 1 + self._task_acceptance_correction_count()
@@ -8357,12 +8395,6 @@ class MultiAgentWorkflowController:
                     and not candidate_acceptance_owned
                     and not any(outcome.tool_name == "record_task_acceptance" for outcome in tool_outcomes)
                 ):
-                    if self._replay_missing_observation_acceptance(plan, task, tool_outcomes):
-                        decision = WorkflowDecision(
-                            status="done",
-                            reason="Controller replay recorded missing acceptance from task-local evidence.",
-                        )
-                        break
                     recovery_context = self._acceptance_recovery_context(
                         task,
                         self.state.list_task_acceptance_results(task.task_uid),
@@ -9317,13 +9349,29 @@ by the storage tool or listed above. Do not add criteria or broaden scope.
                     self.state.patch_task(task.task_uid, recovery_context_updates={"hypothesis_repair": {}})
             return
 
+    def _missing_acceptance_replay_fingerprint(self, task: Task, outcomes: list[ToolOutcome]) -> str:
+        """Identify retained replay inputs, including changed content at the same artifact path."""
+        context = self._acceptance_recovery_context(task, [], outcomes, None)
+        artifacts = sorted({item["reference"] for item in context
+                            if item["reference"].startswith(("artifact:", "artifact_id:"))})
+        identity = {
+            "contract": asdict(task.acceptance),
+            "evidence": context,
+            "artifact_content": self._inventory_synthesis_input_fingerprint(artifacts),
+            "receipts": task.recovery_context.get("execution_evidence_receipts", {}),
+        }
+        return hashlib.sha256(json.dumps(identity, sort_keys=True, default=str).encode()).hexdigest()
+
     def _replay_missing_observation_acceptance(
         self,
         plan: OperationPlan,
         task: Task,
         outcomes: list[ToolOutcome],
+        *,
+        cycle: int | None = None,
+        publication_validator: Callable[[Task, list[str]], None] | None = None,
     ) -> bool:
-        """Close a mechanically complete, non-finding task without another model turn."""
+        """Record eligible missing acceptance; ordinary evaluation still decides completion."""
 
         phase = next((item for item in plan.phases if item.id == task.phase), None)
         if phase is not None and self._requires_comparison_assessment(phase, task):
@@ -9336,12 +9384,20 @@ by the storage tool or listed above. Do not add criteria or broaden scope.
             for requirement in criterion.evidence_requirements
         ):
             return False
+        if (self.state.list_task_acceptance_results(task.task_uid)
+                or task.recovery_context.get("pending_controller_acceptance")
+                or self._is_hypothesis_producer(task)
+                or any(outcome.tool_name == "record_task_acceptance" for outcome in outcomes)):
+            return False
         self._resolve_controller_execution_evidence(plan, task, criterion, outcomes)
         context = self._acceptance_recovery_context(task, [], outcomes, None)
         refs = [item["reference"] for item in context if item["reference"].startswith(("artifact:", "memory:"))]
         if not refs:
             return False
+        replay_fields = {"cycle": cycle, "stage": "before_missing_acceptance", "criterion_id": criterion.id}
         try:
+            if publication_validator is not None:
+                publication_validator(task, list(dict.fromkeys(refs)))
             self.state.record_task_acceptance(task, {
                 "status": "satisfied",
                 "disposition": "observation",
@@ -9349,9 +9405,11 @@ by the storage tool or listed above. Do not add criteria or broaden scope.
                 "evidence_refs": list(dict.fromkeys(refs)),
             })
         except Exception as error:  # The bound tool remains the authoritative validator.
-            self._emit_controller_acceptance_replay(task, "rejected", self._short(error, 500))
+            self._emit_controller_acceptance_replay(task, "rejected", self._short(error, 500), **replay_fields)
             return False
-        self._emit_controller_acceptance_replay(task, "recorded", "missing acceptance replayed from task-local receipts")
+        self._emit_controller_acceptance_replay(
+            task, "recorded", "missing acceptance replayed from task-local receipts", **replay_fields,
+        )
         return True
 
     @staticmethod
@@ -22792,7 +22850,7 @@ tools and durable evidence before relying on it."""
             logger.debug("Failed to emit controller execution-evidence trace span", exc_info=True)
         self._emit_workflow_event(event)
 
-    def _emit_controller_acceptance_replay(self, task: Task, outcome: str, error: str) -> None:
+    def _emit_controller_acceptance_replay(self, task: Task, outcome: str, error: str, **fields: Any) -> None:
         """Emit the deterministic replay of a retained semantic acceptance submission."""
 
         attributes = {
@@ -22809,7 +22867,7 @@ tools and durable evidence before relying on it."""
         except Exception:
             logger.debug("Failed to emit controller acceptance-replay trace span", exc_info=True)
         self._emit_workflow_event({
-            "type": "controller_acceptance_replay",
+            "type": "controller_acceptance_replay", **fields,
             "task_uid": task.task_uid,
             "phase": task.phase,
             "outcome": outcome,

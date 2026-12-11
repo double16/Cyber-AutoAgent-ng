@@ -2178,3 +2178,20 @@ Technique feedback evaluators and independent reviewers receive separate bounded
 Each role may perform four reads and four searches, with two of each per artifact and 8,000-character
 result limits. Both tools share the task artifact allowlist. Corrections and finalization use retained
 evidence without inspection tools; historical worker capabilities do not grant current tool access.
+
+Publication repair allows 12 tool calls, including at most eight inspection calls. Each attempt
+receives a unique output path; completion still requires changed validation and acceptance.
+
+Technique matching and automatic delivery emit task-correlated stage and exception-category diagnostics
+without exporting exception messages. Unchanged failed inputs are suppressed within the hook instance;
+changed lookup context can retry. Capture failures are isolated and deduplicated, preserving other
+observations and the executor's original input and tool results.
+
+Eligible missing acceptance is reconciled from task-local evidence before requesting worker correction.
+Replayed acceptance still passes ordinary evidence guards and task evaluation.
+
+Missing-acceptance replay runs after worker evidence retention and pending-submission reconciliation,
+before the missing-criteria decision. Rejected unchanged inputs are suppressed within that task run;
+artifact content, contract, or execution-receipt changes permit reconsideration. Explicit semantic
+submissions and specialized acceptance owners retain precedence. Replay events identify cycle and
+criterion; successful recording does not independently establish semantic completion.
