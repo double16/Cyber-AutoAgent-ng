@@ -76,7 +76,7 @@ _REFERENCE_TEXT_PATTERN = re.compile(
     re.IGNORECASE,
 )
 _ESCAPED_REFERENCE_TEXT_PATTERN = re.compile(
-    r'(?P<escape>\\+)"(?P<reference>artifact(?:_id)?:[^"\n]+?)(?P=escape)"',
+    r"""(?P<escape>\\+)(?P<delimiter>["'])(?P<reference>artifact(?:_id)?:[^\n]+?)(?P=escape)(?P=delimiter)""",
     re.IGNORECASE,
 )
 _BARE_REFERENCE_TEXT_PATTERN = re.compile(

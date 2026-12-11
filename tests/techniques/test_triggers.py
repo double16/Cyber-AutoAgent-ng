@@ -918,3 +918,24 @@ def test_matching_failure_keeps_input_and_suppresses_unchanged_retry(scripted_se
     context.lookup.purpose = "Changed scope"
     hook.before_model(event)
     assert flush.call_count == 2
+
+
+@pytest.mark.parametrize("quote", ["'", '"'])
+def test_capture_from_escaped_read_artifact_result(scripted_service, tmp_path, monkeypatch, quote):
+    context = RecommendationContext(scripted_service.service, ["reconnaissance"], [], tmp_path / "escaped.json")
+    captured = []
+    monkeypatch.setattr(context, "inspect", lambda reference, **kwargs: captured.append(reference))
+    wrapper = "\\" + quote
+    result_text = (
+        "{'lines': [{'content': '"
+        + wrapper + "artifact:artifacts/source.js" + wrapper
+        + "'}]}"
+    )
+    result = {"status": "success", "content": [{"text": result_text}]}
+    event = SimpleNamespace(
+        tool_use={"name": "read_artifact", "toolUseId": "read-escaped", "input": {}}, result=result,
+    )
+    TechniqueObservationHook(context).after_tool(event)
+    assert captured == ["artifact:artifacts/source.js"]
+    assert result["status"] == "success"
+    assert result["content"][0]["text"] == result_text

@@ -247,10 +247,11 @@ def test_require_artifact_reference_uses_shared_normalization(reference, expecte
 
 
 @pytest.mark.parametrize("depth", [1, 2, 3])
-def test_escaped_reference_wrappers_preserve_spans_and_path(depth):
+@pytest.mark.parametrize("quote", ['"', "'"])
+def test_escaped_reference_wrappers_preserve_spans_and_path(depth, quote):
     from modules.tools.artifact_references import extract_artifact_references, replace_artifact_references
 
-    wrapper = "\\" * depth + '"'
+    wrapper = "\\" * depth + quote
     reference = "artifact:artifacts/source with spaces.txt"
     text = f"Before {wrapper}{reference}{wrapper} after"
     assert extract_artifact_references(text) == [reference]
