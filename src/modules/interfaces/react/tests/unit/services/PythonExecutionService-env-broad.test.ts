@@ -116,6 +116,10 @@ describe('PythonExecutionService broad environment construction', () => {
             toolMaxResultChars: 400,
             toolArtifactThreshold: 800,
             observability: true,
+            phoenixObservability: true,
+            phoenixHost: 'http://phoenix.example:6006',
+            phoenixProjectName: 'ops-project',
+            phoenixApiKey: 'key-1',
             autoEvaluation: true,
             enableLangfusePrompts: true,
             langfuseHost: 'https://langfuse.example',
@@ -177,6 +181,10 @@ describe('PythonExecutionService broad environment construction', () => {
         expect(opts.env.CYBER_CONVERSATION_WINDOW).toBe('20');
         expect(opts.env.ENABLE_OBSERVABILITY).toBe('true');
         expect(opts.env.LANGFUSE_HOST).toBe('https://langfuse.example');
+        expect(opts.env.ENABLE_PHOENIX).toBe('true');
+        expect(opts.env.PHOENIX_HOST).toBe('http://phoenix.example:6006');
+        expect(opts.env.PHOENIX_PROJECT_NAME).toBe('ops-project');
+        expect(opts.env.PHOENIX_API_KEY).toBe('key-1');
         expect(opts.env.EVALUATION_BATCH_SIZE).toBe('7');
         expect(opts.env.EVAL_SUMMARY_MAX_CHARS).toBe('9000');
         expect(opts.env.CYBER_AGENT_PRICING_OUTPUT).toBe('0.009');

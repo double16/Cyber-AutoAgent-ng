@@ -250,6 +250,13 @@ const CONFIG_FIELDS: ConfigField[] = [
   { key: 'langfusePublicKey', label: 'Langfuse Public Key', type: 'password', section: 'Observability' },
   { key: 'langfuseSecretKey', label: 'Langfuse Secret Key', type: 'password', section: 'Observability' },
   { key: 'enableLangfusePrompts', label: 'Enable Prompt Management', type: 'boolean', section: 'Observability' },
+  {
+    key: 'phoenixObservability', label: 'Enable Phoenix Observability', type: 'boolean', section: 'Observability',
+    description: 'Export traces to Arize Phoenix (development-focused). Opt-in; requires a Phoenix server.'
+  },
+  { key: 'phoenixHost', label: 'Phoenix Host', type: 'text', section: 'Observability' },
+  { key: 'phoenixProjectName', label: 'Phoenix Project Name', type: 'text', section: 'Observability' },
+  { key: 'phoenixApiKey', label: 'Phoenix API Key', type: 'password', section: 'Observability' },
 
   // Evaluation
   {
@@ -832,6 +839,11 @@ export const ConfigEditor: React.FC<ConfigEditorProps> = ({ onClose }) => {
       }
       if (!config.langfusePublicKey || !config.langfuseSecretKey) {
         return 'Observability requires Langfuse Public and Secret keys.';
+      }
+    }
+    if (config.phoenixObservability) {
+      if (!config.phoenixHost) {
+        return 'Phoenix observability is enabled but Phoenix Host is not set.';
       }
     }
     return '';

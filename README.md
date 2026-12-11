@@ -148,19 +148,24 @@ GEMINI_API_KEY=your_api_key_here
 
 ```bash
 # Run with React terminal UI and full observability
-docker compose -f docker/docker-compose.yml run --rm cyber-autoagent
+docker compose --profile langfuse -f docker/docker-compose.yml run --rm cyber-autoagent
 
 # With root access for dynamic tool installation
-docker compose -f docker/docker-compose.yml run --user root --rm cyber-autoagent
+docker compose --profile langfuse -f docker/docker-compose.yml run --user root --rm cyber-autoagent
 ```
 
 **Note:** The `.env` file in the project root is automatically loaded by docker-compose.
 
-The compose stack automatically provides:
+The `langfuse` profile automatically provides:
 - **Langfuse observability** at http://localhost:3000 (login: admin@cyber-autoagent.com / changeme)
 - **Persistent databases** (PostgreSQL, ClickHouse, Redis, MinIO)
+
+The compose stack automatically provides:
 - **Network access** to challenge containers
 - **React terminal UI** as the default interface
+
+Observability backends are opt-in via profiles: `--profile langfuse` for the Langfuse stack,
+`--profile phoenix` for Phoenix, or both.
 
 ## Documentation
 
@@ -187,7 +192,7 @@ The compose stack automatically provides:
   attack-surface summary grounded in current-operation records
 - **Swarm Intelligence**: Deploy parallel agents as an execution capability for complex tasks
 - **Real-Time Monitoring**: React interface displays live agent reasoning and tool execution
-- **Observability**: Built-in Langfuse tracing and Ragas evaluation metrics
+- **Observability**: Built-in Langfuse tracing (optional Phoenix export) and Ragas evaluation metrics
 
 ## Architecture
 
@@ -408,16 +413,19 @@ Cyber-AutoAgent supports multiple model providers for maximum flexibility:
 
 > **[Complete Observability & Evaluation Guide](docs/observability-evaluation.md)** - Langfuse tracing, Ragas metrics, and automated performance evaluation
 
-Cyber-AutoAgent includes **built-in observability and evaluation** using self-hosted Langfuse for tracing and Ragas for automated performance metrics. This provides complete visibility into agent operations and continuous assessment of cybersecurity effectiveness.
+Cyber-AutoAgent includes **built-in observability and evaluation** using self-hosted Langfuse for tracing (with an optional Arize Phoenix export) and Ragas for automated performance metrics. This provides complete visibility into agent operations and continuous assessment of cybersecurity effectiveness.
 
 ### Key Features
 
-**Observability (Langfuse)**:
+**Observability (Langfuse, optional Phoenix)**:
 - **Complete operation traces**: Every penetration test operation is traced end-to-end
 - **Tool execution timeline**: Visual timeline of nmap, sqlmap, nikto usage
 - **Token usage metrics**: Track LLM token consumption and costs
 - **Memory operations**: Monitor agent memory storage and retrieval patterns
 - **Error tracking**: Failed tool executions and error analysis
+- **Optional Phoenix export**: Development-focused trace export alongside Langfuse, independently toggleable. The
+  dev Compose stack runs Phoenix with authentication disabled; to enable auth, edit the `phoenix` service in
+  `docker/docker-compose.yml` and set `PHOENIX_ENABLE_AUTH=true` plus `PHOENIX_SECRET=<secret>`.
 
 **Evaluation (Ragas)**:
 - **Tool Selection Accuracy**: How well the agent chooses appropriate cybersecurity tools
@@ -428,17 +436,24 @@ Cyber-AutoAgent includes **built-in observability and evaluation** using self-ho
 
 ### Quick Start
 
-When running with Docker Compose, observability and evaluation are enabled by default:
+Observability backends are opt-in via Docker Compose profiles:
 
 ```bash
-# Start with observability and evaluation
+# Start with Langfuse tracing (full observability stack)
 cd docker
-docker compose -f docker-compose.yml up -d
-
+docker compose --profile langfuse -f docker-compose.yml up -d
 # Access Langfuse UI at http://localhost:3000
 # Login: admin@cyber-autoagent.com / changeme
 
-# Enable evaluation for your operations
+# Or start Phoenix only (development-focused)
+docker compose --profile phoenix -f docker-compose.yml up -d
+# Access Phoenix UI at http://localhost:6006
+# Enable Phoenix export: export ENABLE_PHOENIX=true
+
+# Or enable both
+docker compose --profile langfuse --profile phoenix -f docker-compose.yml up -d
+
+# Enable evaluation for your operations (requires Langfuse)
 export ENABLE_AUTO_EVALUATION=true
 ```
 
@@ -446,12 +461,16 @@ export ENABLE_AUTO_EVALUATION=true
 
 **Essential Environment Variables**:
 
-| Variable                       | Default                                        | Description                       |
-|--------------------------------|------------------------------------------------|-----------------------------------|
-| `ENABLE_OBSERVABILITY`         | `true`                                         | Enable/disable Langfuse tracing   |
-| `ENABLE_AUTO_EVALUATION`       | `false`                                        | Enable automatic Ragas evaluation |
-| `LANGFUSE_HOST`                | `http://langfuse-web:3000`                     | Langfuse server URL               |
-| `CYBER_AGENT_EVALUATION_MODEL` | `us.anthropic.claude-sonnet-4-5-20250929-v1:0` | Model for evaluation              |
+| Variable                       | Default                                        | Description                                  |
+|--------------------------------|------------------------------------------------|----------------------------------------------|
+| `ENABLE_OBSERVABILITY`         | `false`                                        | Enable/disable Langfuse tracing (`langfuse` profile) |
+| `ENABLE_PHOENIX`               | `false`                                        | Enable/disable Phoenix trace export          |
+| `PHOENIX_HOST`                 | `http://phoenix:6006` (Docker)                 | Phoenix server URL                            |
+| `PHOENIX_PROJECT_NAME`         | `cyber-autoagent`                              | Project name stamped on traces               |
+| `PHOENIX_API_KEY`              | _(empty)_                                      | Optional Phoenix API key                     |
+| `ENABLE_AUTO_EVALUATION`       | `false`                                        | Enable automatic Ragas evaluation            |
+| `LANGFUSE_HOST`                | `http://langfuse-web:3000`                     | Langfuse server URL                          |
+| `CYBER_AGENT_EVALUATION_MODEL` | `us.anthropic.claude-sonnet-4-5-20250929-v1:0` | Model for evaluation                         |
 
 ### Evaluation Metrics
 
@@ -858,7 +877,7 @@ cyber-autoagent/
 │   ├── observability.md      # Langfuse monitoring setup
 │   └── deployment.md         # Docker and production deployment
 ├── docker/                   # Docker deployment files
-│   ├── docker-compose.yml    # Full stack (agent + Langfuse)
+│   ├── docker-compose.yml    # Agent + opt-in Langfuse/Phoenix profiles
 │   └── Dockerfile            # Agent container build
 ├── pyproject.toml            # Dependencies and project config
 ├── uv.lock                   # Dependency lockfile
@@ -892,7 +911,7 @@ artifact and tool paths stay inside that operation workspace.
 | `src/modules/evaluation/evaluation.py`  | Ragas evaluation system                       |
 | `src/modules/prompts/factory.py`        | Prompt construction, module loading, and Langfuse integration |
 | `.env.example`                          | Environment configuration template            |
-| `docker/docker-compose.yml`             | Complete observability stack                  |
+| `docker/docker-compose.yml`             | Agent + opt-in observability profiles        |
 | `docker/Dockerfile`                     | Agent container build                         |
 | `docs/architecture.md`                  | Technical architecture deep dive              |
 

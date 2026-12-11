@@ -593,6 +593,29 @@ export class DirectDockerService extends EventEmitter {
         });
       }
 
+      // Phoenix observability settings from config (opt-in)
+      env.push(`ENABLE_PHOENIX=${config.phoenixObservability ? 'true' : 'false'}`);
+      if (config.phoenixObservability) {
+        if (config.phoenixHost) {
+          env.push(`PHOENIX_HOST=${config.phoenixHost}`);
+        }
+        env.push(`PHOENIX_PROJECT_NAME=${config.phoenixProjectName || 'cyber-autoagent'}`);
+        if (config.phoenixApiKey) {
+          env.push(`PHOENIX_API_KEY=${config.phoenixApiKey}`);
+        }
+        this.emit('event', {
+          type: 'output',
+          content: '[Observability] Enabled Phoenix trace export',
+          timestamp: Date.now()
+        });
+      } else {
+        this.emit('event', {
+          type: 'output',
+          content: '[Observability] Phoenix disabled by user configuration',
+          timestamp: Date.now()
+        });
+      }
+
       // Evaluation settings from config
       env.push(`ENABLE_AUTO_EVALUATION=${config.autoEvaluation ? 'true' : 'false'}`);
       if (config.autoEvaluation) {

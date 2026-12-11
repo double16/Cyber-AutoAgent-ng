@@ -1,6 +1,10 @@
 # Observability & Evaluation Guide
 
-Cyber-AutoAgent provides built-in observability via Langfuse tracing and automated evaluation using Ragas metrics to monitor and improve penetration testing operations.
+Cyber-AutoAgent provides built-in observability via Langfuse tracing (with an optional Arize Phoenix export) and automated evaluation using Ragas metrics to monitor and improve penetration testing operations.
+
+Both observability backends are opt-in Docker Compose profiles. Langfuse (the full-stack tracing/evaluation
+backend) is enabled with `--profile langfuse`; Phoenix (development-focused) is enabled with `--profile phoenix`.
+The default `docker compose up` starts only the app.
 
 Max-token failures are recorded as failure-aware generation diagnostics. They include the stop reason, failure type,
 classification, available token counters, and bounded redacted reasoning/output excerpts. Prompt-review exports attach
@@ -47,6 +51,46 @@ graph LR
     style C fill:#bbf,stroke:#333,stroke-width:2px
     style D fill:#e8f5e8,stroke:#333,stroke-width:2px
 ```
+
+### Observability Stack: Langfuse & Phoenix
+
+Cyber-AutoAgent supports two independent tracing backends that share a single tracer provider:
+
+- **Langfuse** (opt-in via the `langfuse` Docker Compose profile) - self-hosted production tracing.
+- **Phoenix** (opt-in, disabled by default) - [Arize Phoenix](https://arize.com/docs/phoenix), a development-focused
+  observability backend with a smaller footprint. Enable it with `ENABLE_PHOENIX=true` and start the optional
+  Docker Compose profile:
+
+```bash
+docker compose --profile phoenix -f docker/docker-compose.yml up -d
+# Phoenix UI at http://localhost:6006
+```
+
+Both backends receive the same traces from the shared OpenTelemetry provider. The project name is stamped once as
+the `openinference.project.name` resource attribute on that shared provider, so Langfuse and Phoenix payloads stay
+structurally identical (Langfuse ignores the attribute harmlessly). Phoenix trace export is disabled by default
+everywhere; an unavailable Phoenix server is reported with a warning and the assessment continues with local
+telemetry only.
+
+| Variable              | Default                                 | Description                                          |
+|-----------------------|-----------------------------------------|------------------------------------------------------|
+| `ENABLE_PHOENIX`      | `false`                                 | Enable/disable Phoenix trace export                  |
+| `PHOENIX_HOST`        | `http://phoenix:6006` (Docker)          | Phoenix base URL (or a full `/v1/traces` endpoint)   |
+| `PHOENIX_PROJECT_NAME`| `cyber-autoagent`                       | Project name stamped onto traces                     |
+| `PHOENIX_API_KEY`     | _(empty)_                               | Optional API key sent as a Bearer token              |
+
+The dev Compose stack runs Phoenix with authentication disabled (`PHOENIX_ENABLE_AUTH=false`) since it binds to a
+non-loopback interface, which otherwise enables authentication automatically. To protect the stack, edit the `phoenix`
+service in `docker/docker-compose.yml` and set `PHOENIX_ENABLE_AUTH=true` together with `PHOENIX_SECRET=<secret>`
+(a JWT-signing secret; a `PHOENIX_DEFAULT_ADMIN_INITIAL_PASSWORD` can also set the built-in admin password,
+default `admin`), then recreate the container. Traces then require the API key (`PHOENIX_API_KEY`).
+
+`PHOENIX_HOST` accepts a base URL or a full OTLP collector endpoint (e.g. `http://phoenix:6006/v1/traces`); a
+trailing `/v1/traces` path is stripped before use. When `PHOENIX_HOST` is unset, the value from
+`PHOENIX_COLLECTOR_ENDPOINT` is used instead. The project name is validated against
+`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$` and falls back to `cyber-autoagent` with a warning on invalid input. An
+explicit, valid `openinference.project.name` in `OTEL_RESOURCE_ATTRIBUTES` always wins, so direct OpenTelemetry
+configuration is never silently overwritten.
 
 ### Evaluation Flow
 ```mermaid
@@ -97,8 +141,8 @@ sequenceDiagram
 ## Quick Start
 
 ```bash
-# 1. Start monitoring stack
-docker compose -f docker/docker-compose.yml up -d
+# 1. Start the monitoring stack (Langfuse profile)
+docker compose --profile langfuse -f docker/docker-compose.yml up -d
 
 # 2. Run with full observability
 docker run --rm \
@@ -111,6 +155,10 @@ docker run --rm \
 
 # 3. View at http://localhost:3000 (admin@cyber-autoagent.com / changeme)
 ```
+
+Alternatively, start Phoenix only with `--profile phoenix` and point the app at it with `ENABLE_PHOENIX=true` /
+`PHOENIX_HOST=http://phoenix:6006` (Phoenix UI at http://localhost:6006). Enable both profiles together with
+`--profile langfuse --profile phoenix`.
 
 **What you get:**
 - Real-time trace of every tool execution
@@ -225,7 +273,10 @@ configured `CYBER_AGENT_PRICING_INPUT`, `CYBER_AGENT_PRICING_OUTPUT`, `CYBER_AGE
 
 ```bash
 # Essential environment variables
-ENABLE_OBSERVABILITY=true        # Default: true
+ENABLE_OBSERVABILITY=false       # Default: false; requires the `langfuse` profile
+ENABLE_PHOENIX=false             # Default: false (opt-in; requires the `phoenix` profile)
+PHOENIX_HOST=http://phoenix:6006
+PHOENIX_PROJECT_NAME=cyber-autoagent
 ENABLE_AUTO_EVALUATION=false     # Default: false (enable for scoring)
 LANGFUSE_HOST=http://langfuse-web:3000
 LANGFUSE_PUBLIC_KEY=cyber-public
@@ -236,8 +287,9 @@ export LANGFUSE_ENCRYPTION_KEY=$(openssl rand -hex 32)
 export LANGFUSE_ADMIN_PASSWORD=$(openssl rand -base64 32)
 ```
 
-When remote observability is enabled but the Langfuse health check or OTLP exporter setup fails, the assessment
-continues with local Strands token and cost telemetry. A warning identifies the unavailable remote exporter.
+When remote observability is enabled but the Langfuse or Phoenix health check or exporter setup fails, the
+assessment continues with local Strands token and cost telemetry. A warning identifies the unavailable remote
+exporter.
 
 **Model Support:**
 - AWS Bedrock: `-e SERVER=remote` (default)
@@ -247,7 +299,8 @@ continues with local Strands token and cost telemetry. A warning identifies the 
 
 | Issue         | Fix                                                |
 |---------------|----------------------------------------------------|
-| No traces     | Check `LANGFUSE_HOST` and network connectivity     |
+| No traces     | Check `ENABLE_OBSERVABILITY=true`, the `langfuse` profile is running, and `LANGFUSE_HOST` |
+| No traces (Phoenix) | Check `ENABLE_PHOENIX=true`, the `phoenix` profile is running, and `PHOENIX_HOST`      |
 | No evaluation | Set `ENABLE_AUTO_EVALUATION=true`                  |
 | Auth errors   | Verify PUBLIC_KEY and SECRET_KEY match             |
 | Slow traces   | Reduce `LANGFUSE_INGESTION_QUEUE_DELAY_MS` to 1000 |

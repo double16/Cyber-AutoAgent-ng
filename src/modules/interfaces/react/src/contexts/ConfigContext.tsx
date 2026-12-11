@@ -241,6 +241,12 @@ export interface Config {
   langfusePromptLabel?: string; // Prompt label (production, staging, dev)
   langfusePromptCacheTTL?: number; // Cache TTL in seconds
 
+  // Phoenix Observability Settings
+  phoenixObservability?: boolean; // Enable Phoenix trace export (opt-in, disabled by default)
+  phoenixHost?: string; // Phoenix base URL used by the app
+  phoenixProjectName?: string; // Project name stamped onto traces (openinference.project.name)
+  phoenixApiKey?: string; // Optional API key for authenticated Phoenix deployments
+
   // Evaluation Settings
   autoEvaluation: boolean; // Enable automatic evaluation after operations
   evaluationBatchSize?: number; // Number of items per evaluation batch
@@ -462,6 +468,12 @@ export const defaultConfig: Config = {
   enableLangfusePrompts: deploymentDefaults.observabilityDefault || false,
   langfusePromptLabel: 'production',
   langfusePromptCacheTTL: 300,
+
+  // Phoenix observability settings - opt-in, disabled by default everywhere
+  phoenixObservability: false,
+  phoenixHost: process.env.PHOENIX_HOST || deploymentDefaults.phoenixHost || 'http://localhost:6006',
+  phoenixProjectName: process.env.PHOENIX_PROJECT_NAME || 'cyber-autoagent',
+  phoenixApiKey: process.env.PHOENIX_API_KEY,
 
   // Evaluation Settings - deployment-aware defaults  
   autoEvaluation: deploymentDefaults.evaluationDefault || false, // Smart defaults based on deployment mode

@@ -131,13 +131,20 @@ docker run --rm --entrypoint python \
   --provider litellm
 ```
 
-### 4. Docker Compose (Full Stack)
+### 4. Docker Compose (Observability Profiles)
 
 Best for: Observability, team deployments, production monitoring
 
 ```bash
 # Uses docker/.env for configuration
-docker compose -f docker/docker-compose.yml up -d
+# Langfuse profile: full-stack observability stack
+docker compose --profile langfuse -f docker/docker-compose.yml up -d
+
+# Or Phoenix only (development-focused, opt-in)
+docker compose --profile phoenix -f docker/docker-compose.yml up -d
+
+# Or both profiles
+docker compose --profile langfuse --profile phoenix -f docker/docker-compose.yml up -d
 ```
 
 ## Universal Provider Support
@@ -189,15 +196,16 @@ Cyber-AutoAgent supports **300+ LLM providers** via LiteLLM. Examples:
 git clone https://github.com/double16/Cyber-AutoAgent-ng.git
 cd cyber-autoagent
 
-# Build and run with Docker Compose (includes observability)
+# Build and run with Docker Compose (observability profiles)
 cd docker
-docker compose -f docker-compose.yml up -d
+docker compose --profile langfuse -f docker-compose.yml up -d
 
 # Run a penetration test
 docker run --rm \
   --network cyber-autoagent_default \
   -e AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID} \
   -e AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY} \
+  -e ENABLE_OBSERVABILITY=true \
   -e LANGFUSE_HOST=http://langfuse-web:3000 \
   -e LANGFUSE_PUBLIC_KEY=cyber-public \
   -e LANGFUSE_SECRET_KEY=cyber-secret \
@@ -403,9 +411,17 @@ export CYBER_CONTEXT_WINDOW_FALLBACKS='[
 | `QDRANT_URL`                                       | Qdrant service endpoint; unset uses `outputs/qdrant`       | No                                                              |
 | `QDRANT_API_KEY`                                   | Optional Qdrant service API key                            | Only for authenticated services                                 |
 | `QDRANT_COLLECTION`                                | Qdrant semantic-memory collection                          | No (default: `cyber_autoagent_memories`)                        |
+| `ENABLE_OBSERVABILITY`                             | Enable Langfuse tracing (`true`/`false`)                   | Opt-in via the `langfuse` profile (default: `false`)             |
 | `LANGFUSE_HOST`                                    | Langfuse observability endpoint                            | For observability                                               |
 | `LANGFUSE_PUBLIC_KEY`                              | Langfuse API public key                                    | For observability                                               |
 | `LANGFUSE_SECRET_KEY`                              | Langfuse API secret key                                    | For observability                                               |
+| `ENABLE_PHOENIX`                                   | Enable Phoenix trace export (`true`/`false`)               | Optional (opt-in development tracing)                           |
+| `PHOENIX_HOST`                                     | Phoenix server URL (base URL or `/v1/traces` endpoint)     | Optional (default: `http://phoenix:6006` in Docker)              |
+| `PHOENIX_PROJECT_NAME`                             | Project name stamped on traces                             | Optional (default: `cyber-autoagent`)                           |
+| `PHOENIX_API_KEY`                                  | Optional Phoenix API key (Bearer token)                    | Only for authenticated Phoenix deployments                      |
+
+> The dev Compose stack runs Phoenix with authentication disabled. To enable auth, edit the `phoenix` service in
+> `docker/docker-compose.yml` (`PHOENIX_ENABLE_AUTH=true` plus `PHOENIX_SECRET=<secret>`) and recreate the container.
 | `HTTP_PROXY`, `http_proxy`                         | Outbound HTTP proxy endpoint                                | No                                                              |
 | `HTTPS_PROXY`, `https_proxy`                       | Outbound HTTPS proxy endpoint                               | No                                                              |
 | `NO_PROXY`, `no_proxy`                             | Comma-separated hosts bypassing outbound proxies            | No (Langfuse hosts automatically bypassed)                      |

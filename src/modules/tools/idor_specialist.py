@@ -34,9 +34,8 @@ import requests
 import urllib3
 from strands import ToolContext, tool
 
-from modules.utils.proxy import resolve_request_proxies
-
 from modules.tools.credentials import build_checked_out_idor_login_contexts, record_checked_out_credential_usage
+from modules.utils.proxy import resolve_request_proxies
 
 module_path = Path(__file__).resolve().parent / "advanced_payload_coordinator.py"
 

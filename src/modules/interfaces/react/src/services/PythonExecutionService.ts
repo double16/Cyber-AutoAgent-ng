@@ -822,6 +822,13 @@ export class PythonExecutionService extends EventEmitter {
           LANGFUSE_PROMPT_LABEL: config.langfusePromptLabel || '',
           LANGFUSE_PROMPT_CACHE_TTL: String(config.langfusePromptCacheTTL || '')
         }),
+        // Phoenix observability settings from config (opt-in)
+        ENABLE_PHOENIX: config.phoenixObservability ? 'true' : 'false',
+        ...(config.phoenixObservability && {
+          PHOENIX_HOST: config.phoenixHost || '',
+          PHOENIX_PROJECT_NAME: config.phoenixProjectName || '',
+          PHOENIX_API_KEY: config.phoenixApiKey || ''
+        }),
         // Evaluation settings when auto-evaluation is enabled
         ...(config.autoEvaluation && {
           RAGAS_EVALUATOR_MODEL: config.evaluationModel || '',

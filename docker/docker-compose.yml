@@ -270,12 +270,18 @@ services:
       - QDRANT_API_KEY=${QDRANT_API_KEY:-}
       - QDRANT_COLLECTION=${QDRANT_COLLECTION:-}
 
-      # Observability configuration (auto-detected by default, forced true in compose mode)
-      - ENABLE_OBSERVABILITY=${ENABLE_OBSERVABILITY:-true}
+      # Observability configuration (opt-in; requires the `langfuse` profile)
+      - ENABLE_OBSERVABILITY=${ENABLE_OBSERVABILITY:-false}
       - LANGFUSE_HOST=${LANGFUSE_HOST:-http://langfuse-web:3000}
       - LANGFUSE_PUBLIC_KEY=${LANGFUSE_PUBLIC_KEY:-cyber-public}
       - LANGFUSE_SECRET_KEY=${LANGFUSE_SECRET_KEY:-cyber-secret}
-      
+
+      # Phoenix observability configuration (opt-in; requires the `phoenix` profile)
+      - ENABLE_PHOENIX=${ENABLE_PHOENIX:-false}
+      - PHOENIX_HOST=${PHOENIX_HOST:-http://phoenix:6006}
+      - PHOENIX_PROJECT_NAME=${PHOENIX_PROJECT_NAME:-cyber-autoagent}
+      - PHOENIX_API_KEY=${PHOENIX_API_KEY:-}
+
       # Prompt management configuration (enabled by default)
       - ENABLE_LANGFUSE_PROMPTS=${ENABLE_LANGFUSE_PROMPTS:-true}
       - LANGFUSE_PROMPT_LABEL=${LANGFUSE_PROMPT_LABEL:-production}
@@ -324,11 +330,45 @@ services:
     depends_on:
       langfuse-web:
         condition: service_started
+        required: false
+      phoenix:
+        condition: service_started
+        required: false
 
-  # Langfuse observability service (self-hosted) 
+  # Phoenix observability service (self-hosted, development-focused)
+  # Enable with: docker compose --profile phoenix up
+  phoenix:
+    image: arizephoenix/phoenix:22.3.0
+    container_name: cyber-phoenix
+    profiles: ["phoenix"]
+    restart: unless-stopped
+    ports:
+      - "0.0.0.0:6006:6006"
+    environment:
+      - PHOENIX_WORKING_DIR=/phoenix/data
+      # Dev/local stack: authentication is disabled explicitly. Phoenix binds to a
+      # non-loopback address (::) by default, which enables auth automatically when
+      # unset. To enable auth, set PHOENIX_ENABLE_AUTH=true and PHOENIX_SECRET=<secret>
+      # here instead.
+      - PHOENIX_ENABLE_AUTH=false
+    volumes:
+      - phoenix_data:/phoenix/data
+
+    deploy:
+      resources:
+        limits:
+          memory: 768M
+          cpus: '0.5'
+        reservations:
+          memory: 256M
+          cpus: '0.1'
+
+  # Langfuse observability service (self-hosted, opt-in via the `langfuse` profile)
+  # Enable with: docker compose --profile langfuse up
   langfuse-web:
     image: docker.langfuse.com/langfuse/langfuse:4.83.0
     container_name: cyber-langfuse
+    profiles: ["langfuse"]
     restart: unless-stopped
     depends_on:
       postgres:
@@ -450,6 +490,7 @@ services:
   langfuse-worker:
     image: docker.langfuse.com/langfuse/langfuse-worker:4.83.0
     container_name: cyber-langfuse-worker
+    profiles: ["langfuse"]
     restart: unless-stopped
     depends_on:
       postgres:
@@ -527,6 +568,7 @@ services:
   postgres:
     image: postgres:15-alpine
     container_name: cyber-langfuse-postgres
+    profiles: ["langfuse"]
     restart: unless-stopped
     environment:
       POSTGRES_USER: postgres
@@ -552,6 +594,7 @@ services:
   clickhouse:
     image: docker.io/clickhouse/clickhouse-server
     container_name: cyber-langfuse-clickhouse
+    profiles: ["langfuse"]
     restart: unless-stopped
     user: "101:101"
     environment:
@@ -587,6 +630,7 @@ services:
   redis:
     image: docker.io/redis:7
     container_name: cyber-langfuse-redis
+    profiles: ["langfuse"]
     restart: unless-stopped
     command: --requirepass myredissecret
     healthcheck:
@@ -608,6 +652,7 @@ services:
   minio:
     image: pgsty/silo:latest
     container_name: cyber-langfuse-minio
+    profiles: ["langfuse"]
     restart: unless-stopped
     entrypoint: sh
     command: -c 'mkdir -p /data/langfuse && silo server --address ":9000" --console-address ":9001" /data'
@@ -642,6 +687,8 @@ volumes:
   langfuse_minio_data:
     driver: local
   langfuse_keys:
+    driver: local
+  phoenix_data:
     driver: local
   root_cache:
     driver: local

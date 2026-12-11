@@ -174,8 +174,10 @@ parentheses below.
 | **Single Container** (`single-container`) | Runs the core agent inside an isolated Docker container. | Docker Desktop or another compatible container runtime. | You want a self-contained assessment environment with the agent and its security tools isolated from the host. |
 | **Full Stack** (`full-stack`) | Runs the agent and supporting services with Docker Compose. | Docker Compose and more disk, memory, and startup time than the other modes. | You want the complete platform with observability, evaluation, service networking, databases, caching, and storage. |
 
-The Full Stack option may be shown as **Enterprise Stack** during setup. Observability and automatic evaluation are
-enabled by default for the full stack; local Python and single-container modes use lighter defaults and do not start
+The Full Stack option may be shown as **Enterprise Stack** during setup. Observability is opt-in per backend behind
+Docker Compose profiles: the full Langfuse stack (`langfuse`) or Phoenix (`phoenix`) — start the stack with
+`docker compose --profile langfuse up` (plus `--profile phoenix`) and set `ENABLE_OBSERVABILITY=true` (and
+`ENABLE_PHOENIX=true`) to enable it. Local Python and single-container modes use lighter defaults and do not start
 the built-in supporting service stack. Provider credentials or a running local Ollama server are still required in
 every mode.
 
@@ -438,13 +440,16 @@ headers or command values rather than committing secrets.
 
 ## Docker management
 
-From the repository root, use the repository compose file:
+From the repository root, use the repository compose file. The app starts by default; add profiles for
+observability backends:
 
 ```bash
 docker compose -f docker/docker-compose.yml up -d
-docker compose -f docker/docker-compose.yml ps
-docker compose -f docker/docker-compose.yml logs -f
-docker compose -f docker/docker-compose.yml down
+docker compose --profile langfuse -f docker/docker-compose.yml up -d   # Langfuse full stack
+docker compose --profile phoenix -f docker/docker-compose.yml up -d   # Phoenix only
+docker compose --profile langfuse --profile phoenix -f docker/docker-compose.yml ps
+docker compose --profile langfuse --profile phoenix -f docker/docker-compose.yml logs -f
+docker compose --profile langfuse --profile phoenix -f docker/docker-compose.yml down
 ```
 
 ## Target preflight

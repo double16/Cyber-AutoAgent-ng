@@ -104,6 +104,10 @@ const baseConfig = {
     toolMaxResultChars: 1000,
     toolArtifactThreshold: 2000,
     observability: true,
+    phoenixObservability: true,
+    phoenixHost: 'http://phoenix.example:6006',
+    phoenixProjectName: 'ops-project',
+    phoenixApiKey: 'key-1',
     langfuseHost: 'https://langfuse.example',
     langfuseHostOverride: true,
     langfusePublicKey: 'public',
@@ -225,6 +229,10 @@ describe('DirectDockerService broad environment construction', () => {
         expect(env.CYBER_MCP_ENABLED).toBe('true');
         expect(env.ENABLE_OBSERVABILITY).toBe('true');
         expect(env.LANGFUSE_HOST).toBe('https://langfuse.example');
+        expect(env.ENABLE_PHOENIX).toBe('true');
+        expect(env.PHOENIX_HOST).toBe('http://phoenix.example:6006');
+        expect(env.PHOENIX_PROJECT_NAME).toBe('ops-project');
+        expect(env.PHOENIX_API_KEY).toBe('key-1');
         expect(env.ENABLE_AUTO_EVALUATION).toBe('true');
         expect(env.EVAL_SUMMARY_MAX_CHARS).toBe('9000');
         expect(env.CYBER_AGENT_PRICING_INPUT).toBe('0.003');
