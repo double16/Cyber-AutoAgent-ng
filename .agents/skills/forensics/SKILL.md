@@ -1,6 +1,6 @@
 ---
 name: forensics
-description: Structured guidance and playbooks for reviewing and investigating Cyber-AutoAgent operations. Triggers on "review operation", "investigate operation", "forensics", "what happened in the last run", "operation logs".
+description: Structured guidance and playbooks for reviewing and investigating Cyber-AutoAgent operations. Triggers on "review operation", "investigate operation", "forensics", "what happened in the last run", "operation logs", "observability".
 metadata:
   short-description: Operation forensics and log analysis
   compatibility: claude-code, codex-cli, pi-agent, opencode-agent
@@ -11,10 +11,10 @@ metadata:
 Structured guidance and playbooks for reviewing and investigating Cyber-AutoAgent operations.
 
 This skill provides a standardized approach to analyzing operation logs (`cyber_operations.log`), the
-authoritative SQLite workflow database, and Langfuse traces to understand an agent's reasoning, coverage,
-and reasons for termination.
+authoritative SQLite workflow database, and Langfuse and/or Phoenix traces (depending on which
+backends are enabled) to understand an agent's reasoning, coverage, and reasons for termination.
 
-**Triggers:** review operation, investigate operation, forensics, what happened in the last run, operation logs, log analysis
+**Triggers:** review operation, investigate operation, forensics, what happened in the last run, operation logs, observability
 
 ## What This Skill Provides
 
@@ -22,7 +22,52 @@ and reasons for termination.
 - A read-only playbook for querying persisted operation data from SQLite.
 - Methods for targeted log inspection using line-numbered searches.
 - Guidelines for reconciling planned phases with actual execution.
-- Integration with the `langfuse` skill for deep trace analysis.
+- Integration with the `langfuse` and `phoenix` skills for deep trace analysis when those backends are enabled.
+
+---
+
+## Which observability backends are available?
+
+Do not rely on `ENABLE_OBSERVABILITY` / `ENABLE_PHOENIX` from the shell: container deployments set those
+inside the container, not in this shell, so they may not match the running operation. Decide which trace
+sources to use from resolved hosts and health-check results instead — a passing health check is the only
+reliable signal.
+
+**Step 1: Resolve the host(s).** Read the env var specifying the host when present, otherwise the default:
+
+- Langfuse: `LANGFUSE_HOST`, else `http://localhost:3000`.
+- Phoenix: `PHOENIX_HOST`, else `PHOENIX_COLLECTOR_ENDPOINT` with any trailing `/v1/traces` stripped, else
+  `http://localhost:6006`.
+
+(Inside the Docker stack the service name is `http://phoenix:6006` / `http://langfuse-web:3000`; the app
+defaults to that when it runs in a container. Use the host reachable from your own shell.)
+
+**Step 2: Probe the health endpoints** (unauthenticated):
+
+```bash
+# Langfuse health (HTTP 200 = reachable)
+LANGFUSE_ENDPOINT="${LANGFUSE_HOST:-http://localhost:3000}"
+curl -fsS -o /dev/null -w "%{http_code}\n" "${LANGFUSE_ENDPOINT}/api/public/health" || echo "Langfuse unreachable"
+
+# Phoenix health (HTTP 200 = reachable)
+PHOENIX_ENDPOINT="${PHOENIX_HOST:-${PHOENIX_COLLECTOR_ENDPOINT}}"
+PHOENIX_ENDPOINT="${PHOENIX_ENDPOINT%/}"             # strip a trailing slash
+PHOENIX_ENDPOINT="${PHOENIX_ENDPOINT%/v1/traces}"    # strip any /v1/traces suffix
+PHOENIX_ENDPOINT="${PHOENIX_ENDPOINT:-http://localhost:6006}"
+curl -fsS -o /dev/null -w "%{http_code}\n" "${PHOENIX_ENDPOINT}/healthz" || echo "Phoenix unreachable"
+```
+
+**Step 3: Decide** purely from the health-check results (any non-200 or failed request counts as unreachable):
+
+| Langfuse | Phoenix | Trace sources |
+| yes | no | Langfuse only |
+| no | yes | Phoenix only |
+| yes | yes | Both — trace review in Phoenix; Langfuse remains the evaluation/scoring backend |
+| no | no | None — logs + SQLite only |
+
+If a health check fails, treat that backend as unreachable: report the failure, drop it from the trace
+sources, and continue with the remaining sources (logs + SQLite). Never block the forensic request on an
+unreachable backend.
 
 ---
 
@@ -145,7 +190,7 @@ continue with other evidence.
 
 Use the SQLite database for structured workflow state when it is available. This is an optional source: a
 missing `sqlite3` executable, missing database, corrupted database, or failed query must not fail the forensic
-request. Report the database as unavailable and continue with the operation log and Langfuse playbooks.
+request. Report the database as unavailable and continue with the operation log and the trace-review playbooks.
 
 SQLite access has a required order: **check availability → create a consistent snapshot → run the integrity check →
 discover the schema → query data**. Create the snapshot with SQLite's online backup API while the operation may be
@@ -177,7 +222,7 @@ Do not install packages or create a replacement database as part of forensic rev
 
 Use Python's standard-library `sqlite3.Connection.backup()` API. Create a private temporary directory for the
 snapshot. Keep it for the duration of the review and remove it afterward. If Python is unavailable or backup creation fails,
-report the database as unavailable and continue with the operation log and Langfuse playbooks. Do not fall back to
+report the database as unavailable and continue with the operation log and the trace-review playbooks. Do not fall back to
 copying the live database file.
 
 ```bash
@@ -363,7 +408,7 @@ support.
 
 Never use `.output`, `.dump` into a file, `INSERT`, `UPDATE`, `DELETE`, `CREATE`, `ALTER`, or other write-capable
 SQLite commands during forensic review. If any query returns an error, record the failed database lookup and
-continue with logs or Langfuse rather than failing the user's request.
+continue with logs or the enabled trace sources rather than failing the user's request.
 
 ---
 
@@ -378,7 +423,12 @@ Analyze if the operation achieved its goals vs. just running out of budget.
 
 ---
 
-### "Langfuse trace review"
+### "Trace review (Langfuse / Phoenix)"
+
+Use the backend(s) detected in "Which observability backends are available?". Skip this step entirely
+when neither backend is reachable.
+
+#### Langfuse — health check passing
 
 For deep inspection of LLM reasoning and tool calls, use the `langfuse` skill.
 
@@ -389,6 +439,41 @@ For deep inspection of LLM reasoning and tool calls, use the `langfuse` skill.
 codex mcp call langfuse get_session_details --session_id "{operation_id}"
 ```
 *(Requires the `langfuse` skill to be installed and configured)*
+
+#### Phoenix — health check passing
+
+For deep inspection of Phoenix traces, spans, latency, and sessions, use the `phoenix` skill
+(`.agents/skills/phoenix/SKILL.md`). It covers the Phoenix MCP server (primary path, `${PHOENIX_ENDPOINT}/mcp`),
+the REST fallback, and the per-playbook workflows:
+
+- Setup/connection details, auth, and troubleshooting: [references/setup.md](../phoenix/references/setup.md).
+- Playbooks for this forensics use case: [references/workflows.md](../phoenix/references/workflows.md).
+- Exact MCP tool parameters, REST filters, and response shapes: [references/tool-reference.md](../phoenix/references/tool-reference.md).
+
+The operation ID is the session ID: the app stamps `session.id` = the operation ID, so traces for this
+operation are fetched with
+
+```bash
+# Traces for this operation (project identifier defaults to "cyber-autoagent",
+# i.e. PHOENIX_PROJECT_NAME)
+curl -fsS \
+  -H "Authorization: Bearer ${PHOENIX_API_KEY}" \
+  "${PHOENIX_ENDPOINT}/v1/projects/{project_identifier}/traces?session_identifier={operation_id}"
+```
+
+(omit the `Authorization` header when the stack runs with auth disabled). Verify the filter against
+a live trace; if it returns nothing, the skills' REST fallback applies (`sort=start_time&order=desc`,
+inspect by `trace_id` or span attributes such as `name`).
+
+#### Both backends reachable
+
+Trace review is available in Phoenix for span/latency/error inspection. Keep Langfuse as the
+evaluation/scoring backend (Ragas scores, prompt review, session exports — untouched). Evidence is never
+double-counted across the two; when the backends disagree, say so explicitly rather than merging silently.
+
+#### Neither reachable
+
+Skip trace review entirely and rely on the operation log and the SQLite playbooks.
 
 ---
 
