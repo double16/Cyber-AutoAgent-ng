@@ -128,6 +128,11 @@ def test_cli_build_and_bootstrap_reuse_storage_without_fake_target(store, monkey
     client = SimpleNamespace(qdrant=store.qdrant, embeddings=store.embeddings, config={"embedding_dimensions": 3})
     config = SimpleNamespace(provider="ollama", model_id="model", module="ctf", target="https://assigned.invalid")
     operation_service = operation_techniques(client, config, Mock(), synchronize=synchronize)
+    for role in ("technique_reviewer", "technique_feedback_reviewer"):
+        attributes = operation_service.runner._trace_attributes(role)
+        assert attributes["user.id"] == "cyber-agent-https://assigned.invalid"
+        assert attributes["langfuse.user.id"] == attributes["user.id"]
+    assert "user.id" not in service.runner._trace_attributes("technique_reviewer")
     if not synchronize:
         from modules.prompts.factory import get_module_loader
 

@@ -137,6 +137,7 @@ from modules.tools.memory import (
 )
 from modules.tools.oast import close_oast_providers
 from modules.tools.tool_catalog import get_shell_command_help_context
+from modules.utils.openinference import OpenInferenceExporter
 from modules.utils.proxy import (
     configure_langfuse_proxy_bypass,
     configure_phoenix_proxy_bypass,
@@ -298,13 +299,20 @@ def is_phoenix_available(logger: Any | None = None) -> bool:
         return False
 
 
+def setup_langfuse_exporter(telemetry):
+    """Attach the shared compatibility adapter to Langfuse's OTLP exporter."""
+    telemetry.tracer_provider.add_span_processor(
+        BatchSpanProcessor(OpenInferenceExporter(OTLPSpanExporter()))
+    )
+
+
 def setup_phoenix_exporter(telemetry, logger: Any | None = None):
     """
     Create a Phoenix OTLP exporter on the shared tracer provider.
 
     The project name is stamped as an openinference.project.name resource
     attribute on the shared provider (set up in setup_telemetry) rather than a
-    request header, so Langfuse and Phoenix payloads stay structurally identical.
+    request header. Phoenix omits aggregate container usage to avoid double counting.
     """
     host = get_phoenix_host()
     configure_phoenix_proxy_bypass(phoenix_host=host, logger=logger)
@@ -315,7 +323,7 @@ def setup_phoenix_exporter(telemetry, logger: Any | None = None):
         headers["Authorization"] = f"Bearer {api_key}"
 
     exporter = OTLPSpanExporter(endpoint=endpoint, headers=headers)
-    telemetry.tracer_provider.add_span_processor(BatchSpanProcessor(exporter))
+    telemetry.tracer_provider.add_span_processor(BatchSpanProcessor(OpenInferenceExporter(exporter, phoenix=True)))
 
     if logger:
         logger.info("Phoenix exporter configured at %s", endpoint)
@@ -727,7 +735,7 @@ def setup_telemetry(logger):
         else:
             try:
                 setup_langfuse_connection(logger, deployment_mode)
-                telemetry.setup_otlp_exporter()
+                setup_langfuse_exporter(telemetry)
             except Exception as error:
                 logger.warning(
                     "Unable to configure OTLP exporter; continuing with local telemetry only: %s",

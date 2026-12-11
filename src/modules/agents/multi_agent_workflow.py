@@ -2141,7 +2141,7 @@ class MultiAgentWorkflowController:
             "workflow.phase.id": int(phase.id),
             "workflow.phase.title": self._short(phase.title or "", 160),
             "workflow.plan.objective": self._short(plan.objective or "", 200),
-            "gen_ai.operation.name": "workflow_task",
+            "workflow.operation.name": "workflow_task",
         }
 
     @contextmanager
@@ -2165,7 +2165,7 @@ class MultiAgentWorkflowController:
             with tracer.start_as_current_span(
                 trace_attributes["langfuse.trace.name"],
                 context=otel_context.Context(),
-                attributes=trace_attributes,
+                attributes={**trace_attributes, "openinference.span.kind": "CHAIN"},
             ):
                 yield trace_attributes
         finally:
@@ -2187,7 +2187,7 @@ class MultiAgentWorkflowController:
             "workflow.finding.uid": finding_uid,
             "agent.role": role,
             "langfuse.agent.type": role,
-            "gen_ai.operation.name": "attack_enrichment" if role == "attack_enricher" else "taxonomy_annotation",
+            "workflow.operation.name": "attack_enrichment" if role == "attack_enricher" else "taxonomy_annotation",
         }
         runtime_trace_attributes = getattr(self.runtime, "trace_attributes", None)
         restore_marker = object()
@@ -2198,7 +2198,9 @@ class MultiAgentWorkflowController:
                 runtime_trace_attributes[key] = value
         try:
             tracer = otel_trace.get_tracer(__name__)
-            with tracer.start_as_current_span("Taxonomy Annotation", attributes=attributes):
+            with tracer.start_as_current_span(
+                "Taxonomy Annotation", attributes={**attributes, "openinference.span.kind": "CHAIN"}
+            ):
                 yield
         finally:
             if isinstance(runtime_trace_attributes, dict):

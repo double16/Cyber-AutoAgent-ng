@@ -2070,6 +2070,7 @@ def test_cli_deployment_telemetry_and_signal_variants(monkeypatch):
     monkeypatch.setattr(cyberautoagent, "is_docker", lambda: False)
     assert cyberautoagent.detect_deployment_mode() == "cli"
 
+    monkeypatch.setattr(cyberautoagent, "setup_langfuse_exporter", Mock())
     telemetry = SimpleNamespace(setup_otlp_exporter=Mock())
     monkeypatch.setattr(cyberautoagent, "StrandsTelemetry", lambda tracer_provider=None: telemetry)
     monkeypatch.setattr(cyberautoagent, "detect_deployment_mode", lambda: "compose")
@@ -2077,7 +2078,7 @@ def test_cli_deployment_telemetry_and_signal_variants(monkeypatch):
     monkeypatch.setenv("ENABLE_OBSERVABILITY", "true")
     monkeypatch.setenv("CYBER_UI_MODE", "cli")
     assert cyberautoagent.setup_telemetry(logger) is telemetry
-    telemetry.setup_otlp_exporter.assert_called_once()
+    cyberautoagent.setup_langfuse_exporter.assert_called_once()
 
     monkeypatch.setattr(cyberautoagent, "is_docker", lambda: True)
     monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk")
@@ -2099,6 +2100,7 @@ def test_cli_deployment_telemetry_and_signal_variants(monkeypatch):
 
 def test_setup_telemetry_falls_back_when_langfuse_is_unavailable(monkeypatch):
     logger = SimpleNamespace(info=Mock(), debug=Mock(), warning=Mock())
+    monkeypatch.setattr(cyberautoagent, "setup_langfuse_exporter", Mock())
     telemetry = SimpleNamespace(setup_otlp_exporter=Mock())
     monkeypatch.setattr(cyberautoagent, "StrandsTelemetry", lambda tracer_provider=None: telemetry)
     monkeypatch.setattr(cyberautoagent, "detect_deployment_mode", lambda: "compose")
@@ -2108,7 +2110,7 @@ def test_setup_telemetry_falls_back_when_langfuse_is_unavailable(monkeypatch):
 
     assert cyberautoagent.setup_telemetry(logger) is telemetry
 
-    telemetry.setup_otlp_exporter.assert_not_called()
+    cyberautoagent.setup_langfuse_exporter.assert_not_called()
     logger.warning.assert_called_once_with(
         "Langfuse is unavailable; continuing with local telemetry only"
     )
@@ -2117,7 +2119,8 @@ def test_setup_telemetry_falls_back_when_langfuse_is_unavailable(monkeypatch):
 def test_setup_telemetry_falls_back_when_exporter_setup_fails(monkeypatch):
     logger = SimpleNamespace(info=Mock(), debug=Mock(), warning=Mock())
     error = RuntimeError("missing exporter")
-    telemetry = SimpleNamespace(setup_otlp_exporter=Mock(side_effect=error))
+    monkeypatch.setattr(cyberautoagent, "setup_langfuse_exporter", Mock(side_effect=error))
+    telemetry = SimpleNamespace(setup_otlp_exporter=Mock())
     monkeypatch.setattr(cyberautoagent, "StrandsTelemetry", lambda tracer_provider=None: telemetry)
     monkeypatch.setattr(cyberautoagent, "detect_deployment_mode", lambda: "compose")
     monkeypatch.setattr(cyberautoagent, "is_langfuse_available", lambda: True)
@@ -2134,6 +2137,7 @@ def test_setup_telemetry_falls_back_when_exporter_setup_fails(monkeypatch):
 
 def test_setup_telemetry_react_mode_observability_toggle(monkeypatch):
     logger = SimpleNamespace(info=Mock(), debug=Mock(), warning=Mock())
+    monkeypatch.setattr(cyberautoagent, "setup_langfuse_exporter", Mock())
     telemetry = SimpleNamespace(setup_otlp_exporter=Mock())
     monkeypatch.setattr(cyberautoagent, "StrandsTelemetry", lambda tracer_provider=None: telemetry)
     monkeypatch.setattr(cyberautoagent, "detect_deployment_mode", lambda: "cli")
@@ -2142,11 +2146,11 @@ def test_setup_telemetry_react_mode_observability_toggle(monkeypatch):
     monkeypatch.setenv("CYBER_UI_MODE", "react")
     monkeypatch.setenv("ENABLE_OBSERVABILITY", "false")
     cyberautoagent.setup_telemetry(logger)
-    telemetry.setup_otlp_exporter.assert_not_called()
+    cyberautoagent.setup_langfuse_exporter.assert_not_called()
 
     monkeypatch.setenv("ENABLE_OBSERVABILITY", "true")
     cyberautoagent.setup_telemetry(logger)
-    telemetry.setup_otlp_exporter.assert_called_once()
+    cyberautoagent.setup_langfuse_exporter.assert_called_once()
 
 
 def test_cli_main_runs_mocked_react_operation(monkeypatch, tmp_path):
@@ -4460,6 +4464,7 @@ def _phoenix_mocks(monkeypatch, logger=None):
     logger = logger or SimpleNamespace(info=Mock(), debug=Mock(), warning=Mock())
     fake_provider = SimpleNamespace(resource=SimpleNamespace(resource_attr="x"))
     monkeypatch.setattr(cyberautoagent, "build_shared_tracer_provider", lambda logger=None: fake_provider)
+    monkeypatch.setattr(cyberautoagent, "setup_langfuse_exporter", Mock())
     telemetry = SimpleNamespace(setup_otlp_exporter=Mock(), resource=None)
     monkeypatch.setattr(cyberautoagent, "StrandsTelemetry", lambda tracer_provider=None: telemetry)
     monkeypatch.setattr(cyberautoagent, "detect_deployment_mode", lambda: "cli")
@@ -4481,7 +4486,7 @@ def test_setup_telemetry_phoenix_enabled_independently_of_langfuse(monkeypatch):
     assert result is telemetry
     assert telemetry.resource is fake_provider.resource
     cyberautoagent.setup_langfuse_connection.assert_not_called()
-    telemetry.setup_otlp_exporter.assert_not_called()
+    cyberautoagent.setup_langfuse_exporter.assert_not_called()
     cyberautoagent.setup_phoenix_exporter.assert_called_once()
     # called with the telemetry instance and the logger
     call = cyberautoagent.setup_phoenix_exporter.call_args
@@ -4498,7 +4503,7 @@ def test_setup_telemetry_both_backends_enabled(monkeypatch):
 
     assert result is telemetry
     cyberautoagent.setup_langfuse_connection.assert_called_once()
-    telemetry.setup_otlp_exporter.assert_called_once()
+    cyberautoagent.setup_langfuse_exporter.assert_called_once()
     cyberautoagent.setup_phoenix_exporter.assert_called_once()
 
 

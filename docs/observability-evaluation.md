@@ -350,3 +350,12 @@ separately from metric failures and never create replacement zero scores.
 ---
 
 For detailed configuration and examples, see the [Langfuse docs](https://langfuse.com/docs) and [Ragas framework](https://github.com/explodinggradients/ragas).
+
+### OpenInference export
+
+Both backends receive explicit OpenInference span kinds, model names, token counts,
+and input/output values alongside existing GenAI and Langfuse fields. Workflow labels
+use `workflow.operation.name` so child model and tool operations retain their SDK kind.
+Model calls carry their own usage; Phoenix export omits container usage so cumulative
+trace totals count each call once. Langfuse retains its original GenAI usage attributes.
+Missing provider usage remains absent; zero usage is preserved.
