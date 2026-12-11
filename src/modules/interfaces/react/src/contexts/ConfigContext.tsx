@@ -471,7 +471,7 @@ export const defaultConfig: Config = {
 
   // Phoenix observability settings - opt-in, disabled by default everywhere
   phoenixObservability: false,
-  phoenixHost: process.env.PHOENIX_HOST || deploymentDefaults.phoenixHost || 'http://localhost:6006',
+  phoenixHost: process.env.PHOENIX_HOST || deploymentDefaults.phoenixHost || '',
   phoenixProjectName: process.env.PHOENIX_PROJECT_NAME || 'cyber-autoagent',
   phoenixApiKey: process.env.PHOENIX_API_KEY,
 
