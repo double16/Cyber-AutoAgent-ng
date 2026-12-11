@@ -244,3 +244,22 @@ def test_require_artifact_reference_uses_shared_normalization(reference, expecte
     from modules.tools.artifact_references import require_artifact_reference
 
     assert require_artifact_reference(reference) == expected
+
+
+@pytest.mark.parametrize("depth", [1, 2, 3])
+def test_escaped_reference_wrappers_preserve_spans_and_path(depth):
+    from modules.tools.artifact_references import extract_artifact_references, replace_artifact_references
+
+    wrapper = "\\" * depth + '"'
+    reference = "artifact:artifacts/source with spaces.txt"
+    text = f"Before {wrapper}{reference}{wrapper} after"
+    assert extract_artifact_references(text) == [reference]
+    assert replace_artifact_references(text, lambda _: "replacement") == ("Before replacement after", 1)
+    assert extract_artifact_references([text, {"artifact_ref": reference}]) == [reference]
+
+
+def test_escaped_reference_keeps_literal_internal_backslash():
+    from modules.tools.artifact_references import extract_artifact_references
+
+    reference = r"artifact:artifacts/a\b.txt"
+    assert extract_artifact_references('\\"' + reference + '\\"') == [reference]

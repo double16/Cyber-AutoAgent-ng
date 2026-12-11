@@ -426,7 +426,7 @@ class RecommendationContext:
                 }.values())
                 content = json.dumps(items)
                 self.observe(content, reference)
-                references.update({ref: ("source", "shared") for ref in extract_artifact_references(content)})
+                references.update({ref: ("source", "shared") for ref in extract_artifact_references(items)})
             except (OSError, ValueError, KeyError, TypeError):
                 self.state["limitations"].append(f"Assigned inventory unavailable: {reference}")
         for reference in sorted(references):

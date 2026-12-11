@@ -75,6 +75,10 @@ _REFERENCE_TEXT_PATTERN = re.compile(
     r"""(?P<plain>[^\s,|\\\]\}\)\[\{\(<>\"'`]+)))""",
     re.IGNORECASE,
 )
+_ESCAPED_REFERENCE_TEXT_PATTERN = re.compile(
+    r'(?P<escape>\\+)"(?P<reference>artifact(?:_id)?:[^"\n]+?)(?P=escape)"',
+    re.IGNORECASE,
+)
 _BARE_REFERENCE_TEXT_PATTERN = re.compile(
     r"""(?<![A-Za-z0-9_:/.-])(?:artifacts|outputs)/[^\s,|\\\]\}\)\[\{\(<>\"'`]+""",
     re.IGNORECASE,
@@ -88,7 +92,13 @@ def iter_artifact_reference_matches(
 ) -> Iterator[ArtifactReferenceMatch]:
     """Match explicit references, optionally including supported bare report paths."""
 
-    matches = list(_REFERENCE_TEXT_PATTERN.finditer(text))
+    # Escaped quote wrappers belong to serialized presentation, not the path.
+    escaped = list(_ESCAPED_REFERENCE_TEXT_PATTERN.finditer(text))
+    escaped_spans = [(match.start(), match.end()) for match in escaped]
+    matches = escaped + [
+        match for match in _REFERENCE_TEXT_PATTERN.finditer(text)
+        if not any(start <= match.start() < end for start, end in escaped_spans)
+    ]
     spans = [(match.start(), match.end()) for match in matches]
     if include_bare_paths:
         matches.extend(
@@ -103,7 +113,9 @@ def iter_artifact_reference_matches(
             raw = raw.rstrip(_TRAILING_REFERENCE_PUNCTUATION)
             end = match.start() + len(raw)
         try:
-            reference = normalize_artifact_reference_token(raw)
+            reference = normalize_artifact_reference_token(
+                match.group("reference") if match.re is _ESCAPED_REFERENCE_TEXT_PATTERN else raw,
+            )
         except (TypeError, ValueError):
             continue
         if reference.lower().startswith(("artifacts/", "outputs/")):
