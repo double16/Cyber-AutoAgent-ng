@@ -54,7 +54,7 @@
     "@types/dockerode": "^4.0.2",
     "@types/jest": "^30.0.0",
     "@types/js-yaml": "^4.0.9",
-    "@types/node": "^22.0.0",
+    "@types/node": "^26.6.11",
     "@types/react": "^19.3.3",
     "babel-jest": "^30.5.2",
     "chalk": "^5.4.1",
