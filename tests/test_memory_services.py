@@ -823,7 +823,7 @@ def test_inventory_manifest_infers_missing_schema_version_for_compatible_shape(f
     loaded, _digest = mod._load_inventory_manifest(f"artifact:{manifest}")
 
     assert loaded["schema_version"] == 1
-    assert json.loads(manifest.read_text())["schema_version"] == 1
+    assert "schema_version" not in json.loads(manifest.read_text())
     logger_info.assert_any_call(
         "Inferred inventory manifest schema_version=%s reference=%s",
         1,
@@ -1535,6 +1535,15 @@ def test_task_proposal_explicit_limits_override_defaults():
     assert proposal.limits.max_duration_minutes is None
 
 
+@pytest.mark.parametrize("limits", [{"description": "bounded"}, {"max_requests": 5, "unknown_bound": 10}])
+def test_task_proposal_ignored_description_does_not_weaken_limit_validation(limits):
+    payload = task_proposal("Check", "Check target")
+    payload["limits"] = limits
+
+    with pytest.raises(ValueError):
+        mod.TaskProposal.model_validate(payload)
+
+
 def test_task_proposal_max_attempts_alias_normalizes_to_max_requests():
     payload = task_proposal("Check", "Check target")
     payload["limits"] = {"max_attempts": 7}
@@ -1916,9 +1925,9 @@ def test_inventory_manifest_filters_out_of_scope_items_before_validation(fake_me
         "http://target.test:8080/var/www/html/index.php"
     ]
     persisted = json.loads(manifest.read_text())
-    assert persisted == loaded
-    assert persisted["schema_version"] == 1
-    canonical = json.dumps(persisted, sort_keys=True, separators=(",", ":"))
+    assert persisted == payload
+    assert loaded["schema_version"] == 1
+    canonical = json.dumps(loaded, sort_keys=True, separators=(",", ":"))
     assert digest == hashlib.sha256(canonical.encode("utf-8")).hexdigest()
     logger_info.assert_any_call(
         "Removed out-of-scope inventory items reference=%s removed_count=%d",
@@ -1954,7 +1963,7 @@ def test_inventory_manifest_rejects_when_scope_filter_removes_every_item(fake_me
     with pytest.raises(ValueError, match="items must be a non-empty list"):
         mod._load_inventory_manifest(f"artifact:{manifest}")
 
-    assert json.loads(manifest.read_text())["items"] == []
+    assert json.loads(manifest.read_text())["items"] == payload["items"]
 
 
 @pytest.mark.parametrize(
@@ -2216,7 +2225,8 @@ def test_create_tasks_rejects_unknown_replacement_parent(fake_memory_client):
         }])
 
 
-def test_create_tasks_compiles_bounded_procedure_proposal(fake_memory_client):
+@pytest.mark.parametrize("description", [None, "", "bounded"])
+def test_create_tasks_compiles_bounded_procedure_proposal(fake_memory_client, description):
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
         objective="Assess http://target.test",
@@ -2226,22 +2236,22 @@ def test_create_tasks_compiles_bounded_procedure_proposal(fake_memory_client):
         targets=[mod.OperationTarget(target_id="target-1", value="http://target.test", type="network")],
     )
 
-    result = mod.create_tasks(
-        [
-            task_proposal(
-                "Generate bounded surface inventory",
-                "Run the bounded phase-one discovery procedure against the assigned target.",
-                "surface-inventory",
-                target_ids=["target-1"],
-            )
-        ]
+    proposal = task_proposal(
+        "Generate bounded surface inventory",
+        "Run the bounded phase-one discovery procedure against the assigned target.",
+        "surface-inventory",
+        target_ids=["target-1"],
     )
+    expected_limits = dict(proposal["limits"])
+    proposal["limits"]["description"] = description
+    result = mod.create_tasks([proposal])
 
     assert json.loads(result) == {"complete": True, "created_count": 1, "duplicate_count": 0}
     task = store.tasks[0]
     assert task.acceptance.basis.source_refs == ("target:target-1", "plan:phase-1")
     assert task.acceptance.basis.procedure.stop_condition == "first_limit_reached"
     assert task.acceptance.basis.procedure.gap_policy == "record_unassessed"
+    assert task.acceptance.basis.procedure.limits == expected_limits
     assert task.target_scope == "subset"
     assert task.phase == 1
     assert task.status == "pending"
@@ -2787,7 +2797,7 @@ def test_inventory_manifest_persists_normalized_charset_url(fake_memory_client):
     loaded, _digest = mod._load_inventory_manifest(f"artifact:{manifest}")
 
     assert loaded["items"][0]["value"] == "http://target.test/login"
-    assert json.loads(manifest.read_text())["items"][0]["value"] == "http://target.test/login"
+    assert json.loads(manifest.read_text()) == payload
 
 
 def test_inventory_manifest_deduplicates_normalized_endpoints(fake_memory_client):
@@ -2814,7 +2824,7 @@ def test_inventory_manifest_deduplicates_normalized_endpoints(fake_memory_client
 
     assert [item["id"] for item in loaded["items"] if item["kind"] == "endpoint"] == ["endpoint-1"]
     persisted = json.loads(manifest.read_text())
-    assert len(persisted["items"]) == 1
+    assert persisted == payload
 
 
 @pytest.mark.parametrize(
@@ -3253,7 +3263,8 @@ def test_bound_create_tasks_tool_fans_out_distinct_snapshot_workstreams_atomical
     assert {task.acceptance.basis.item_ids for task in store.tasks} == {("endpoint-0",), ("endpoint-1",)}
 
 
-def test_bound_create_tasks_tool_resolves_controller_ownership_per_snapshot_group(fake_memory_client):
+@pytest.mark.parametrize("required_methods", [(), ("request",)])
+def test_bound_create_tasks_tool_resolves_controller_ownership_per_snapshot_group(fake_memory_client, required_methods):
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
         objective="Assess inventory",
@@ -3311,6 +3322,7 @@ def test_bound_create_tasks_tool_resolves_controller_ownership_per_snapshot_grou
             min_mapping_tasks=1,
             mapping_workstreams=frozenset({"unauthenticated_baseline"}),
             controller_mapping_workstreams=frozenset({"unauthenticated_baseline"}),
+            required_methods_by_workstream={"unauthenticated_baseline": required_methods},
         ),
         execution_owner_resolver=resolve_owner,
     )
@@ -3323,6 +3335,13 @@ def test_bound_create_tasks_tool_resolves_controller_ownership_per_snapshot_grou
         for task in store.tasks
     }
     assert owners_by_item_id == {"endpoint-0": "controller", "technology-bootstrap": "executor"}
+    for task in store.tasks:
+        requirements = task.acceptance.criteria[0].execution_requirements
+        assert bool(requirements) is bool(required_methods)
+        if required_methods:
+            assert requirements[0].capabilities == required_methods
+            assert requirements[0].item_ids == task.acceptance.basis.item_ids
+            assert requirements[0].subject_ref == "target:target-1"
     assert {task.recovery_context["phase_task_contract"]["workstream"] for task in store.tasks} == {
         "unauthenticated_baseline"
     }
@@ -4700,7 +4719,8 @@ def test_artifact_acceptance_allows_done_producer_with_replanned_duplicate(fake_
     assert store.tasks == []
 
 
-def test_artifact_acceptance_rejects_when_no_matching_producer_is_done(fake_memory_client):
+@pytest.mark.parametrize("status", ["pending", "active", "partial_failure", "replanned"])
+def test_artifact_reference_does_not_declare_task_dependency(fake_memory_client, status):
     _client, _store = fake_memory_client
     manifest = _write_inventory_manifest()
     artifact_ref = f"artifact:{manifest}"
@@ -4726,11 +4746,17 @@ def test_artifact_acceptance_rejects_when_no_matching_producer_is_done(fake_memo
         acceptance=make_acceptance("produce-partial"),
         evidence=[str(manifest)],
         phase=1,
-        status="partial_failure",
+        status=status,
     )
 
-    with pytest.raises(ValueError, match="Acceptance basis producer task is not done"):
-        mod._freeze_and_validate_acceptance(acceptance, [producer])
+    before = manifest.read_bytes()
+    assert mod._freeze_and_validate_acceptance(acceptance, [producer]).basis.source_refs == (artifact_ref,)
+    explicit = mod.AcceptanceContract(mode=acceptance.mode, basis=mod.AcceptanceBasis(
+        kind="snapshot", description="Explicit dependency", source_refs=["task:partial-producer"],
+    ), criteria=acceptance.criteria)
+    with pytest.raises(ValueError, match="task is missing or not done"):
+        mod._freeze_and_validate_acceptance(explicit, [producer])
+    assert manifest.read_bytes() == before
 
 
 def test_bound_acceptance_validates_coverage_ledger_and_manifest_hash(fake_memory_client):
@@ -5076,7 +5102,7 @@ def test_inventory_requirement_ignores_non_manifest_when_valid_manifest_is_also_
     )
 
     assert json.loads(result)["complete"] is True
-    assert [item["id"] for item in json.loads(manifest.read_text())["items"]] == ["endpoint-1"]
+    assert [item["id"] for item in json.loads(manifest.read_text())["items"]] == ["endpoint-1", "external-link"]
 
 
 def test_inventory_requirement_ignores_generic_artifact_without_manifest_candidate(fake_memory_client):
@@ -5642,7 +5668,12 @@ def test_inventory_reconciliation_adds_in_scope_html_routes(fake_memory_client):
         '<html><a href="/new-route/?id=1">New</a><a href="https://outside.test/nope">Outside</a></html>'
     )
 
+    original = manifest.read_bytes()
     reconciled, _digest = mod._load_inventory_manifest(f"artifact:{manifest}", reconcile=True)
+    assert manifest.read_bytes() == original
+    publication = mod._publish_inventory_snapshot(f"artifact:{manifest}", reconciled)
+    assert publication != mod.canonical_artifact_reference(f"artifact:{manifest}")
+    assert manifest.read_bytes() == original
 
     added = [item for item in reconciled["items"] if item["id"].startswith("auto-endpoint-")]
     assert [item["value"] for item in added] == ["http://target.test/new-route/?id=1"]
@@ -5826,7 +5857,7 @@ def test_create_tasks_identifies_controller_generated_coverage_criterion_error(f
     monkeypatch.setattr(
         mod,
         "_phase_specific_coverage_criterion",
-        lambda *_args: (_ for _ in ()).throw(ValueError("controller criterion rejected")),
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(ValueError("controller criterion rejected")),
     )
     proposal = {
         "title": "Assess inventory",
@@ -6988,3 +7019,163 @@ def test_outage_clears_objective_results_for_continuation(tmp_path, resolution):
     resumed.store_objective_validation("OP", "affected", {"outcome": "rejected"})
     resumed.resolve_objective_candidate("OP", "affected", "objective_rejected")
     assert resumed.get_objective_candidate("OP", "affected")["resolution"] == "objective_rejected"
+
+
+@pytest.mark.parametrize("reject", [False, True])
+def test_publication_validator_runs_before_acceptance_write(fake_memory_client, reject):
+    _client, store = fake_memory_client
+    manifest = _write_inventory_manifest()
+    task = mod.Task("publication-check", "Assess", "Assess", make_acceptance("publication-check"), 1, "active")
+    store.store_task("op1", task)
+    calls = []
+
+    def validate(current, references):
+        calls.append(current.task_uid)
+        assert references
+        if reject:
+            raise ValueError("Missing attributes.usage_evidence")
+
+    tool = mod.build_record_task_acceptance_tool(task.task_uid, publication_validator=validate)
+    if reject:
+        with pytest.raises(ValueError, match="usage_evidence"):
+            tool(status="satisfied", disposition="observation", summary="Result",
+                 evidence_refs=[f"artifact:{manifest}"])
+        assert store.get_acceptance_results("op1", task.task_uid) == []
+    else:
+        assert json.loads(tool(status="satisfied", disposition="observation", summary="Result",
+                               evidence_refs=[f"artifact:{manifest}"]))["complete"] is True
+    assert calls == [task.task_uid]
+
+
+def test_inventory_snapshot_publication_preserves_source_and_reuses_digest(fake_memory_client):
+    _client, _store = fake_memory_client
+    source = _write_inventory_manifest()
+    original = source.read_bytes()
+    manifest, digest = mod._load_inventory_manifest(f"artifact:{source}")
+    manifest["unassessed_gaps"].append("Retained unresolved subject")
+    reference = mod._publish_inventory_snapshot(f"artifact:{source}", manifest)
+    assert reference != mod.canonical_artifact_reference(f"artifact:{source}")
+    assert source.read_bytes() == original
+    loaded, updated_digest = mod._load_inventory_manifest(reference)
+    assert loaded == manifest
+    assert updated_digest != digest
+    assert mod._publish_inventory_snapshot(f"artifact:{source}", manifest) == reference
+    destination = Path(mod._artifact_path_from_ref(reference))
+    destination.write_text("{}")
+    with pytest.raises(ValueError, match="collision"):
+        mod._publish_inventory_snapshot(f"artifact:{source}", manifest)
+    assert source.read_bytes() == original
+
+
+@pytest.mark.parametrize("persist", [True, False])
+def test_inventory_legacy_normalization_never_writes_source(fake_memory_client, persist):
+    _client, _store = fake_memory_client
+    source = _write_inventory_manifest()
+    payload = json.loads(source.read_text())
+    payload.pop("schema_version")
+    source.write_text(json.dumps(payload))
+    original = source.read_bytes()
+    first, digest = mod._load_inventory_manifest(f"artifact:{source}", persist_normalization=persist)
+    assert first["schema_version"] == 1
+    assert mod._load_inventory_manifest(f"artifact:{source}")[1] == digest
+    assert source.read_bytes() == original
+    reference = mod._publish_inventory_snapshot(f"artifact:{source}", first)
+    assert mod._load_inventory_manifest(reference)[1] == digest
+    assert source.read_bytes() == original
+
+
+@pytest.mark.parametrize("indexes", [[0, 2], [], [True], [3], [0, 0], None])
+def test_task_repair_shared_scope(indexes):
+    proposals = [
+        mod.TaskProposal.model_validate(task_proposal(str(index), "Bounded work", "inspect"))
+        for index in range(3)
+    ]
+    guard = mod.TaskProposalRepairGuard()
+    guard.capture(proposals)
+    error = ValueError("shared constraint")
+    error.diagnostic = {"affected_proposal_indexes": indexes}
+    guard.mark_rejected(error)
+    corrected = [proposal.model_copy(update={"title": "Corrected"}) for proposal in proposals]
+    restored = guard.restore(corrected)
+    if indexes == [0, 2]:
+        assert [proposal.title for proposal in restored] == ["Corrected", "1", "Corrected"]
+    else:
+        assert restored == corrected
+
+
+def test_shared_snapshot_rejection_reports_all_affected_before_persistence(fake_memory_client, monkeypatch):
+    _client, store = fake_memory_client
+    store.plan = mod.OperationPlan(
+        objective="Assess", current_phase=1, total_phases=1,
+        phases=[mod.PlanPhase(id=1, title="Coverage", status="active")],
+    )
+    monkeypatch.setattr(mod, "_resolve_proposal_snapshot_refs", lambda proposal, existing: proposal)
+    proposals = [
+        mod.TaskProposal.model_validate({
+            "title": f"Coverage {index}", "objective": "Inspect frozen subjects",
+            "snapshot_refs": ["artifact:artifacts/old.json"], "methods": [],
+            "criteria": [{"description": "Record bounded evidence"}],
+            "workstream": f"coverage_{index}",
+        })
+        for index in range(3)
+    ]
+    guard = mod.TaskProposalRepairGuard()
+    guard.capture(proposals)
+    before = list(store.get_tasks(mod._operation_id()))
+    submit = mod.build_create_tasks_submitter(
+        expected_snapshot_ref="artifact:artifacts/new.json", repair_guard=guard,
+    )
+    with pytest.raises(mod.TaskProposalValidationError) as caught:
+        submit(proposals)
+    assert caught.value.diagnostic["affected_proposal_indexes"] == [0, 1, 2]
+    assert store.get_tasks(mod._operation_id()) == before
+    guard.mark_rejected(caught.value)
+    corrected = [
+        proposal.model_copy(update={"snapshot_refs": ["artifact:artifacts/new.json"]})
+        for proposal in proposals
+    ]
+    assert guard.restore(corrected) == corrected
+
+
+@pytest.mark.parametrize("subject", ["https://target.test/item", "tcp://target.test:9000", "/workspace/source.py"])
+def test_snapshot_dependency_survives_sqlite_consumer_reset(fake_memory_client, tmp_path, monkeypatch, subject):
+    _client, _fake = fake_memory_client
+    store = mod.SQLiteApplicationStore(str(tmp_path / "dependency.db"), "target")
+    plan = mod.OperationPlan(objective="Assess", current_phase=3, total_phases=3,
+        phases=[mod.PlanPhase(id=1, title="Map", status="done"),
+                mod.PlanPhase(id=2, title="Prepare", status="done"),
+                mod.PlanPhase(id=3, title="Assess", status="active")])
+    store.store_plan("op1", plan)
+    manifest = _write_inventory_manifest()
+    payload = json.loads(manifest.read_text())
+    payload["items"][0]["value"] = subject
+    payload["items"][0]["kind"] = "endpoint" if subject.startswith("https:") else "service"
+    manifest.write_text(json.dumps(payload))
+    original = manifest.read_bytes()
+    acceptance = mod.AcceptanceContract(mode="coverage", basis=mod.AcceptanceBasis(
+        kind="snapshot", description="Inventory", source_refs=[f"artifact:{manifest}"],
+    ), criteria=[mod.AcceptanceCriterion(id="assess", description="Assess inventory",
+        evidence_requirements=[mod.EvidenceRequirement(kind="artifact")])])
+    frozen = mod._freeze_and_validate_acceptance(acceptance, [])
+    consumer = mod.Task(task_uid="consumer", title="Assess", objective="Assess",
+        phase=3, status="done", acceptance=frozen, evidence=list(frozen.basis.source_refs))
+    store.store_task("op1", consumer)
+    store.reset_phases_for_replan("op1", [3])
+    archived = store.get_tasks("op1")
+    assert archived[0].status == "replanned"
+    replacement = mod._freeze_and_validate_acceptance(frozen, archived)
+    assert replacement.basis.snapshot_hash == frozen.basis.snapshot_hash
+    assert replacement.basis.source_refs == frozen.basis.source_refs
+    assert manifest.read_bytes() == original
+    assert store.get_tasks("op1")[0].acceptance == frozen
+    monkeypatch.setattr(mod, "_get_database_store", lambda: store)
+    monkeypatch.setattr(mod, "_get_active_plan", lambda: store.get_plan("op1"))
+    mod.create_tasks([{
+        "title": "Replacement assessment", "objective": "Assess frozen inventory",
+        "basis_description": "Existing immutable snapshot", "methods": [], "limits": {},
+        "snapshot_refs": list(frozen.basis.source_refs),
+        "criteria": [{"description": "Assess assigned subjects"}],
+    }])
+    pending = [task for task in store.get_tasks("op1") if task.status == "pending"]
+    assert pending
+    assert all(task.phase == 3 for task in pending)

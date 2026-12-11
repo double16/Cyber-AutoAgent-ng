@@ -10,6 +10,9 @@ jobs:
   test-python:
     name: Test Python
     runs-on: ubuntu-latest
+    env:
+      # Exercise the advertised matrix version instead of uv's repository default.
+      UV_PYTHON: ${{ matrix.python-version }}
     strategy:
       matrix:
         python-version: ['3.12', '3.13', '3.14']

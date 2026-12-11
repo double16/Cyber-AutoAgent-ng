@@ -15,6 +15,10 @@ supported_targets:
   - api-endpoint
   - authentication-service
 tools:
+  - client_bundle_inventory
+  - api_manifest_inventory
+  - mapping_fetch_artifact
+  - authenticated_mapping_tool
   - http_request
   - 'browser_*'
   - '*_search'

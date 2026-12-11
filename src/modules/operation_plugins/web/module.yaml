@@ -24,6 +24,9 @@ tools:
   - auth_chain_analyzer
   - idor_specialist
   - client_bundle_inventory
+  - api_manifest_inventory
+  - mapping_fetch_artifact
+  - authenticated_mapping_tool
 module_interface:
   accepts_from: []
   provides_to: []
@@ -72,6 +75,10 @@ planning:
         - unauthenticated_baseline
         - authenticated_credential_coverage
         - authorization_comparison
+      required_methods_by_workstream:
+        unauthenticated_baseline: [request]
+        authenticated_credential_coverage: [request]
+        authorization_comparison: [request]
       authentication_comparison_workstreams: [authorization_comparison]
       authentication_matrix_workstreams:
         authenticated_credential_coverage: [none]

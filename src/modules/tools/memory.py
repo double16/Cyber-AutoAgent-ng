@@ -70,7 +70,6 @@ from typing import (  # noqa: UP035 - `List` preserves a runtime tool schema con
 )
 from urllib.parse import parse_qsl, urljoin, urlsplit, urlunsplit
 
-import litellm
 import yaml
 from langchain_aws import BedrockEmbeddings
 from langchain_google_genai import GoogleGenerativeAIEmbeddings
@@ -97,6 +96,7 @@ from modules.config.types import get_default_base_dir
 from modules.handlers.utils import filter_none_values, sanitize_toon_value
 from modules.storage import SQLiteMigrationRunner
 from modules.storage.credential_encryption import CredentialEncryptionError, CredentialPayloadCipher
+from modules.storage.embeddings import LiteLLMEmbeddings as _LiteLLMEmbeddings
 from modules.storage.qdrant import QDRANT_WRITE_LOCK as _QDRANT_WRITE_LOCK
 from modules.storage.workflow_json import (
     StoredWorkflowDataError,
@@ -567,6 +567,8 @@ class ExecutionRequirement:
     id: str
     description: str
     subject_ref: str
+    capabilities: tuple[str, ...] = ()
+    item_ids: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         normalized_id = re.sub(r"\s+", "-", str(self.id or "").strip().lower())
@@ -576,6 +578,10 @@ class ExecutionRequirement:
             raise ValueError("execution requirement description required")
         if not str(self.subject_ref or "").strip():
             raise ValueError("execution requirement subject_ref required")
+        for name, values in (("capabilities", self.capabilities), ("item_ids", self.item_ids)):
+            if not isinstance(values, (tuple, list)) or any(not isinstance(v, str) or not v.strip() for v in values):
+                raise ValueError(f"execution requirement {name} must contain nonempty strings")
+            object.__setattr__(self, name, tuple(dict.fromkeys(values)))
         object.__setattr__(self, "id", normalized_id)
         object.__setattr__(self, "description", str(self.description).strip())
         object.__setattr__(self, "subject_ref", str(self.subject_ref).strip())
@@ -590,10 +596,17 @@ class ExecutionRequirement:
             id=str(obj.get("id", "")),
             description=str(obj.get("description", "")),
             subject_ref=str(obj.get("subject_ref", "")),
+            capabilities=obj.get("capabilities", ()),
+            item_ids=obj.get("item_ids", ()),
         )
 
-    def to_dict(self) -> dict[str, str]:
-        return {"id": self.id, "description": self.description, "subject_ref": self.subject_ref}
+    def to_dict(self) -> dict[str, Any]:
+        value = {"id": self.id, "description": self.description, "subject_ref": self.subject_ref}
+        if self.capabilities:
+            value["capabilities"] = list(self.capabilities)
+        if self.item_ids:
+            value["item_ids"] = list(self.item_ids)
+        return value
 
 
 @dataclass(frozen=True)
@@ -7246,6 +7259,7 @@ class TaskProposalValidationError(ValueError):
         message: str,
         *,
         proposal_index: int | None = None,
+        affected_proposal_indexes: list[int] | None = None,
         criterion_index: int | None = None,
         criterion_id: str = "",
         criterion_description: str = "",
@@ -7258,7 +7272,11 @@ class TaskProposalValidationError(ValueError):
             "criterion_description": criterion_description,
             "source": source,
         }
+        if affected_proposal_indexes is not None:
+            self.diagnostic["affected_proposal_indexes"] = affected_proposal_indexes
         detail_parts = [message]
+        if affected_proposal_indexes is not None:
+            detail_parts.append(f"affected_proposal_indexes={affected_proposal_indexes}")
         if proposal_index is not None:
             detail_parts.append(f"proposal_index={proposal_index}")
         if criterion_index is not None:
@@ -7306,6 +7324,18 @@ class TaskProposalRepairGuard:
 
         diagnostic = getattr(error, "diagnostic", {})
         proposal_index = diagnostic.get("proposal_index") if isinstance(diagnostic, dict) else None
+        if isinstance(diagnostic, dict) and "affected_proposal_indexes" in diagnostic:
+            indexes = diagnostic["affected_proposal_indexes"]
+            if (
+                isinstance(indexes, list) and indexes
+                and all(type(index) is int and 0 <= index < len(self.baseline) for index in indexes)
+                and len(set(indexes)) == len(indexes)
+            ):
+                self.valid_indexes.difference_update(indexes)
+            else:
+                self.valid_indexes.clear()
+                self.baseline.clear()
+            return
         if type(proposal_index) is int and 0 <= proposal_index < len(self.baseline):
             self.valid_indexes.discard(proposal_index)
         else:
@@ -8142,8 +8172,6 @@ def _reconcile_inventory_manifest(path: str, manifest: dict[str, Any]) -> dict[s
         "candidate_count": len(candidates),
         "added_count": added,
     }
-    if added:
-        _write_inventory_manifest_atomically(path, manifest)
     return manifest
 
 
@@ -8271,17 +8299,53 @@ def _normalize_inventory_interaction(item_id: str, attributes: dict[str, Any]) -
     return changed
 
 
+class PublicationValidationError(ValueError):
+    """A publication requires artifact correction before acceptance can be recorded."""
+
+    def __init__(self, message: str, diagnostics: list[dict[str, Any]]):
+        super().__init__(message)
+        self.diagnostics = diagnostics
+
+
+def _publish_inventory_snapshot(reference: str, manifest: dict[str, Any]) -> str:
+    """Publish a transformed inventory without overwriting its source."""
+    source = _artifact_path_from_ref(reference)
+    with open(source, encoding="utf-8") as stream:
+        if json.load(stream) == manifest:
+            return canonical_artifact_reference(reference)
+    canonical = json.dumps(manifest, sort_keys=True, separators=(",", ":"))
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    directory = os.path.join(_operation_output_root(), "artifacts", "inventory_snapshots")
+    os.makedirs(directory, exist_ok=True)
+    destination = os.path.join(directory, f"{digest}.json")
+    if os.path.exists(destination):
+        with open(destination, encoding="utf-8") as stream:
+            if json.load(stream) != manifest:
+                raise ValueError(f"Inventory snapshot collision: {destination}")
+    else:
+        _write_inventory_manifest_atomically(destination, manifest)
+    published = canonical_artifact_reference(destination)
+    logger.info("Published inventory snapshot source=%s output=%s sha256=%s", reference, published, digest)
+    return published
+
+
 def _load_inventory_manifest(
     reference: str,
     *,
     reconcile: bool = False,
-    persist_normalization: bool = True,
+    persist_normalization: bool = False,
+    document: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], str]:
+    """Read a normalized compatibility view without writing the source.
+
+    persist_normalization remains accepted for legacy callers; publication is explicit.
+    reconcile adds retained discoveries to the returned view only.
+    """
     path = _artifact_path_from_ref(reference)
     try:
         with open(path, "rb") as manifest_file:
             raw_manifest = manifest_file.read()
-        manifest = json.loads(raw_manifest)
+        manifest = json.loads(raw_manifest) if document is None else json.loads(json.dumps(document))
     except (OSError, json.JSONDecodeError) as error:
         raise ValueError(f"Invalid inventory manifest: {reference}") from error
     if not isinstance(manifest, dict):
@@ -8295,9 +8359,7 @@ def _load_inventory_manifest(
     except Exception:
         target_values = {}
     items = manifest.get("items")
-    normalized_root = False
-    if _normalize_inventory_target_ids(items, target_values):
-        normalized_root = True
+    _normalize_inventory_target_ids(items, target_values)
     removed_count = 0
     if isinstance(items, list):
         filtered_items = [item for item in items if not _is_out_of_scope_inventory_item(item, target_values)]
@@ -8305,7 +8367,6 @@ def _load_inventory_manifest(
         if removed_count:
             manifest["items"] = filtered_items
             items = filtered_items
-            normalized_root = True
     gaps = manifest.get("unassessed_gaps")
     missing_schema_version = "schema_version" not in manifest
     compatibility_shape = (
@@ -8320,9 +8381,6 @@ def _load_inventory_manifest(
     )
     if missing_schema_version and compatibility_shape:
         manifest["schema_version"] = INVENTORY_MANIFEST_SCHEMA_VERSION
-        normalized_root = True
-    if normalized_root and persist_normalization:
-        _write_inventory_manifest_atomically(path, manifest)
     if removed_count:
         logger.info(
             "Removed out-of-scope inventory items reference=%s removed_count=%d",
@@ -8352,7 +8410,6 @@ def _load_inventory_manifest(
         )
     allowed_kinds = set(INVENTORY_MANIFEST_ITEM_KINDS)
     item_ids = []
-    normalized_inventory = False
     validated_items = []
     for item_index, item in enumerate(items):
         if not isinstance(item, dict):
@@ -8375,8 +8432,7 @@ def _load_inventory_manifest(
             )
             continue
         try:
-            if _normalize_inventory_interaction(item_id, attributes):
-                normalized_inventory = True
+            _normalize_inventory_interaction(item_id, attributes)
         except ValueError as error:
             diagnostics.append(str(error))
             continue
@@ -8415,7 +8471,6 @@ def _load_inventory_manifest(
         )
     for item, normalized_value in normalized_values:
         item["value"] = normalized_value
-        normalized_inventory = True
     endpoint_keys = set()
     deduplicated_items = []
     duplicate_endpoint_count = 0
@@ -8424,10 +8479,10 @@ def _load_inventory_manifest(
             deduplicated_items.append(item)
             continue
         route = _normalized_route(str(item.get("value") or ""))
-        key = (str(item.get("target_id") or ""), route[0] if route else "")
+        key = (str(item.get("target_id") or ""), route[0] if route else "",
+               item.get("attributes", {}).get("semantic_key"))
         if route and key in endpoint_keys:
             duplicate_endpoint_count += 1
-            normalized_inventory = True
             continue
         if route:
             endpoint_keys.add(key)
@@ -8441,8 +8496,6 @@ def _load_inventory_manifest(
         )
     if reconcile:
         manifest = _reconcile_inventory_manifest(path, manifest)
-    elif normalized_inventory and persist_normalization:
-        _write_inventory_manifest_atomically(path, manifest)
     canonical = json.dumps(manifest, sort_keys=True, separators=(",", ":"))
     return manifest, hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
@@ -8520,12 +8573,9 @@ def _freeze_and_validate_acceptance(contract: AcceptanceContract, existing_tasks
     for reference in basis.source_refs:
         prefix, value = reference.split(":", 1)
         if prefix == "artifact":
-            artifact_path = _artifact_path_from_ref(reference)
-            producers = [task for task in existing_tasks if artifact_path in _task_evidence_artifact_paths(task)]
-            # Replanned/replaced tasks may retain inherited evidence references. An artifact is
-            # usable once at least one task that produced or persisted it is complete.
-            if producers and not any(task.status == "done" for task in producers):
-                raise ValueError(f"Acceptance basis producer task is not done: {reference}")
+            # Artifact availability does not declare a dependency on tasks citing it.
+            # Explicit task references and controller source selection enforce completion.
+            _artifact_path_from_ref(reference)
         elif prefix == "task":
             task = next((item for item in existing_tasks if item.task_uid == value), None)
             if task is None or task.status != "done":
@@ -8545,10 +8595,11 @@ def _freeze_and_validate_acceptance(contract: AcceptanceContract, existing_tasks
     if len(artifact_refs) != 1:
         raise ValueError("coverage acceptance basis requires exactly one inventory manifest artifact")
     _manifest, snapshot_hash = _load_inventory_manifest(artifact_refs[0])
+    published_ref = _publish_inventory_snapshot(artifact_refs[0], _manifest)
     frozen_basis = AcceptanceBasis(
         kind="snapshot",
         description=basis.description,
-        source_refs=basis.source_refs,
+        source_refs=[published_ref if ref == artifact_refs[0] else ref for ref in basis.source_refs],
         snapshot_hash=snapshot_hash,
         item_ids=basis.item_ids,
     )
@@ -8602,7 +8653,10 @@ def _normalize_task_proposal(proposal: TaskProposal) -> _NormalizedTaskProposal:
     """Discard required wire fields that do not apply to the inferred proposal mode."""
 
     basis_kind = proposal.inferred_basis_kind
-    limits = proposal.limits.model_dump(exclude_none=True) if basis_kind == "procedure" else None
+    limits = (
+        proposal.limits.model_dump(exclude_none=True, exclude={"description"})
+        if basis_kind == "procedure" else None
+    )
     return _NormalizedTaskProposal(proposal=proposal, basis_kind=basis_kind, limits=limits)
 
 
@@ -8891,10 +8945,12 @@ def _phase_specific_coverage_criterion(
     phase_objective: str,
     route_label: str,
     item_ids: list[str],
+    execution_requirements: tuple[ExecutionRequirement, ...] = (),
 ) -> AcceptanceCriterion:
     """Bind every expanded route task to its active phase's distinct work."""
 
-    criterion = _coverage_acceptance_criterion(group_kind, proposal_intent)
+    criterion = replace(_coverage_acceptance_criterion(group_kind, proposal_intent),
+                        execution_requirements=execution_requirements)
     phase_label = str(phase_title or "active phase").strip()
     phase_work = _route_scoped_phase_objective(phase_objective)
     if not phase_work:
@@ -8907,6 +8963,7 @@ def _phase_specific_coverage_criterion(
             f"{phase_work}. {criterion.description} for this assigned route only."
         ),
         evidence_requirements=criterion.evidence_requirements,
+        execution_requirements=criterion.execution_requirements,
     )
 
 
@@ -9155,7 +9212,9 @@ def _coverage_route_groups(
             route = _normalized_route(str(item["value"])) if kind == "endpoint" else None
         if route is not None:
             route_key, label = route
-            group_key = (str(item["target_id"]), f"route:{route_key}")
+            owner = endpoints_by_id.get(str(item.get("attributes", {}).get("endpoint_id")), item)
+            semantic_key = owner.get("attributes", {}).get("semantic_key", "")
+            group_key = (str(item["target_id"]), f"route:{route_key}:{semantic_key}")
             task_kind = "endpoint"
         else:
             group_key = (str(item["target_id"]), f"{kind}:{item_id}")
@@ -9195,6 +9254,7 @@ def _completed_coverage_item_ids(
     snapshot_hash: str,
     phase: int,
     coverage_family: str,
+    manifest: dict[str, Any] | None = None,
 ) -> set[str]:
     completed: set[str] = set()
     store = _get_database_store()
@@ -9203,15 +9263,33 @@ def _completed_coverage_item_ids(
         if (
             task.phase != phase
             or task.acceptance.mode != "coverage"
-            or task.acceptance.basis.snapshot_hash != snapshot_hash
             or _task_coverage_family(task) != coverage_family
         ):
             continue
+        remapped = None
+        if task.acceptance.basis.snapshot_hash != snapshot_hash:
+            if manifest is None:
+                continue
+            current_keys = {
+                (item["target_id"], item["kind"], item.get("attributes", {}).get("semantic_key")): item["id"]
+                            for item in manifest["items"] if item.get("attributes", {}).get("semantic_key")}
+            try:
+                reference = next(ref for ref in task.acceptance.basis.source_refs if ref.startswith("artifact:"))
+                previous, digest = _load_inventory_manifest(reference)
+                if digest != task.acceptance.basis.snapshot_hash:
+                    continue
+            except (OSError, ValueError, StopIteration):
+                continue
+            remapped = {item["id"]: current_keys.get((item["target_id"], item["kind"],
+                        item.get("attributes", {}).get("semantic_key"))) for item in previous["items"]}
         results = list_results(task.task_uid) if callable(list_results) else store.get_acceptance_results(
             _operation_id(), task.task_uid
         )
         for result in results:
-            completed.update(item.item_id for item in result.coverage)
+            if remapped is None:
+                completed.update(item.item_id for item in result.coverage)
+            else:
+                completed.update(remapped[item.item_id] for item in result.coverage if remapped.get(item.item_id))
     return completed
 
 
@@ -9366,6 +9444,18 @@ def _create_tasks_from_proposals(
     op_id = _operation_id()
     plan = _get_active_plan()
     current_phase = plan.current_phase
+    if expected_snapshot_ref is not None:
+        existing = _get_database_store().get_tasks(op_id)
+        proposals = [_resolve_proposal_snapshot_refs(proposal, existing) for proposal in proposals]
+        affected = [
+            index for index, proposal in enumerate(proposals)
+            if proposal.snapshot_refs != [expected_snapshot_ref]
+        ]
+        if affected:
+            raise TaskProposalValidationError(
+                f"task-creation batch requires snapshot reference {expected_snapshot_ref}",
+                affected_proposal_indexes=affected,
+            )
 
     existing_tasks = _get_database_store().get_tasks(op_id)
     staged_tasks: list[Task] = []
@@ -9558,6 +9648,7 @@ def _create_tasks_from_proposals(
                 snapshot_hash,
                 current_phase,
                 coverage_family,
+                manifest=manifest,
             )
             route_groups = []
             title_prefixes = {
@@ -9604,6 +9695,19 @@ def _create_tasks_from_proposals(
                             phase_objective,
                             route_label,
                             remaining_ids,
+                            execution_requirements=tuple(ExecutionRequirement(
+                                id=f"assess-the-assigned-endpoint-execution-{index}",
+                                description=("Execute the assigned frozen item; capture alone does not "
+                                             "establish semantic support."),
+                                subject_ref=f"target:{group_target_id}",
+                                capabilities=tuple(
+                                    phase_task_contract.required_methods_by_workstream[proposal.workstream]
+                                ),
+                                item_ids=(item_id,),
+                            ) for index, item_id in enumerate(remaining_ids, 1))
+                            if phase_task_contract and phase_task_contract.required_methods_by_workstream.get(
+                                proposal.workstream
+                            ) else (),
                         )],
                     )
                 except ValueError as error:
@@ -10124,7 +10228,7 @@ def _validate_acceptance_result_evidence(
                 if not _is_inventory_manifest_candidate(reference):
                     continue
                 try:
-                    _load_inventory_manifest(reference, reconcile=task.acceptance.basis.kind == "procedure")
+                    _load_inventory_manifest(reference)
                 except ValueError as error:
                     rejected.append(f"{reference}: {error}")
                 else:
@@ -10140,7 +10244,7 @@ def _validate_acceptance_result_evidence(
                 raise ValueError(
                     f"Acceptance criterion {criterion.id} requires {requirement.min_count} "
                     f"inventory_manifest evidence reference(s); received {matching}.{diagnostic} "
-                    "Repair the identified item fields in the same artifact, preserve its artifact:artifacts/... "
+                    "Repair the identified item fields in a new artifact, submit its returned artifact:artifacts/... "
                     "reference, and resubmit. Required root fields: schema_version=1, non-empty items, and "
                     "unassessed_gaps list."
                 )
@@ -10699,6 +10803,7 @@ def build_record_task_acceptance_tool(
     task: Task | None = None,
     execution_evidence_resolver: Callable[[Task, AcceptanceCriterion], dict[str, list[str]]] | None = None,
     acceptance_reconciler: Callable[[Task, dict[str, Any]], dict[str, Any]] | None = None,
+    publication_validator: Callable[[Task, list[str]], None] | None = None,
 ) -> Any:
     """Build a model-facing acceptance tool bound to one controller-selected task."""
 
@@ -10883,6 +10988,8 @@ def build_record_task_acceptance_tool(
                     f"task_uid={current_task.task_uid} source_reference={unavailable_source}"
                 ) from error
             raise
+        if status == "satisfied" and publication_validator is not None:
+            publication_validator(current_task, evidence_refs)
         execution_evidence_refs = [
             reference
             for requirement in criterion.execution_requirements
@@ -11116,22 +11223,6 @@ def memory_retrieve(
         return f"Error: {e!s}"
 
 
-class _LiteLLMEmbeddings:
-    """Minimal embedding adapter for providers routed through LiteLLM."""
-
-    def __init__(self, model: str) -> None:
-        if not model:
-            raise ValueError("A LiteLLM embedding model is required")
-        self.model = model
-
-    def embed_query(self, text: str) -> list[float]:
-        response = litellm.embedding(model=self.model, input=[text])
-        data = response.data if hasattr(response, "data") else response["data"]
-        item = data[0]
-        embedding = item.embedding if hasattr(item, "embedding") else item["embedding"]
-        return list(embedding)
-
-
 class QdrantMemoryClient:
     """Qdrant-backed semantic memory with mandatory target scoping."""
 
@@ -11156,7 +11247,11 @@ class QdrantMemoryClient:
         self.embeddings = self.config.get("embeddings") or self._build_embeddings()
         self.qdrant_url = str(os.getenv("QDRANT_URL", "")).strip()
         self.qdrant = self._build_client()
-        self._ensure_collection()
+        try:
+            self._ensure_collection()
+        except Exception:
+            self.close()
+            raise
         if not silent:
             location = os.getenv("QDRANT_URL") or _get_memory_base_path(self.config)
             print(f"[+] Memory Backend: Qdrant ({'service' if os.getenv('QDRANT_URL') else 'local'})")
@@ -11209,13 +11304,26 @@ class QdrantMemoryClient:
         return QdrantClient(path=path)
 
     def _ensure_collection(self) -> None:
-        if not self.qdrant.collection_exists(self.collection_name):
+        identity = {
+            "provider": self.config.get("embedding_provider"),
+            "model": self.config.get("embedding_model"),
+        }
+        if self.qdrant.collection_exists(self.collection_name):
+            info = self.qdrant.get_collection(self.collection_name)
+            vectors = info.config.params.vectors
+            if not isinstance(vectors, qdrant_models.VectorParams) or vectors.size != self.embedding_dimensions:
+                raise ValueError("Qdrant embedding dimensions differ; select a new collection or re-embed")
+            previous = (info.config.metadata or {}).get("embedding_identity")
+            if previous and previous != identity:
+                raise ValueError("Qdrant embedding model differs; select a new collection or re-embed")
+        else:
             self.qdrant.create_collection(
                 collection_name=self.collection_name,
                 vectors_config=qdrant_models.VectorParams(
                     size=self.embedding_dimensions,
                     distance=qdrant_models.Distance.COSINE,
                 ),
+                metadata={"embedding_identity": identity},
             )
         if not self.qdrant_url:
             return

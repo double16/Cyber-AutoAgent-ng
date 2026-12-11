@@ -198,7 +198,7 @@ def test_agent_repair_hook_records_parse_error_repair_once():
     )
     event = SimpleNamespace(
         agent=SimpleNamespace(callback_handler=callback_handler),
-        exception=SimpleNamespace(status_code=500, __str__=lambda self: "unexpected server error"),
+        exception=RuntimeError("error parsing tool call: invalid JSON"),
         stop_response=None,
         retry=False,
         metadata={},

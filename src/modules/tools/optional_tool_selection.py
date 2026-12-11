@@ -36,6 +36,9 @@ CredentialToolAccessMode = Literal["context", "checkout"]
 # it is offered only alongside a task-authorized checkout consumer.
 _AUTHENTICATION_TOOL_ACCESS_MODES: dict[str, CredentialToolAccessMode] = {
     "authenticated_http_request": "context",
+    "api_manifest_inventory": "context",
+    "mapping_fetch_artifact": "context",
+    "authenticated_mapping_tool": "context",
     "capture_browser_authenticated_context": "checkout",
     "establish_credential_authenticated_context": "checkout",
     "record_authentication_flow": "checkout",
@@ -151,8 +154,10 @@ def workflow_optional_tool_names(task: Any) -> list[str]:
     context = getattr(task, "recovery_context", {}) or {}
     contract = context.get("phase_task_contract", {}) if isinstance(context, dict) else {}
     workstream = str(contract.get("workstream") or "") if isinstance(contract, dict) else ""
-    if workstream == "client_side_api":
-        return ["client_bundle_inventory"]
+    if workstream == "client_side_api" or (
+        contract.get("module") == "web_recon" and workstream in {"service_entrypoints", "workflow_high_value_areas"}
+    ):
+        return ["client_bundle_inventory", "api_manifest_inventory", "mapping_fetch_artifact"]
     return []
 
 
@@ -185,7 +190,10 @@ def credential_optional_tool_names(task: Any) -> list[str]:
     if workstream == "authorization_comparison":
         return ["authenticated_http_request", *granted_names]
     if workstream == "authenticated_credential_coverage" or auth_context.get("mode") == "authenticated":
-        return ["authenticated_http_request", *granted_names]
+        mapping_tools = (["authenticated_mapping_tool"] if workstream in {
+            "client_side_api", "service_entrypoints", "workflow_high_value_areas",
+        } else [])
+        return ["authenticated_http_request", *mapping_tools, *granted_names]
     return granted_names
 
 

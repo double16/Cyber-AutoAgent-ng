@@ -21,6 +21,7 @@ from strands.types.exceptions import MaxTokensReachedException
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 import cyberautoagent
+import modules.utils.proxy as modules_utils_proxy
 from modules.handlers.tool_recovery import ToolOutcomeJournal
 
 ORIGINAL_RUN_TARGET_PREFLIGHT = cyberautoagent.run_target_preflight
@@ -909,7 +910,7 @@ def test_run_agent_until_terminal_state_honors_sdk_limit_tool_cap_and_callback_s
         current_message="go", initial_prompt="go", budget_cfg=budget, operation_start=0,
         max_duration=None, logger=Mock(), run_policy=cyberautoagent.AgentRunPolicy(max_tool_calls=1),
     )
-    assert capped.reason == "agent_completed_required_tools"
+    assert capped.reason == "tool_limit_exhausted"
 
     stopped_handler = Handler(stop=True)
     stopped = cyberautoagent.run_agent_until_terminal_state(
@@ -2021,7 +2022,7 @@ def test_cli_helpers_signal_and_workspace_markers(monkeypatch, tmp_path):
 
     logger = SimpleNamespace(info=lambda *args: logs.append(args), debug=lambda *args: logs.append(args))
     monkeypatch.setattr(cyberautoagent, "detect_deployment_mode", lambda: "cli")
-    monkeypatch.setattr(cyberautoagent, "StrandsTelemetry", lambda: SimpleNamespace(setup_otlp_exporter=Mock()))
+    monkeypatch.setattr(cyberautoagent, "StrandsTelemetry", lambda tracer_provider=None: SimpleNamespace(setup_otlp_exporter=Mock()))
     telemetry = cyberautoagent.setup_telemetry(logger)
     assert telemetry is not None
 
@@ -2069,14 +2070,15 @@ def test_cli_deployment_telemetry_and_signal_variants(monkeypatch):
     monkeypatch.setattr(cyberautoagent, "is_docker", lambda: False)
     assert cyberautoagent.detect_deployment_mode() == "cli"
 
+    monkeypatch.setattr(cyberautoagent, "setup_langfuse_exporter", Mock())
     telemetry = SimpleNamespace(setup_otlp_exporter=Mock())
-    monkeypatch.setattr(cyberautoagent, "StrandsTelemetry", lambda: telemetry)
+    monkeypatch.setattr(cyberautoagent, "StrandsTelemetry", lambda tracer_provider=None: telemetry)
     monkeypatch.setattr(cyberautoagent, "detect_deployment_mode", lambda: "compose")
     monkeypatch.setattr(cyberautoagent, "is_langfuse_available", lambda: True)
     monkeypatch.setenv("ENABLE_OBSERVABILITY", "true")
     monkeypatch.setenv("CYBER_UI_MODE", "cli")
     assert cyberautoagent.setup_telemetry(logger) is telemetry
-    telemetry.setup_otlp_exporter.assert_called_once()
+    cyberautoagent.setup_langfuse_exporter.assert_called_once()
 
     monkeypatch.setattr(cyberautoagent, "is_docker", lambda: True)
     monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk")
@@ -2098,8 +2100,9 @@ def test_cli_deployment_telemetry_and_signal_variants(monkeypatch):
 
 def test_setup_telemetry_falls_back_when_langfuse_is_unavailable(monkeypatch):
     logger = SimpleNamespace(info=Mock(), debug=Mock(), warning=Mock())
+    monkeypatch.setattr(cyberautoagent, "setup_langfuse_exporter", Mock())
     telemetry = SimpleNamespace(setup_otlp_exporter=Mock())
-    monkeypatch.setattr(cyberautoagent, "StrandsTelemetry", lambda: telemetry)
+    monkeypatch.setattr(cyberautoagent, "StrandsTelemetry", lambda tracer_provider=None: telemetry)
     monkeypatch.setattr(cyberautoagent, "detect_deployment_mode", lambda: "compose")
     monkeypatch.setattr(cyberautoagent, "is_langfuse_available", lambda: False)
     monkeypatch.setenv("ENABLE_OBSERVABILITY", "true")
@@ -2107,7 +2110,7 @@ def test_setup_telemetry_falls_back_when_langfuse_is_unavailable(monkeypatch):
 
     assert cyberautoagent.setup_telemetry(logger) is telemetry
 
-    telemetry.setup_otlp_exporter.assert_not_called()
+    cyberautoagent.setup_langfuse_exporter.assert_not_called()
     logger.warning.assert_called_once_with(
         "Langfuse is unavailable; continuing with local telemetry only"
     )
@@ -2116,8 +2119,9 @@ def test_setup_telemetry_falls_back_when_langfuse_is_unavailable(monkeypatch):
 def test_setup_telemetry_falls_back_when_exporter_setup_fails(monkeypatch):
     logger = SimpleNamespace(info=Mock(), debug=Mock(), warning=Mock())
     error = RuntimeError("missing exporter")
-    telemetry = SimpleNamespace(setup_otlp_exporter=Mock(side_effect=error))
-    monkeypatch.setattr(cyberautoagent, "StrandsTelemetry", lambda: telemetry)
+    monkeypatch.setattr(cyberautoagent, "setup_langfuse_exporter", Mock(side_effect=error))
+    telemetry = SimpleNamespace(setup_otlp_exporter=Mock())
+    monkeypatch.setattr(cyberautoagent, "StrandsTelemetry", lambda tracer_provider=None: telemetry)
     monkeypatch.setattr(cyberautoagent, "detect_deployment_mode", lambda: "compose")
     monkeypatch.setattr(cyberautoagent, "is_langfuse_available", lambda: True)
     monkeypatch.setenv("ENABLE_OBSERVABILITY", "true")
@@ -2133,19 +2137,20 @@ def test_setup_telemetry_falls_back_when_exporter_setup_fails(monkeypatch):
 
 def test_setup_telemetry_react_mode_observability_toggle(monkeypatch):
     logger = SimpleNamespace(info=Mock(), debug=Mock(), warning=Mock())
+    monkeypatch.setattr(cyberautoagent, "setup_langfuse_exporter", Mock())
     telemetry = SimpleNamespace(setup_otlp_exporter=Mock())
-    monkeypatch.setattr(cyberautoagent, "StrandsTelemetry", lambda: telemetry)
+    monkeypatch.setattr(cyberautoagent, "StrandsTelemetry", lambda tracer_provider=None: telemetry)
     monkeypatch.setattr(cyberautoagent, "detect_deployment_mode", lambda: "cli")
     monkeypatch.setattr(cyberautoagent, "is_langfuse_available", lambda: True)
     monkeypatch.setattr(cyberautoagent, "setup_langfuse_connection", Mock())
     monkeypatch.setenv("CYBER_UI_MODE", "react")
     monkeypatch.setenv("ENABLE_OBSERVABILITY", "false")
     cyberautoagent.setup_telemetry(logger)
-    telemetry.setup_otlp_exporter.assert_not_called()
+    cyberautoagent.setup_langfuse_exporter.assert_not_called()
 
     monkeypatch.setenv("ENABLE_OBSERVABILITY", "true")
     cyberautoagent.setup_telemetry(logger)
-    telemetry.setup_otlp_exporter.assert_called_once()
+    cyberautoagent.setup_langfuse_exporter.assert_called_once()
 
 
 def test_cli_main_runs_mocked_react_operation(monkeypatch, tmp_path):
@@ -2563,8 +2568,8 @@ def test_run_agent_until_terminal_state_uses_agent_callback_for_role_tool_calls(
     result = _run_agent_helper(agent, root_callback)
 
     assert result.reason == "callback_stop"
-    assert agent.calls == ["initial", ""]
-    assert all("MANDATORY ACTION" not in message for message in agent.calls)
+    assert agent.calls == ["initial", None]
+    assert all("MANDATORY ACTION" not in (message or "") for message in agent.calls)
     assert root_callback.tool_counts == {}
     assert role_callback.tool_counts == {"create_tasks": 2}
     role_callback.process_metrics.assert_called()
@@ -2608,10 +2613,10 @@ def test_run_agent_until_terminal_state_policy_stops_after_required_tool(monkeyp
 
     assert result.reason == "required_tool_done"
     assert result.message == "Required tool completed"
-    assert agent.calls == ["initial", ""]
+    assert agent.calls == ["initial", None]
     assert root_callback.tool_counts == {}
     assert role_callback.tool_counts == {"required_tool": 1}
-    assert all("MANDATORY ACTION" not in message for message in agent.calls)
+    assert all("MANDATORY ACTION" not in (message or "") for message in agent.calls)
     assert not logger.warning.called
 
 
@@ -2649,8 +2654,9 @@ def test_run_agent_until_terminal_state_policy_stops_at_max_tool_calls(monkeypat
         ),
     )
 
-    assert result.reason == "max_tools"
-    assert result.message == "Stopped after max tools"
+    assert result.reason == "tool_limit_exhausted"
+    assert result.message == "Tool-call limit exhausted before completion"
+    assert result.details == {"tool_calls": 1, "limit": 1}
     assert agent.calls == ["initial"]
 
 
@@ -3096,7 +3102,7 @@ def test_run_agent_until_terminal_state_policy_requires_all_tools(monkeypatch):
 
     assert result.reason == "callback_stop"
     assert role_callback.tool_counts == {"first_tool": 1}
-    assert any("MANDATORY ACTION" in message for message in agent.calls)
+    assert any("MANDATORY ACTION" in (message or "") for message in agent.calls)
 
 
 def test_run_agent_until_terminal_state_policy_ignores_configured_tools(monkeypatch):
@@ -3134,7 +3140,7 @@ def test_run_agent_until_terminal_state_policy_ignores_configured_tools(monkeypa
 
     assert result.reason == "callback_stop"
     assert role_callback.tool_counts == {"create_tasks": 1}
-    assert any("MANDATORY ACTION" in message for message in agent.calls)
+    assert any("MANDATORY ACTION" in (message or "") for message in agent.calls)
 
 
 def test_run_agent_until_terminal_state_duration_budget(monkeypatch):
@@ -4239,3 +4245,337 @@ def test_cli_target_loss_invalidates_tasks_and_skips_reports(monkeypatch, tmp_pa
         ["running"], "Target unavailable: example.com",
     )
     callback.ensure_report_generated.assert_not_called()
+
+
+@pytest.mark.parametrize("exhausted", [False, True])
+def test_sdk_continuation_uses_none_and_stops_exhausted_recovery(monkeypatch, exhausted):
+    monkeypatch.setattr(cyberautoagent, "interrupted", False)
+    monkeypatch.setattr(cyberautoagent, "print_status", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(cyberautoagent, "_ensure_prompt_within_budget", lambda _agent: None)
+    monkeypatch.setattr(cyberautoagent, "process_agent_metrics", lambda *_: None)
+    handler = SimpleNamespace(tool_counts={}, should_stop=lambda: False, emit_termination=lambda *_: None)
+    calls = []
+
+    def agent(message, **kwargs):
+        calls.append(message)
+        if len(calls) == 1:
+            handler.tool_counts["fixture"] = 1
+            state = {"tool_recovery_exhausted": {"reason": "policy_violation_limit"}} if exhausted else {}
+            return SimpleNamespace(state=state, stop_reason="", metrics=None)
+        assert message is None
+        return SimpleNamespace(state={}, stop_reason="limit_turns", metrics=None)
+
+    result = cyberautoagent.run_agent_until_terminal_state(
+        agent=agent, callback_handler=handler, current_message="start", initial_prompt="start",
+        budget_cfg=cyberautoagent.BudgetConfig(max_duration_minutes=1),
+        operation_start=time.time(), max_duration=None, logger=Mock(),
+        run_policy=cyberautoagent.AgentRunPolicy(min_tool_calls=2),
+    )
+    assert calls == (["start"] if exhausted else ["start", None])
+    assert result.reason == ("tool_recovery_exhausted" if exhausted else "stalled")
+
+
+def test_is_phoenix_available_uses_docker_default_host(monkeypatch):
+    monkeypatch.setattr(cyberautoagent, "is_docker", lambda: True)
+    monkeypatch.delenv("PHOENIX_HOST", raising=False)
+    monkeypatch.delenv("PHOENIX_COLLECTOR_ENDPOINT", raising=False)
+    request = Mock(return_value=SimpleNamespace(status_code=200))
+    monkeypatch.setattr(cyberautoagent.requests, "get", request)
+    assert cyberautoagent.is_phoenix_available() is True
+    request.assert_called_once_with("http://phoenix:6006/healthz", timeout=2)
+
+
+def test_is_phoenix_available_uses_collector_endpoint_alias(monkeypatch):
+    monkeypatch.setattr(cyberautoagent, "is_docker", lambda: False)
+    monkeypatch.delenv("PHOENIX_HOST", raising=False)
+    monkeypatch.setenv("PHOENIX_COLLECTOR_ENDPOINT", "http://phoenix.test:6006/v1/traces")
+    request = Mock(return_value=SimpleNamespace(status_code=200))
+    monkeypatch.setattr(cyberautoagent.requests, "get", request)
+    assert cyberautoagent.is_phoenix_available() is True
+    request.assert_called_once_with("http://phoenix.test:6006/healthz", timeout=2)
+
+
+def test_is_phoenix_available_handles_503_and_errors(monkeypatch):
+    monkeypatch.setattr(cyberautoagent, "is_docker", lambda: False)
+    monkeypatch.setenv("PHOENIX_HOST", "http://phoenix.test:6006/")
+    monkeypatch.setattr(cyberautoagent.requests, "get", Mock(return_value=SimpleNamespace(status_code=503)))
+    assert cyberautoagent.is_phoenix_available() is False
+    monkeypatch.setattr(cyberautoagent.requests, "get", Mock(side_effect=RuntimeError("down")))
+    assert cyberautoagent.is_phoenix_available() is False
+
+
+def test_is_phoenix_available_logs_error_details_on_failure(monkeypatch):
+    monkeypatch.setattr(cyberautoagent, "is_docker", lambda: False)
+    monkeypatch.setenv("PHOENIX_HOST", "http://phoenix.test:6006")
+    logger = Mock()
+    monkeypatch.setattr(cyberautoagent.requests, "get", Mock(return_value=SimpleNamespace(status_code=502)))
+
+    assert cyberautoagent.is_phoenix_available(logger=logger) is False
+    logger.warning.assert_called_once()
+    args = logger.warning.call_args[0]
+    assert args[0] == "Phoenix health check returned HTTP %s for %s"
+    assert args[1] == 502
+    assert args[2] == "http://phoenix.test:6006/healthz"
+
+    logger.reset_mock()
+    monkeypatch.setattr(cyberautoagent.requests, "get", Mock(side_effect=RuntimeError("connection refused")))
+
+    assert cyberautoagent.is_phoenix_available(logger=logger) is False
+    logger.warning.assert_called_once()
+    assert "connection refused" in str(logger.warning.call_args[0][2])
+
+
+def test_setup_telemetry_logs_phoenix_host_at_startup(monkeypatch):
+    telemetry, _ = _phoenix_mocks(monkeypatch)
+    monkeypatch.setenv("ENABLE_OBSERVABILITY", "false")
+    monkeypatch.setenv("ENABLE_PHOENIX", "true")
+    monkeypatch.delenv("CYBER_UI_MODE", raising=False)
+    monkeypatch.setenv("PHOENIX_HOST", "http://phoenix.test:6006")
+    logger = SimpleNamespace(info=Mock(), debug=Mock(), warning=Mock())
+
+    result = cyberautoagent.setup_telemetry(logger)
+
+    assert result is telemetry
+    host_info_calls = [
+        call for call in logger.info.call_args_list
+        if "host" in str(call)
+    ]
+    assert len(host_info_calls) == 1
+    assert "http://phoenix.test:6006" in host_info_calls[0][0][1]
+
+
+def test_get_phoenix_host_defaults_and_aliases(monkeypatch):
+    monkeypatch.setattr(cyberautoagent, "is_docker", lambda: True)
+    monkeypatch.delenv("PHOENIX_HOST", raising=False)
+    monkeypatch.delenv("PHOENIX_COLLECTOR_ENDPOINT", raising=False)
+    assert cyberautoagent.get_phoenix_host() == "http://phoenix:6006"
+    monkeypatch.setattr(cyberautoagent, "is_docker", lambda: False)
+    assert cyberautoagent.get_phoenix_host() == "http://localhost:6006"
+    monkeypatch.setenv("PHOENIX_HOST", "http://custom.example:6006/")
+    assert cyberautoagent.get_phoenix_host() == "http://custom.example:6006"
+    monkeypatch.delenv("PHOENIX_HOST", raising=False)
+    monkeypatch.setenv("PHOENIX_COLLECTOR_ENDPOINT", "http://collector.example:6006/v1/traces")
+    assert cyberautoagent.get_phoenix_host() == "http://collector.example:6006"
+
+
+def test_get_phoenix_project_name_defaults_and_invalid(monkeypatch):
+    monkeypatch.delenv("PHOENIX_PROJECT_NAME", raising=False)
+    assert cyberautoagent.get_phoenix_project_name() == "cyber-autoagent"
+    monkeypatch.setenv("PHOENIX_PROJECT_NAME", "ops-project_2")
+    assert cyberautoagent.get_phoenix_project_name() == "ops-project_2"
+    logger = SimpleNamespace(warning=Mock())
+    monkeypatch.setenv("PHOENIX_PROJECT_NAME", "bad name!")
+    assert cyberautoagent.get_phoenix_project_name(logger) == "cyber-autoagent"
+    logger.warning.assert_called_once()
+
+
+def test_get_shared_project_name_prefers_valid_otel_attribute(monkeypatch):
+    monkeypatch.setenv("PHOENIX_PROJECT_NAME", "env-project")
+    monkeypatch.setenv("OTEL_RESOURCE_ATTRIBUTES", "service.name=other,openinference.project.name=otel-wins")
+    assert cyberautoagent.get_shared_project_name() == "otel-wins"
+    monkeypatch.setenv(
+        "OTEL_RESOURCE_ATTRIBUTES",
+        'telemetry.sdk.language=python,openinference.project.name="quoted-otel"',
+    )
+    assert cyberautoagent.get_shared_project_name() == "quoted-otel"
+
+
+def test_get_shared_project_name_falls_back_on_invalid_otel_attribute(monkeypatch):
+    monkeypatch.setenv("PHOENIX_PROJECT_NAME", "env-project")
+    monkeypatch.setenv("OTEL_RESOURCE_ATTRIBUTES", "openinference.project.name=bad name!")
+    logger = SimpleNamespace(warning=Mock())
+    assert cyberautoagent.get_shared_project_name(logger) == "env-project"
+    logger.warning.assert_called_once()
+
+
+def test_get_shared_project_name_falls_back_to_phoenix_env_var(monkeypatch):
+    monkeypatch.setenv("PHOENIX_PROJECT_NAME", "env-project")
+    monkeypatch.setenv("OTEL_RESOURCE_ATTRIBUTES", "service.name=other")
+    assert cyberautoagent.get_shared_project_name() == "env-project"
+    monkeypatch.delenv("PHOENIX_PROJECT_NAME", raising=False)
+    monkeypatch.delenv("OTEL_RESOURCE_ATTRIBUTES", raising=False)
+    assert cyberautoagent.get_shared_project_name() == "cyber-autoagent"
+
+
+def test_build_shared_tracer_provider_carries_project_attribute(monkeypatch):
+    import opentelemetry.trace as trace_api
+    from opentelemetry import propagate
+    from opentelemetry.util._once import Once
+
+    # Reset the process-global tracer provider state so the "sets the global
+    # provider" assertion is deterministic regardless of earlier tests.
+    monkeypatch.setattr(trace_api, "_TRACER_PROVIDER", None)
+    monkeypatch.setattr(trace_api, "_TRACER_PROVIDER_SET_ONCE", Once())
+    monkeypatch.setattr(propagate, "_HTTP_TEXT_FORMAT", propagate.get_global_textmap())
+
+    monkeypatch.delenv("OTEL_RESOURCE_ATTRIBUTES", raising=False)
+    monkeypatch.setenv("PHOENIX_PROJECT_NAME", "ops-project")
+    provider = cyberautoagent.build_shared_tracer_provider()
+    assert provider.resource.attributes["openinference.project.name"] == "ops-project"
+    assert trace_api.get_tracer_provider() is provider
+    assert propagate.get_global_textmap() is not None
+
+
+def test_setup_phoenix_exporter_builds_endpoint_and_empty_headers(monkeypatch):
+    monkeypatch.setattr(cyberautoagent, "is_docker", lambda: False)
+    monkeypatch.delenv("PHOENIX_HOST", raising=False)
+    monkeypatch.delenv("PHOENIX_COLLECTOR_ENDPOINT", raising=False)
+    monkeypatch.delenv("PHOENIX_API_KEY", raising=False)
+    captured = {}
+
+    class FakeExporter:
+        def __init__(self, **kwargs):
+            captured["kwargs"] = kwargs
+
+    monkeypatch.setattr(cyberautoagent, "OTLPSpanExporter", FakeExporter)
+    processor = object()
+    monkeypatch.setattr(cyberautoagent, "BatchSpanProcessor", lambda exporter: processor)
+    provider = SimpleNamespace(add_span_processor=Mock())
+    telemetry = SimpleNamespace(tracer_provider=provider)
+    result = cyberautoagent.setup_phoenix_exporter(telemetry)
+    assert result is telemetry
+    assert captured["kwargs"]["endpoint"] == "http://localhost:6006/v1/traces"
+    assert captured["kwargs"]["headers"] == {}
+    provider.add_span_processor.assert_called_once_with(processor)
+
+
+def test_setup_phoenix_exporter_sends_bearer_token_when_key_set(monkeypatch):
+    monkeypatch.setattr(cyberautoagent, "is_docker", lambda: True)
+    monkeypatch.delenv("PHOENIX_HOST", raising=False)
+    monkeypatch.setenv("PHOENIX_COLLECTOR_ENDPOINT", "http://collector.example:6006/v1/traces")
+    monkeypatch.setenv("PHOENIX_API_KEY", "secret-token")
+    captured = {}
+
+    class FakeExporter:
+        def __init__(self, **kwargs):
+            captured["kwargs"] = kwargs
+
+    monkeypatch.setattr(cyberautoagent, "OTLPSpanExporter", FakeExporter)
+    monkeypatch.setattr(cyberautoagent, "BatchSpanProcessor", lambda exporter: object())
+    provider = SimpleNamespace(add_span_processor=Mock())
+    telemetry = SimpleNamespace(tracer_provider=provider)
+    cyberautoagent.setup_phoenix_exporter(telemetry)
+    assert captured["kwargs"]["endpoint"] == "http://collector.example:6006/v1/traces"
+    assert captured["kwargs"]["headers"] == {"Authorization": "Bearer secret-token"}
+    provider.add_span_processor.assert_called_once()
+
+
+def _phoenix_mocks(monkeypatch, logger=None):
+    logger = logger or SimpleNamespace(info=Mock(), debug=Mock(), warning=Mock())
+    fake_provider = SimpleNamespace(resource=SimpleNamespace(resource_attr="x"))
+    monkeypatch.setattr(cyberautoagent, "build_shared_tracer_provider", lambda logger=None: fake_provider)
+    monkeypatch.setattr(cyberautoagent, "setup_langfuse_exporter", Mock())
+    telemetry = SimpleNamespace(setup_otlp_exporter=Mock(), resource=None)
+    monkeypatch.setattr(cyberautoagent, "StrandsTelemetry", lambda tracer_provider=None: telemetry)
+    monkeypatch.setattr(cyberautoagent, "detect_deployment_mode", lambda: "cli")
+    monkeypatch.setattr(cyberautoagent, "is_langfuse_available", lambda: True)
+    monkeypatch.setattr(cyberautoagent, "is_phoenix_available", lambda logger=None: True)
+    monkeypatch.setattr(cyberautoagent, "setup_langfuse_connection", Mock())
+    monkeypatch.setattr(cyberautoagent, "setup_phoenix_exporter", Mock())
+    return telemetry, fake_provider
+
+
+def test_setup_telemetry_phoenix_enabled_independently_of_langfuse(monkeypatch):
+    telemetry, fake_provider = _phoenix_mocks(monkeypatch)
+    monkeypatch.setenv("ENABLE_OBSERVABILITY", "false")
+    monkeypatch.setenv("ENABLE_PHOENIX", "true")
+    monkeypatch.delenv("CYBER_UI_MODE", raising=False)
+
+    result = cyberautoagent.setup_telemetry(SimpleNamespace(info=Mock(), debug=Mock(), warning=Mock()))
+
+    assert result is telemetry
+    assert telemetry.resource is fake_provider.resource
+    cyberautoagent.setup_langfuse_connection.assert_not_called()
+    cyberautoagent.setup_langfuse_exporter.assert_not_called()
+    cyberautoagent.setup_phoenix_exporter.assert_called_once()
+    # called with the telemetry instance and the logger
+    call = cyberautoagent.setup_phoenix_exporter.call_args
+    assert call[0][0] is telemetry
+
+
+def test_setup_telemetry_both_backends_enabled(monkeypatch):
+    telemetry, _ = _phoenix_mocks(monkeypatch)
+    monkeypatch.setenv("ENABLE_OBSERVABILITY", "true")
+    monkeypatch.setenv("ENABLE_PHOENIX", "true")
+    monkeypatch.delenv("CYBER_UI_MODE", raising=False)
+
+    result = cyberautoagent.setup_telemetry(SimpleNamespace(info=Mock(), debug=Mock(), warning=Mock()))
+
+    assert result is telemetry
+    cyberautoagent.setup_langfuse_connection.assert_called_once()
+    cyberautoagent.setup_langfuse_exporter.assert_called_once()
+    cyberautoagent.setup_phoenix_exporter.assert_called_once()
+
+
+def test_setup_telemetry_phoenix_disabled_by_default_in_compose(monkeypatch):
+    monkeypatch.setattr(cyberautoagent, "detect_deployment_mode", lambda: "compose")
+    telemetry, _ = _phoenix_mocks(monkeypatch)
+    monkeypatch.setattr(cyberautoagent, "detect_deployment_mode", lambda: "compose")
+    monkeypatch.delenv("ENABLE_PHOENIX", raising=False)
+    monkeypatch.setenv("ENABLE_OBSERVABILITY", "true")
+    monkeypatch.delenv("CYBER_UI_MODE", raising=False)
+
+    result = cyberautoagent.setup_telemetry(SimpleNamespace(info=Mock(), debug=Mock(), warning=Mock()))
+
+    assert result is telemetry
+    cyberautoagent.setup_langfuse_connection.assert_called_once()
+    cyberautoagent.setup_phoenix_exporter.assert_not_called()
+
+
+def test_setup_telemetry_phoenix_unavailable_falls_back(monkeypatch):
+    telemetry, _ = _phoenix_mocks(monkeypatch)
+    monkeypatch.setattr(cyberautoagent, "is_phoenix_available", lambda logger=None: False)
+    monkeypatch.setenv("ENABLE_OBSERVABILITY", "false")
+    monkeypatch.setenv("ENABLE_PHOENIX", "true")
+    monkeypatch.delenv("CYBER_UI_MODE", raising=False)
+    logger = SimpleNamespace(info=Mock(), debug=Mock(), warning=Mock())
+
+    result = cyberautoagent.setup_telemetry(logger)
+
+    assert result is telemetry
+    cyberautoagent.setup_phoenix_exporter.assert_not_called()
+    logger.warning.assert_called_once_with(
+        "Phoenix is unavailable; continuing with local telemetry only"
+    )
+
+
+def test_setup_telemetry_phoenix_exporter_failure_falls_back(monkeypatch):
+    telemetry, _ = _phoenix_mocks(monkeypatch)
+    monkeypatch.setattr(cyberautoagent, "setup_phoenix_exporter", Mock(side_effect=RuntimeError("boom")))
+    monkeypatch.setenv("ENABLE_OBSERVABILITY", "false")
+    monkeypatch.setenv("ENABLE_PHOENIX", "true")
+    monkeypatch.delenv("CYBER_UI_MODE", raising=False)
+    logger = SimpleNamespace(info=Mock(), debug=Mock(), warning=Mock())
+
+    result = cyberautoagent.setup_telemetry(logger)
+
+    assert result is telemetry
+    logger.warning.assert_called_once_with(
+        "Unable to configure Phoenix exporter; continuing with local telemetry only: %s",
+        cyberautoagent.setup_phoenix_exporter.side_effect,
+    )
+
+
+def test_phoenix_proxy_bypass_merges_existing_and_defaults(monkeypatch):
+    env = {"NO_PROXY": "existing.example"}
+    result = cyberautoagent.configure_phoenix_proxy_bypass(
+        environ=env, phoenix_host="http://custom.host:6006"
+    )
+    assert env["NO_PROXY"] == result
+    assert env["no_proxy"] == result
+    hosts = result.split(",")
+    assert "existing.example" in hosts
+    for expected in ["localhost", "127.0.0.1", "phoenix", "cyber-phoenix", "::1"]:
+        assert expected in hosts
+    assert "custom.host" in hosts
+    assert "custom.host:6006" in hosts
+
+
+def test_phoenix_proxy_bypass_strips_collector_path(monkeypatch):
+    env = {}
+    hosts = modules_utils_proxy.extract_phoenix_hosts(
+        phoenix_host="http://collector.example:6006/v1/traces", environ=env
+    )
+    assert "collector.example" in hosts
+    assert "collector.example:6006" in hosts
+    assert "/v1/traces" not in ",".join(hosts)

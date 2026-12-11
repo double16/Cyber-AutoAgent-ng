@@ -220,6 +220,7 @@ def _bundle_inventory(text: str, target: str) -> dict[str, Any]:
         }.items()
         if present
     )
+    route_candidates.extend({"value": path, "classification": "unbound_api_path"} for path in sorted(api_paths))
     requests = extract_client_requests(text)
     return {
         **requests,
@@ -297,7 +298,24 @@ def client_bundle_inventory(
         analysis_bytes.decode("utf-8", errors="replace"), canonical_target
     )
 
+    discovery_context = {"mode": "unknown"}
+    try:
+        with open(source_path + ".context.json", encoding="utf-8") as context_file:
+            acquisition = json.load(context_file)
+        if (isinstance(acquisition, dict) and acquisition.get("sha256") == hashlib.sha256(source_bytes).hexdigest()
+                and isinstance(acquisition.get("discovery_context"), dict)):
+            discovery_context = acquisition["discovery_context"]
+    except (OSError, ValueError, KeyError):
+        pass
+    for entry in [*extracted["operations"], *extracted["unresolved_requests"]]:
+        entry["analysis_artifact"] = analysis_ref
+        entry["analysis_sha256"] = hashlib.sha256(analysis_bytes).hexdigest()
+        location = entry.get("source_location", {})
+        start, end = location.get("start_byte"), location.get("end_byte")
+        if isinstance(start, int) and isinstance(end, int) and 0 <= start <= end <= len(analysis_bytes):
+            entry["source_excerpt"] = analysis_bytes[start:min(end, start + 600)].decode("utf-8", errors="replace")
     extraction_payload = {
+        "discovery_context": discovery_context,
         "schema_version": "client_bundle_inventory_v2",
         "source_sha256": hashlib.sha256(source_bytes).hexdigest(),
         "analysis_artifact": analysis_ref,
@@ -306,9 +324,16 @@ def client_bundle_inventory(
         "target": canonical_target,
         "target_id": resolved_target_id,
         **extracted,
+        "extraction_summary": {
+            "request_operation_count": len(extracted["operations"]),
+            "unresolved_request_count": len(extracted["unresolved_requests"]),
+            "request_analysis_status": extracted["request_analysis_status"],
+            "spa_route_count": len(extracted["spa_routes"]),
+            "api_path_count": len(extracted["api_paths"]),
+        },
     }
     extraction_ref = _write_json_artifact(output_file, extraction_payload)
-    endpoint_paths = [*extracted["api_paths"], *extracted["spa_routes"]]
+    endpoint_paths = extracted["spa_routes"]
     records = [{"url": canonical_target}]
     records.extend(
         {"url": urljoin(canonical_target.rstrip("/") + "/", path.lstrip("/"))}

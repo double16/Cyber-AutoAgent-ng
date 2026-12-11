@@ -41,6 +41,7 @@ from pathlib import Path
 from typing import Any
 
 import litellm
+import opentelemetry.trace as trace_api
 import requests
 from botocore.exceptions import (
     ConnectTimeoutError as BotoConnectTimeoutError,
@@ -52,9 +53,17 @@ from botocore.exceptions import (
     ReadTimeoutError as BotoReadTimeoutError,
 )
 from dotenv import load_dotenv
+from opentelemetry import propagate
+from opentelemetry.baggage.propagation import W3CBaggagePropagator
+from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+from opentelemetry.propagators.composite import CompositePropagator
+from opentelemetry.sdk.resources import Resource
+from opentelemetry.sdk.trace import TracerProvider as SDKTracerProvider
+from opentelemetry.sdk.trace.export import BatchSpanProcessor
+from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 from requests.exceptions import ConnectionError as RequestsConnectionError
 from requests.exceptions import ReadTimeout as RequestsReadTimeout
-from strands.telemetry.config import StrandsTelemetry
+from strands.telemetry.config import StrandsTelemetry, get_otel_resource
 from strands.types.exceptions import MaxTokensReachedException
 
 from modules.agents.cyber_autoagent import (
@@ -128,8 +137,10 @@ from modules.tools.memory import (
 )
 from modules.tools.oast import close_oast_providers
 from modules.tools.tool_catalog import get_shell_command_help_context
+from modules.utils.openinference import OpenInferenceExporter
 from modules.utils.proxy import (
     configure_langfuse_proxy_bypass,
+    configure_phoenix_proxy_bypass,
     configure_proxy_ca_certificates,
     ensure_proxy_variables,
 )
@@ -165,6 +176,14 @@ def _recovery_guidance_with_failed_command_help(recovery_hook: Any, available_to
     )
 
 
+# Default project name stamped onto the shared trace resource as
+# openinference.project.name for every enabled backend (Langfuse and Phoenix).
+DEFAULT_PHOENIX_PROJECT = "cyber-autoagent"
+
+# Matches conservative project names: letters, digits, dashes, underscores, dots.
+_PROJECT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
 def is_langfuse_available() -> bool:
     """Return whether the configured Langfuse health endpoint is reachable."""
 
@@ -178,6 +197,138 @@ def is_langfuse_available() -> bool:
         return response.status_code == 200
     except Exception:
         return False
+
+
+def get_phoenix_host() -> str:
+    """
+    Resolve the Phoenix host, honoring PHOENIX_HOST or PHOENIX_COLLECTOR_ENDPOINT.
+
+    Falls back to the Docker service name inside Docker, otherwise localhost.
+    For the collector endpoint alias, any trailing /v1/traces path is stripped.
+    """
+    explicit = os.getenv("PHOENIX_HOST", "").strip()
+    if explicit:
+        return explicit.rstrip("/")
+    collector = os.getenv("PHOENIX_COLLECTOR_ENDPOINT", "").strip().rstrip("/")
+    if collector:
+        if collector.endswith("/v1/traces"):
+            collector = collector[: -len("/v1/traces")]
+        return collector
+    if is_docker():
+        return "http://phoenix:6006"
+    return "http://localhost:6006"
+
+
+def get_phoenix_project_name(logger: Any | None = None) -> str:
+    """Resolve the Phoenix/trace project name, falling back to the default on invalid input."""
+    project_name = os.getenv("PHOENIX_PROJECT_NAME", "").strip()
+    if not project_name:
+        return DEFAULT_PHOENIX_PROJECT
+    if _PROJECT_NAME_RE.match(project_name):
+        return project_name
+    if logger:
+        logger.warning(
+            "Invalid PHOENIX_PROJECT_NAME %r; falling back to %s", project_name, DEFAULT_PHOENIX_PROJECT
+        )
+    return DEFAULT_PHOENIX_PROJECT
+
+
+def get_shared_project_name(logger: Any | None = None) -> str:
+    """
+    Resolve the openinference.project.name value for the shared tracer resource.
+
+    An explicit, valid value provided via OTEL_RESOURCE_ATTRIBUTES wins so direct
+    OTel configuration is never silently overwritten; otherwise the value comes
+    from PHOENIX_PROJECT_NAME (see get_phoenix_project_name).
+    """
+    current = os.getenv("OTEL_RESOURCE_ATTRIBUTES", "")
+    match = re.search(r"(?:^|,)\s*openinference\.project\.name\s*=\s*(?P<value>[^,]+)", current)
+    if match:
+        value = match.group("value").strip().strip("\"").strip("'")
+        if _PROJECT_NAME_RE.match(value):
+            return value
+        if logger:
+            logger.warning(
+                "Invalid openinference.project.name in OTEL_RESOURCE_ATTRIBUTES %r; using PHOENIX_PROJECT_NAME",
+                value,
+            )
+        return get_phoenix_project_name(logger)
+    return get_phoenix_project_name(logger)
+
+
+def build_shared_tracer_provider(logger: Any | None = None):
+    """
+    Build the shared tracer provider carrying openinference.project.name.
+
+    Also sets the global tracer provider and W3C propagators (mirroring
+    StrandsTelemetry._initialize_tracer) because the caller passes the provider
+    into StrandsTelemetry, which then skips its own initialization.
+    """
+    project_name = get_shared_project_name(logger)
+    resource = get_otel_resource().merge(Resource({"openinference.project.name": project_name}))
+    provider = SDKTracerProvider(resource=resource)
+    trace_api.set_tracer_provider(provider)
+    propagate.set_global_textmap(
+        CompositePropagator([W3CBaggagePropagator(), TraceContextTextMapPropagator()])
+    )
+    if logger:
+        logger.debug("Shared tracer resource carries openinference.project.name=%s", project_name)
+    return provider
+
+
+def is_phoenix_available(logger: Any | None = None) -> bool:
+    """Return whether the configured Phoenix server is reachable.
+
+    When a logger is provided, logs the resolved host health endpoint and the
+    response code (or exception) when the health check does not return HTTP 200.
+    """
+
+    phoenix_host = get_phoenix_host()
+    health_url = f"{phoenix_host}/healthz"
+    try:
+        configure_phoenix_proxy_bypass(phoenix_host=phoenix_host)
+        response = requests.get(health_url, timeout=2)
+        if response.status_code != 200:
+            if logger:
+                logger.warning("Phoenix health check returned HTTP %s for %s", response.status_code, health_url)
+            return False
+        return True
+    except Exception as error:
+        if logger:
+            logger.warning("Phoenix health check failed for %s: %s", health_url, error)
+        return False
+
+
+def setup_langfuse_exporter(telemetry):
+    """Attach the shared compatibility adapter to Langfuse's OTLP exporter."""
+    telemetry.tracer_provider.add_span_processor(
+        BatchSpanProcessor(OpenInferenceExporter(OTLPSpanExporter()))
+    )
+
+
+def setup_phoenix_exporter(telemetry, logger: Any | None = None):
+    """
+    Create a Phoenix OTLP exporter on the shared tracer provider.
+
+    The project name is stamped as an openinference.project.name resource
+    attribute on the shared provider (set up in setup_telemetry) rather than a
+    request header. Phoenix omits aggregate container usage to avoid double counting.
+    """
+    host = get_phoenix_host()
+    configure_phoenix_proxy_bypass(phoenix_host=host, logger=logger)
+    endpoint = f"{host.rstrip('/')}/v1/traces"
+    headers: dict[str, str] = {}
+    api_key = os.getenv("PHOENIX_API_KEY", "").strip()
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    exporter = OTLPSpanExporter(endpoint=endpoint, headers=headers)
+    telemetry.tracer_provider.add_span_processor(BatchSpanProcessor(OpenInferenceExporter(exporter, phoenix=True)))
+
+    if logger:
+        logger.info("Phoenix exporter configured at %s", endpoint)
+
+    return telemetry
 
 
 def detect_deployment_mode():
@@ -510,59 +661,72 @@ def reset_continuation_phases(
     return task_count, selected_phase_ids
 
 
+def _langfuse_default_observability(deployment_mode):
+    """Default Langfuse observability flag for the deployment mode."""
+    if deployment_mode == "compose":
+        return "true"
+    return "false"
+
+
 def setup_telemetry(logger):
     """
     Setup telemetry system with separated concerns:
     1. Local telemetry (always enabled) - for token counting, cost tracking, metrics
-    2. Remote observability (deployment-aware) - for Langfuse trace export
+    2. Remote observability (independently toggleable per backend) - Langfuse and Phoenix
 
     Local telemetry provides essential metrics for UI display regardless of deployment mode.
-    Remote observability is only enabled when Langfuse infrastructure is available.
+    Remote observability is opt-in per backend; both backends share one tracer provider
+    stamped with a common openinference.project.name resource attribute. Each backend
+    gets its own exporter on the shared provider, so a trace is mirrored to both when
+    both are enabled.
     """
     deployment_mode = detect_deployment_mode()
 
-    # Set smart defaults based on deployment mode
-    if deployment_mode == "compose":
-        default_observability = "true"
-        logger.info(
-            "Detected full-stack deployment mode - observability enabled by default"
-        )
-    else:
-        default_observability = "false"
-        logger.info(
-            "Detected %s deployment mode - observability disabled by default",
-            deployment_mode,
-        )
-        logger.info(
-            "To enable observability, set ENABLE_OBSERVABILITY=true and ensure Langfuse is running"
-        )
-
     # Always initialize Strands telemetry for local metrics (token counting, cost tracking)
     # This sets up the global tracer provider that the Agent will use
-    telemetry = StrandsTelemetry()
+    provider = build_shared_tracer_provider(logger)
+    telemetry = StrandsTelemetry(tracer_provider=provider)
+    telemetry.resource = provider.resource
     logger.info("Strands telemetry initialized - token counting enabled")
 
-    # Check if remote observability (Langfuse export) is enabled
-    # Keep it simple: in React UI mode, the app is the source of truth; otherwise fall back to previous default
+    # React UI mode: the application is the source of truth; otherwise fall back to
+    # deployment-aware defaults (Langfuse in compose, Phoenix opt-in everywhere).
     ui_mode = os.getenv("CYBER_UI_MODE", "").lower()
     if ui_mode == "react":
-        observability_enabled = (
+        langfuse_enabled = (
             os.getenv("ENABLE_OBSERVABILITY", "false").lower() == "true"
         )
+        phoenix_enabled = os.getenv("ENABLE_PHOENIX", "false").lower() == "true"
         logger.info(
-            "React UI mode: observability %s by application",
-            "enabled" if observability_enabled else "disabled",
+            "React UI mode: Langfuse %s, Phoenix %s by application",
+            "enabled" if langfuse_enabled else "disabled",
+            "enabled" if phoenix_enabled else "disabled",
         )
     else:
-        observability_enabled = (
-            os.getenv("ENABLE_OBSERVABILITY", default_observability).lower() == "true"
+        if deployment_mode == "compose":
+            logger.info(
+                "Detected full-stack deployment mode - Langfuse observability enabled by default"
+            )
+        else:
+            logger.info(
+                "Detected %s deployment mode - Langfuse observability disabled by default",
+                deployment_mode,
+            )
+            logger.info(
+                "To enable observability, set ENABLE_OBSERVABILITY=true and ensure Langfuse is running"
+            )
+        langfuse_enabled = (
+            os.getenv("ENABLE_OBSERVABILITY", _langfuse_default_observability(deployment_mode)).lower()
+            == "true"
         )
+        phoenix_enabled = os.getenv("ENABLE_PHOENIX", "false").lower() == "true"
         logger.info(
-            "Non-UI/CLI mode: observability %s (fallback defaults)",
-            "enabled" if observability_enabled else "disabled",
+            "Non-UI/CLI mode: Langfuse %s, Phoenix %s (fallback defaults)",
+            "enabled" if langfuse_enabled else "disabled",
+            "enabled" if phoenix_enabled else "disabled",
         )
 
-    if observability_enabled:
+    if langfuse_enabled:
         logger.info("Remote observability enabled - configuring Langfuse export")
         if not is_langfuse_available():
             logger.warning(
@@ -571,7 +735,7 @@ def setup_telemetry(logger):
         else:
             try:
                 setup_langfuse_connection(logger, deployment_mode)
-                telemetry.setup_otlp_exporter()
+                setup_langfuse_exporter(telemetry)
             except Exception as error:
                 logger.warning(
                     "Unable to configure OTLP exporter; continuing with local telemetry only: %s",
@@ -582,8 +746,30 @@ def setup_telemetry(logger):
                     "OTLP exporter configured - traces will be exported to Langfuse"
                 )
     else:
-        logger.info("Remote observability disabled - metrics available locally only")
+        logger.info("Langfuse observability disabled - metrics available locally only")
         logger.debug("Token counting and cost tracking enabled via local telemetry")
+
+    if phoenix_enabled:
+        phoenix_host = get_phoenix_host()
+        logger.info("Phoenix observability enabled - exporting traces to host %s", phoenix_host)
+        if not is_phoenix_available(logger=logger):
+            logger.warning(
+                "Phoenix is unavailable; continuing with local telemetry only"
+            )
+        else:
+            try:
+                setup_phoenix_exporter(telemetry, logger)
+            except Exception as error:
+                logger.warning(
+                    "Unable to configure Phoenix exporter; continuing with local telemetry only: %s",
+                    error,
+                )
+            else:
+                logger.info(
+                    "Phoenix exporter configured - traces will be exported to Phoenix"
+                )
+    else:
+        logger.debug("Phoenix observability disabled - metrics available locally only")
 
     return telemetry
 
@@ -804,7 +990,7 @@ def _run_policy_allows_terminal_text(
     return actionless_attempt_count > run_policy.max_actionless_after_tools
 
 
-def _invoke_agent_with_turn_limit(agent: Any, message: str, max_model_turns: int) -> Any:
+def _invoke_agent_with_turn_limit(agent: Any, message: str | None, max_model_turns: int) -> Any:
     """Pass the SDK turn bound while remaining compatible with simple callable test doubles."""
 
     try:
@@ -823,7 +1009,7 @@ def run_agent_until_terminal_state(
     *,
     agent: Any,
     callback_handler: Any,
-    current_message: str,
+    current_message: str | None,
     initial_prompt: str,
     budget_cfg: BudgetConfig,
     operation_start: float,
@@ -857,7 +1043,7 @@ def run_agent_until_terminal_state(
         last_tool_call_count = sum(agent_callback_handler.tool_counts.values(), start=0)
         try:
             print_status(
-                f"Agent processing: {current_message[:100]}{' ...' if len(current_message) > 100 else ''}",
+                f"Agent processing: {(current_message or '[resume]')[:100]}",
                 "THINKING",
             )
             logger.debug("Agent processing: %s", current_message)
@@ -874,6 +1060,14 @@ def run_agent_until_terminal_state(
 
             logger.debug("Agent result: %r", result)
             process_agent_metrics(agent_callback_handler, result)
+
+            recovery_state = getattr(result, "state", {})
+            exhaustion = recovery_state.get("tool_recovery_exhausted") if isinstance(recovery_state, dict) else None
+            if isinstance(exhaustion, dict):
+                return AgentRunResult(
+                    "tool_recovery_exhausted", "Tool recovery exhausted; controller disposition required",
+                    details=dict(exhaustion),
+                )
 
             result_state = getattr(result, "state", {})
             policy_terminal = result_state.get(POLICY_TERMINAL_STATE_KEY) if isinstance(result_state, dict) else None
@@ -982,7 +1176,10 @@ def run_agent_until_terminal_state(
                 if name not in run_policy.ignored_terminal_tool_names
             )
             if run_policy.max_tool_calls and run_tool_total >= run_policy.max_tool_calls:
-                return AgentRunResult(run_policy.terminal_reason, run_policy.terminal_message)
+                return AgentRunResult(
+                    "tool_limit_exhausted", "Tool-call limit exhausted before completion",
+                    details={"tool_calls": run_tool_total, "limit": run_policy.max_tool_calls},
+                )
 
             if _run_policy_allows_terminal_text(
                 agent_callback_handler,
@@ -1023,9 +1220,10 @@ def run_agent_until_terminal_state(
                 logger.info("Duration budget reached (elapsed=%ss)", int(elapsed))
                 raise BudgetLimitReached("Duration budget reached")
 
-            current_message = ""
+            current_message = None
 
             if actionless_attempt_count > 0:
+                current_message = ""
                 if actionless_attempt_count == 1:
                     logger.warning(
                         "Attempting to redirect model to emit valid tool calls because no tool calls were detected "

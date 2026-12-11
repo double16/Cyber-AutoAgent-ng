@@ -8,7 +8,7 @@ import React, { useState, useCallback, useEffect } from 'react';
 import { Box, Text, useInput } from 'ink';
 import SelectInput from 'ink-select-input';
 import TextInput from 'ink-text-input';
-import { useConfig } from '../contexts/ConfigContext.js';
+import { useConfig, type Config } from '../contexts/ConfigContext.js';
 import { themeManager } from '../themes/theme-manager.js';
 import { PasswordInput } from './PasswordInput.js';
 import { TokenInput } from './TokenInput.js';
@@ -64,12 +64,27 @@ const CONFIG_FIELDS: ConfigField[] = [
   {
     key: 'modelProvider', label: 'Model Provider', type: 'select', section: 'Models', required: true,
     options: [
-      { label: 'AWS Bedrock', value: 'bedrock' },
+      { label: 'LiteLLM', value: 'litellm' },
       { label: 'Ollama (Local)', value: 'ollama' },
-      { label: 'LiteLLM', value: 'litellm' }
+      { label: 'AWS Bedrock', value: 'bedrock' },
     ]
   },
   { key: 'modelId', label: 'Primary Model', type: 'text', section: 'Models', required: true },
+  { key: 'llmApiBase', label: 'Agent API Base', type: 'text', section: 'Models' },
+  { key: 'llmApiKey', label: 'Agent API Key', type: 'password', section: 'Models' },
+  {
+    key: 'embeddingProvider', label: 'Embedding Provider', type: 'select', section: 'Models',
+    options: [
+      { label: 'Same as agent', value: '' },
+      { label: 'LiteLLM', value: 'litellm' },
+      { label: 'Ollama (Local)', value: 'ollama' },
+      { label: 'AWS Bedrock', value: 'bedrock' },
+      { label: 'Google Gemini', value: 'gemini' },
+    ],
+  },
+  { key: 'embeddingApiBase', label: 'Embedding API Base', type: 'text', section: 'Models' },
+  { key: 'embeddingApiKey', label: 'Embedding API Key', type: 'password', section: 'Models' },
+  { key: 'embeddingDimensions', label: 'Embedding Dimensions', type: 'number', section: 'Models' },
   { key: 'embeddingModel', label: 'Embedding Model', type: 'text', section: 'Models' },
   { key: 'evaluationModel', label: 'Evaluation Model', type: 'text', section: 'Models' },
   { key: 'swarmModel', label: 'Swarm Model', type: 'text', section: 'Models' },
@@ -235,6 +250,13 @@ const CONFIG_FIELDS: ConfigField[] = [
   { key: 'langfusePublicKey', label: 'Langfuse Public Key', type: 'password', section: 'Observability' },
   { key: 'langfuseSecretKey', label: 'Langfuse Secret Key', type: 'password', section: 'Observability' },
   { key: 'enableLangfusePrompts', label: 'Enable Prompt Management', type: 'boolean', section: 'Observability' },
+  {
+    key: 'phoenixObservability', label: 'Enable Phoenix Observability', type: 'boolean', section: 'Observability',
+    description: 'Export traces to Arize Phoenix (development-focused). Opt-in; requires a Phoenix server.'
+  },
+  { key: 'phoenixHost', label: 'Phoenix Host', type: 'text', section: 'Observability' },
+  { key: 'phoenixProjectName', label: 'Phoenix Project Name', type: 'text', section: 'Observability' },
+  { key: 'phoenixApiKey', label: 'Phoenix API Key', type: 'password', section: 'Observability' },
 
   // Evaluation
   {
@@ -747,6 +769,15 @@ export const ConfigEditor: React.FC<ConfigEditorProps> = ({ onClose }) => {
         (config.modelId ? config.modelId.toLowerCase().startsWith('sagemaker/') : false);
 
       fields = fields.filter(f => {
+        const embeddingProvider = config.embeddingProvider || config.modelProvider;
+        if (['llmApiBase', 'llmApiKey'].includes(f.key)) return config.modelProvider === 'litellm';
+        if (['embeddingProvider', 'embeddingDimensions'].includes(f.key)) return true;
+        if (f.key === 'embeddingApiBase') return ['litellm', 'ollama', 'bedrock'].includes(embeddingProvider);
+        if (f.key === 'embeddingApiKey') return embeddingProvider === 'litellm';
+        if (f.key === 'ollamaHost' && embeddingProvider === 'ollama') return true;
+        if (embeddingProvider === 'bedrock' &&
+            ['awsAccessKeyId', 'awsSecretAccessKey', 'awsBearerToken', 'awsRegion', 'awsProfile'].includes(f.key)) return true;
+        if (embeddingProvider === 'gemini' && f.key === 'geminiApiKey') return true;
         // Always show provider and model fields
         if (['modelProvider', 'modelId', 'embeddingModel', 'evaluationModel', 'swarmModel', 'rateLimitTokensPerMinute', 'rateLimitRequestsPerMinute', 'rateLimitConcurrency'].includes(f.key)) {
           return true;
@@ -788,7 +819,7 @@ export const ConfigEditor: React.FC<ConfigEditorProps> = ({ onClose }) => {
     }
 
     return fields;
-  }, [sections, selectedSectionIndex, config.modelProvider, config.modelId]);
+  }, [sections, selectedSectionIndex, config.modelProvider, config.modelId, config.embeddingProvider]);
 
   // Basic pre-save validation for required fields and dependent settings
   const validateBeforeSave = useCallback(() => {
@@ -808,6 +839,11 @@ export const ConfigEditor: React.FC<ConfigEditorProps> = ({ onClose }) => {
       }
       if (!config.langfusePublicKey || !config.langfuseSecretKey) {
         return 'Observability requires Langfuse Public and Secret keys.';
+      }
+    }
+    if (config.phoenixObservability) {
+      if (!config.phoenixHost) {
+        return 'Phoenix observability is enabled but Phoenix Host is not set.';
       }
     }
     return '';
@@ -996,7 +1032,7 @@ export const ConfigEditor: React.FC<ConfigEditorProps> = ({ onClose }) => {
           if (field.type === 'number') {
             const numValue = parseFloat(tempValue);
             if (!isNaN(numValue)) {
-              updateConfigValue(field.key, numValue);
+              if (updateConfigValue(field.key, numValue) === false) return;
             }
           } else {
             // Clean and sanitize the value, especially for tokens/keys
@@ -1039,6 +1075,8 @@ export const ConfigEditor: React.FC<ConfigEditorProps> = ({ onClose }) => {
       'awsSecretAccessKey',
       'awsSessionToken',
       'openaiApiKey',
+      'llmApiKey',
+      'embeddingApiKey',
       'anthropicApiKey',
       'geminiApiKey',
       'xaiApiKey',
@@ -1095,6 +1133,23 @@ export const ConfigEditor: React.FC<ConfigEditorProps> = ({ onClose }) => {
       }
     }
 
+    if (['llmApiBase', 'embeddingApiBase'].includes(key) && value) {
+      try {
+        const url = new URL(String(value));
+        if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
+          throw new Error('Invalid endpoint');
+        }
+      } catch {
+        showMessage('API base must be an HTTP(S) URL without credentials, query or fragment', 'error');
+        return false;
+      }
+    }
+    if (key === 'embeddingDimensions' && value != null &&
+        (!Number.isInteger(Number(value)) || Number(value) <= 0)) {
+      showMessage('Embedding dimensions must be a positive integer', 'error');
+      return false;
+    }
+
     // Special handling for provider changes - set appropriate default models
     if (key === 'modelProvider') {
       const updates: any = { modelProvider: value };
@@ -1126,9 +1181,19 @@ export const ConfigEditor: React.FC<ConfigEditorProps> = ({ onClose }) => {
         updates.temperature = null;
       }
 
+      if (config.embeddingProvider) delete updates.embeddingModel;
       updateConfig(updates);
       setUnsavedChanges(true);
       showMessage(`Switched to ${value} provider with default models`, 'info');
+      return;
+    }
+
+    if (key === 'modelId') {
+      const updates: Partial<Config> = {modelId: String(value)};
+      if (!config.evaluationModel || config.evaluationModel === config.modelId) updates.evaluationModel = String(value);
+      if (!config.swarmModel || config.swarmModel === config.modelId) updates.swarmModel = String(value);
+      updateConfig(updates);
+      setUnsavedChanges(true);
       return;
     }
 
@@ -1297,6 +1362,8 @@ export const ConfigEditor: React.FC<ConfigEditorProps> = ({ onClose }) => {
         return status ? `Press Enter to test — ${status}` : 'Press Enter to test';
       }
     }
+
+    if (key === 'embeddingProvider' && !config.embeddingProvider) return 'Same as agent';
 
     if (key === 'bugBountyHeaders') {
       return config.bugBountyHeaders && Object.keys(config.bugBountyHeaders).length > 0
@@ -1511,7 +1578,12 @@ export const ConfigEditor: React.FC<ConfigEditorProps> = ({ onClose }) => {
                       const isEditing = editingField?.field === field.key;
 
                       return (
-                        <Box key={field.key} marginY={0}>
+                        <Box key={field.key} flexDirection="column" marginY={0}>
+                          {section.name === 'Models' && field.key === 'modelProvider' &&
+                            <Text bold color={theme.primary}>Agent models</Text>}
+                          {section.name === 'Models' && field.key === 'embeddingProvider' &&
+                            <Text bold color={theme.primary}>Embeddings</Text>}
+                          <Box>
                           {(() => {
                             const cols = (() => { try { return Math.max(40, Math.min(Number((process as any)?.stdout?.columns || 80), 200)); } catch { return 80; } })();
                             const labelWidth = Math.max(20, Math.min(48, Math.floor(cols * 0.38)));
@@ -1543,6 +1615,7 @@ export const ConfigEditor: React.FC<ConfigEditorProps> = ({ onClose }) => {
                               </>
                             );
                           })()}
+                          </Box>
                         </Box>
                       );
                     })}
@@ -1949,9 +2022,12 @@ export const ConfigEditor: React.FC<ConfigEditorProps> = ({ onClose }) => {
           // Avoid verbose debug logging of field values
 
           if (field.type === 'number') {
+            if (field.key === 'embeddingDimensions' && !value.trim()) {
+              updateConfigValue(field.key, null);
+            }
             const numValue = parseFloat(value);
             if (!isNaN(numValue)) {
-              updateConfigValue(field.key, numValue);
+              if (updateConfigValue(field.key, numValue) === false) return;
             }
           } else {
             // Clean and sanitize the value, especially for tokens/keys
@@ -1987,6 +2063,7 @@ export const ConfigEditor: React.FC<ConfigEditorProps> = ({ onClose }) => {
     if (!hasCredentials) return { status: 'warning', message: 'Missing credentials' };
     if (!hasModel) return { status: 'warning', message: 'No model selected' };
 
+    if (!config.embeddingModel) return { status: 'warning', message: 'Agents ready; embedding model missing' };
     return { status: 'success', message: 'Ready' };
   };
 

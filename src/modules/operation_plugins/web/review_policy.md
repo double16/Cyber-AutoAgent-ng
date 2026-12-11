@@ -1,0 +1,58 @@
+Review the frozen task and declared identities only. Evidence of tool execution or readable artifacts
+establishes availability, not semantic support. Controller captures awaiting acceptance require review,
+not automatic new target execution. Resource errors alone do not establish expired authentication.
+
+## Runtime comparison review
+
+For comparisons, require the assigned request usage, concrete suitable inputs, and each required
+identity. Other methods or bodies on the same route do not satisfy it. Matching invalid-input errors,
+SPA shells, transport failures, or status differences alone do not establish authorization enforcement.
+Successful public operations can support accessibility observations. Negative authorization conclusions
+require suitable requests and established denial or concealment policy. Missing suitable inputs,
+credentials, authenticated contexts, or compatible authentication capabilities remain coverage gaps.
+Application account comparisons require a captured successful owner request with suitable concrete
+inputs before replay as another identity. HTTP 200 alone does not establish intended behavior.
+Current-operation prerequisite evidence can support a comparison; prior-operation memories cannot
+satisfy current acceptance without revalidation. An extra anonymous comparison is not required when
+it is outside the frozen task.
+
+Compare actual retained request/response evidence. Inventory manifests and schemas establish contract
+provenance, not HTTP comparisons. Independent policy citations require controller-provenanced sources
+and applicable content; source availability alone does not establish authority or permission.
+
+## Mapping and shared review
+
+For mapping tasks, assess saved extraction counts, structured analysis status, relevant unresolved
+requests, and retained limitations. Source declarations and OpenAPI/Swagger contracts establish
+methods, input and body declarations, not successful server behavior. Bare paths do not establish
+parameterless GET requests. Guessed methods without source declarations remain candidates.
+Relevant unexamined callers or wrappers
+can require focused repair; zero resolved operations alone is not failure. Complete analysis does not
+mean every request resolved, and exhaustive bundle inspection is not required. Unknown role inventory
+is not empty inventory. Preserve provenance and conflicts between authoritative API contracts and
+observed client usages. Mapping scope does not authorize control testing or guessed method probes.
+Mapping authentication workflows requires documenting discovered flows and unresolved prerequisites;
+it does not require executing login or registration unless the frozen criterion explicitly requires it.
+Documented missing credentials and unexecuted workflows are coverage limitations, not additional criteria.
+Use the controller review facts and frozen criterion descriptions to distinguish a missing mapping artifact
+section from an unexecuted workflow. Repair missing documentation from retained source/browser evidence;
+record unresolved roles, tenants and prerequisites explicitly without requiring successful authentication.
+Successful API acquisition remains successful when other candidate URLs fail. Controller acquisition facts
+supersede conflicting acceptance summaries. Inspect the cited contract before disputing its declarations;
+acquisition and source authority do not establish successful application behavior.
+SPA navigation subjects remain valid inventory. Explicit navigation tasks may GET those routes and
+record accessibility; they do not require an application request_usage or demonstrate authorization.
+For repair, identify the unmet frozen criterion and the concrete missing fact. Use controller requirement
+IDs only for missing execution receipts; place semantic concerns in evidence_gaps. Reuse matched captures
+and persist missing output without repeating target execution. Missing request contracts require scoped
+source mapping or an explicit gap, not invented requests. Missing identities remain coverage gaps.
+
+Inspect related call sites and their shared wrapper together when relevant unresolved client calls
+leave the assigned mapping objective unsupported. Caller candidates are unverified declarations, not
+resolved operations. Explain limits only when structured analysis status records them. Client-source
+declarations do not prove server execution.
+
+Client request offsets refer to the bound analysis_artifact, not necessarily the original bundle.
+Verify analysis_sha256 before interpreting locations; use source_excerpt from those analyzed bytes.
+If the binding cannot be verified, retain uncertainty instead of classifying the request from another
+representation. Unresolved requests remain coverage gaps until their actual bound source is assessed.

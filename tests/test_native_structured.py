@@ -20,6 +20,8 @@ from modules.agents.native_structured import (
     native_unavailable,
     retained_finalization_prompt,
 )
+from modules.agents.structured_outputs import CritiqueOutput
+from modules.config.models.structured_output import StructuredOutputValidationError
 
 
 class Answer(BaseModel):
@@ -87,6 +89,22 @@ def test_native_finalization_uses_sdk_lifecycle_and_usage(provider):
     assert result.metrics.accumulated_usage["totalTokens"] == 30
     assert agent.model is model
     assert model._cyber_native_schema is False
+
+
+@pytest.mark.parametrize("feedback", [[], ["Phase 2 needs a bounded inventory."]])
+def test_native_critic_validates_rejection_before_success(feedback):
+    class CriticProvider(Provider):
+        async def structured_output(self, output_model, prompt, system_prompt=None, **kwargs):
+            yield {"output": {"approved": False, "feedback": feedback, "repairable": True}}
+
+    agent = Agent(model=CriticProvider(), callback_handler=None)
+    if feedback:
+        result = invoke_structured(agent, "Review the proposed plan", CritiqueOutput)
+        assert result.structured_output.feedback == feedback
+        assert result.structured_output.approved is False
+    else:
+        with pytest.raises(StructuredOutputValidationError, match="rejection requires"):
+            invoke_structured(agent, "Review the proposed plan", CritiqueOutput)
 
 
 @pytest.mark.parametrize("target", ["https://target.test/resource", "tcp://target.test:123", "/src/handler.py"])
@@ -345,3 +363,81 @@ def test_failed_finalization_retains_deferred_context_for_bounded_correction():
     assert "Exact critic decision and referenced findings" in repaired
     assert "boundary remains conditional" in repaired
     assert "Exact critic decision" not in str(model.calls[0])
+
+
+@pytest.mark.parametrize("target", ["https://target.test/api", "tcp://target.test:22", "/src/app.py"])
+def test_explicit_investigation_prompt_withholds_decision_contract(target):
+    model = Provider()
+    agent = Agent(model=model, callback_handler=None, system_prompt="Return final JSON only")
+    result = invoke_structured(
+        agent, "FINAL_DECISION_CONTRACT", Answer, investigate=True,
+        investigation_prompt=f"Inspect {target}; retain evidence notes",
+        investigation_system_prompt="Inspect evidence and return notes only",
+    )
+    assert result.structured_output.values == [1, 2]
+    assert "FINAL_DECISION_CONTRACT" not in str(model.calls[0])
+    assert "Return final JSON only" not in model.calls[0][3]
+    assert "FINAL_DECISION_CONTRACT" in str(model.calls[-1])
+    assert target in str(model.calls[-1])
+
+
+def test_structured_review_prompt_keeps_decision_only_input_separate():
+    from modules.agents.native_structured import StructuredReviewPrompt
+
+    prompt = StructuredReviewPrompt("COMPATIBILITY_FULL", "INSPECTION_CONTEXT", decision_contract="DECISION_ONLY")
+    assert str(prompt) == "COMPATIBILITY_FULL"
+    assert prompt.investigation == "INSPECTION_CONTEXT"
+    assert prompt.decision_contract == "DECISION_ONLY"
+    assert StructuredReviewPrompt("FINAL", "NOTES").decision_contract == "FINAL"
+
+
+def test_truncated_finalization_tail_never_becomes_retained_evidence():
+    from strands.tools.registry import ToolRegistry
+
+    class PartialAgent:
+        def __init__(self):
+            self.model = Provider()
+            self.messages = []
+            self.tool_registry = ToolRegistry()
+            self.system_prompt = "Review"
+            self.calls = 0
+
+        def __call__(self, prompt, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                self.messages.append({"role": "assistant", "content": [{"text": "COMPLETE_INSPECTION_NOTES"}]})
+                return SimpleNamespace(stop_reason="end_turn")
+            self.messages.append({"role": "assistant", "content": [{"text": "TRUNCATED_FINAL_DECISION"}]})
+            raise MaxTokensReachedException("length")
+
+    with pytest.raises(MaxTokensReachedException) as caught:
+        invoke_structured(PartialAgent(), "Review task", Answer, investigate=True)
+    retained = retained_finalization_prompt("Review task", caught.value)
+    assert "COMPLETE_INSPECTION_NOTES" in retained
+    assert "TRUNCATED_FINAL_DECISION" not in retained
+
+
+@pytest.mark.parametrize("repair_kind", ["none", "acceptance"])
+def test_native_evaluator_repair_consistency_retains_exact_mapping_context(repair_kind):
+    from modules.agents.structured_outputs import WorkflowDecisionOutput
+
+    class ReviewProvider(Provider):
+        async def structured_output(self, output_model, prompt, system_prompt=None, **kwargs):
+            self.calls.append(("native", deepcopy(prompt), output_model, system_prompt))
+            yield {"output": {"status": "partial_failure", "instructions": "Document the retained interface",
+                              "repair": {"kind": repair_kind, "evidence_gaps": ["criterion-1: missing section"]}}}
+
+    model = ReviewProvider()
+    agent = Agent(model=model, callback_handler=None)
+    policy = "Mapping does not require login. contracts=1, failed_candidates=1. criterion-1."
+    if repair_kind == "none":
+        with pytest.raises(ValueError, match="requires empty instructions") as caught:
+            invoke_structured(agent, "Return a consistent repair", WorkflowDecisionOutput,
+                              investigate=True, investigation_prompt=policy)
+        retained = retained_finalization_prompt(policy + "\nReturn a consistent repair", caught.value)
+        assert policy in retained
+    else:
+        result = invoke_structured(agent, "Return a consistent repair", WorkflowDecisionOutput,
+                                   investigate=True, investigation_prompt=policy)
+        assert result.structured_output.repair.kind == "acceptance"
+    assert policy in str(model.calls[-1][1])

@@ -39,6 +39,17 @@ FINALIZATION_GUIDANCE = (
 )
 
 
+
+class StructuredReviewPrompt(str):
+    """Explicit investigation inputs separate from the final decision contract."""
+
+    def __new__(cls, finalization: str, investigation: str, *, decision_contract: str | None = None):
+        value = super().__new__(cls, finalization)
+        value.investigation = investigation
+        value.decision_contract = decision_contract if decision_contract is not None else finalization
+        return value
+
+
 def native_unavailable(error: BaseException) -> bool:
     """Recognize explicit transport unavailability without confusing it with invalid model data."""
     if isinstance(error, (NotImplementedError, StructuredOutputUnavailableError)):
@@ -158,6 +169,7 @@ def invoke_structured(
     before_finalize: Callable[[], None] | None = None,
     finalization_context: str = "",
     investigation_system_prompt: str | None = None,
+    investigation_prompt: str | None = None,
 ) -> Any:
     """Retain SDK lifecycle while selecting native output for the final decision only."""
     kwargs = dict(invocation_kwargs or {})
@@ -171,7 +183,7 @@ def invoke_structured(
         investigation_system = original_system if investigation_system_prompt is None else investigation_system_prompt
         agent.system_prompt = str(investigation_system or "") + INVESTIGATION_GUIDANCE
         try:
-            result = agent(prompt, **kwargs)
+            result = agent(investigation_prompt if investigation_prompt is not None else prompt, **kwargs)
         finally:
             agent.system_prompt = original_system
         if getattr(result, "stop_reason", None) in {
@@ -180,19 +192,26 @@ def invoke_structured(
             raise RuntimeError("Investigation stopped before structured finalization")
     if before_finalize is not None:
         before_finalize()
-    final_prompt = (finalization_context + FINALIZATION_GUIDANCE) if investigate else complete_prompt
+    final_prompt = ((complete_prompt if investigation_prompt is not None else finalization_context)
+                    + FINALIZATION_GUIDANCE) if investigate else complete_prompt
     adapter = NativeFinalizer(model, output_model)
     registry = agent.tool_registry
     agent.tool_registry = ToolRegistry()
     agent.model = adapter
     previous_native = getattr(model, "_cyber_native_schema", False)
     model._cyber_native_schema = True
+    finalization_start = len(agent.messages)
     try:
         return agent(final_prompt, structured_output_model=output_model, **kwargs)
     except (ValidationError, ValueError, MaxTokensReachedException) as error:
         # Let the existing caller own correction counts. Carry evidence forward so its
         # next bounded attempt can close investigation instead of replaying tool calls.
-        error.native_finalization_messages = deepcopy(agent.messages)
+        retained = deepcopy(agent.messages)
+        if isinstance(error, MaxTokensReachedException):
+            retained = retained[:finalization_start] + [
+                message for message in retained[finalization_start:] if message.get("role") != "assistant"
+            ]
+        error.native_finalization_messages = retained
         error.native_finalization_context = finalization_context
         raise
     finally:

@@ -82,6 +82,12 @@ const baseConfig = {
     azureApiBase: 'https://azure.example',
     azureApiVersion: '2026-01-01',
     embeddingModel: 'embed',
+    llmApiBase: 'http://127.0.0.1:10100/inference/v1',
+    llmApiKey: 'chat-fixture',
+    embeddingProvider: 'litellm',
+    embeddingApiBase: 'http://127.0.0.1:11434',
+    embeddingApiKey: 'embed-fixture',
+    embeddingDimensions: 1024,
     maxTokens: 10000,
     temperature: 0.2,
     topP: 0.9,
@@ -98,6 +104,10 @@ const baseConfig = {
     toolMaxResultChars: 1000,
     toolArtifactThreshold: 2000,
     observability: true,
+    phoenixObservability: true,
+    phoenixHost: 'http://phoenix.example:6006',
+    phoenixProjectName: 'ops-project',
+    phoenixApiKey: 'key-1',
     langfuseHost: 'https://langfuse.example',
     langfuseHostOverride: true,
     langfusePublicKey: 'public',
@@ -174,6 +184,14 @@ describe('DirectDockerService broad environment construction', () => {
         expect(createContainer).toHaveBeenCalledTimes(1);
         const spec = createContainer.mock.calls[0][0] as any;
         expect(spec.Image).toBe('cyber:test');
+        expect(spec.Env).toEqual(expect.arrayContaining([
+            'CYBER_AGENT_LLM_API_BASE=http://127.0.0.1:10100/inference/v1',
+            'CYBER_AGENT_LLM_API_KEY=chat-fixture',
+            'CYBER_AGENT_EMBEDDING_PROVIDER=litellm',
+            'CYBER_AGENT_EMBEDDING_API_BASE=http://127.0.0.1:11434',
+            'CYBER_AGENT_EMBEDDING_API_KEY=embed-fixture',
+            'CYBER_AGENT_EMBEDDING_DIMENSIONS=1024',
+        ]));
         expect(spec.Cmd).toEqual(expect.arrayContaining([
             '--module', 'web_scan',
             '--target', 'https://example.com/a b',
@@ -211,6 +229,10 @@ describe('DirectDockerService broad environment construction', () => {
         expect(env.CYBER_MCP_ENABLED).toBe('true');
         expect(env.ENABLE_OBSERVABILITY).toBe('true');
         expect(env.LANGFUSE_HOST).toBe('https://langfuse.example');
+        expect(env.ENABLE_PHOENIX).toBe('true');
+        expect(env.PHOENIX_HOST).toBe('http://phoenix.example:6006');
+        expect(env.PHOENIX_PROJECT_NAME).toBe('ops-project');
+        expect(env.PHOENIX_API_KEY).toBe('key-1');
         expect(env.ENABLE_AUTO_EVALUATION).toBe('true');
         expect(env.EVAL_SUMMARY_MAX_CHARS).toBe('9000');
         expect(env.CYBER_AGENT_PRICING_INPUT).toBe('0.003');

@@ -405,9 +405,6 @@ class ModelsDevClient:
         Returns:
             True if cache is valid and fresh
         """
-        if not self.cache_file.exists():
-            return False
-
         try:
             mtime = datetime.fromtimestamp(self.cache_file.stat().st_mtime)
             age = datetime.now() - mtime
@@ -417,6 +414,8 @@ class ModelsDevClient:
                 logger.debug(f"Cache expired (age: {age}, TTL: {self.CACHE_TTL})")
 
             return is_valid
+        except FileNotFoundError:
+            return False
         except Exception as e:
             logger.warning(f"Error checking cache validity: {e}")
             return False

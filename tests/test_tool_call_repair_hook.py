@@ -195,3 +195,44 @@ def test_canonical_arguments_reach_repeat_guard_and_literal_strings_stay_literal
     assert "Normalized JSON containers" in caplog.text
     assert "opaque" not in " ".join(record.message for record in caplog.records if "Normalized JSON" in record.message)
     assert "Repeated tool-call cycle" in json.dumps(results)
+
+
+@pytest.mark.parametrize("message,status", [
+    ("OpenAIException - Missing credentials. Please pass an api_key", 500),
+    ("Authentication failed", 401),
+    ("Server overloaded", 500),
+    ("invalid character in upstream response", 500),
+    ("Rate limit exceeded", 429),
+])
+def test_provider_errors_do_not_trigger_tool_format_repair(message, status):
+    error = RuntimeError(message)
+    error.status_code = status
+    event = FakeAfterModelCallEvent("<function=shell></function>")
+    event.exception = error
+    hook = tcrh.AgentRepairHook()
+
+    hook.after_model_call_check(event)
+    hook.before_model_call_inject(FakeBeforeModelCallEvent(event.agent, event.invocation_state))
+
+    assert event.retry is False
+    assert event.invocation_state == {}
+
+
+@pytest.mark.parametrize("exception", [True, False])
+def test_format_repair_is_bounded_after_instruction_is_injected(exception):
+    hook = tcrh.AgentRepairHook()
+    event = FakeAfterModelCallEvent("<function=shell></function>")
+    if exception:
+        event.exception = RuntimeError("error parsing tool call: invalid character")
+    hook.after_model_call_check(event)
+    assert event.retry is True
+
+    hook.before_model_call_inject(FakeBeforeModelCallEvent(event.agent, event.invocation_state))
+    message_count = len(event.agent.messages)
+    event.retry = False
+    hook.after_model_call_check(event)
+    hook.before_model_call_inject(FakeBeforeModelCallEvent(event.agent, event.invocation_state))
+
+    assert event.retry is False
+    assert len(event.agent.messages) == message_count
+    assert "strictly valid JSON" in event.agent.messages[-1]["content"][0]["text"]

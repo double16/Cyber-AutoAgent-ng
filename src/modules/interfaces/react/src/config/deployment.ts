@@ -14,6 +14,8 @@ export interface DeploymentInfo {
   observabilityDefault: boolean;
   evaluationDefault: boolean;
   langfuseHost: string;
+  /** Phoenix base URL used by the app to reach it */
+  phoenixHost: string;
   description: string;
   /** Recommended execution mode for this deployment */
   executionMode: 'local-cli' | 'single-container' | 'full-stack';
@@ -97,6 +99,7 @@ export async function detectDeploymentMode(): Promise<DeploymentInfo> {
         observabilityDefault: true,
         evaluationDefault: true,
         langfuseHost: 'http://langfuse-web:3000',
+        phoenixHost: 'http://phoenix:6006',
         description: 'Full-stack deployment with observability infrastructure',
         executionMode: 'local-cli' // Inside Docker, spawn Python subprocess
       };
@@ -107,6 +110,7 @@ export async function detectDeploymentMode(): Promise<DeploymentInfo> {
         observabilityDefault: false,
         evaluationDefault: false,
         langfuseHost: 'http://localhost:3000',
+        phoenixHost: 'http://localhost:6006',
         description: 'Single container deployment (no observability infrastructure)',
         executionMode: 'local-cli' // Inside Docker, spawn Python subprocess
       };
@@ -119,6 +123,7 @@ export async function detectDeploymentMode(): Promise<DeploymentInfo> {
         observabilityDefault: true,
         evaluationDefault: true,
         langfuseHost: 'http://localhost:3000',
+        phoenixHost: 'http://localhost:6006',
         description: 'Local development with observability services running',
         executionMode: 'local-cli' // On host, can use Python or Docker
       };
@@ -129,6 +134,7 @@ export async function detectDeploymentMode(): Promise<DeploymentInfo> {
         observabilityDefault: false,
         evaluationDefault: false,
         langfuseHost: 'http://localhost:3000',
+        phoenixHost: 'http://localhost:6006',
         description: 'CLI mode (no observability infrastructure)',
         executionMode: 'local-cli' // On host, can use Python or Docker
       };
@@ -148,6 +154,7 @@ export function getDeploymentDefaults(): Partial<DeploymentInfo> {
     observabilityDefault: false,
     evaluationDefault: false,
     langfuseHost: isInDocker ? 'http://langfuse-web:3000' : 'http://localhost:3000',
+    phoenixHost: isInDocker ? 'http://phoenix:6006' : 'http://localhost:6006',
     description: isInDocker ? 'Container deployment' : 'CLI deployment'
   };
 }

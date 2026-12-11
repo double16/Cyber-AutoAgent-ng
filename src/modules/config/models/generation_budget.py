@@ -223,7 +223,11 @@ async def _native_schema_events(model: Any, output_model: Any, messages: Any, sy
     stop_reason, message, usage, metrics = last
     yield {"metadata": {"usage": usage, "metrics": metrics}}
     if stop_reason == "max_tokens":
-        raise MaxTokensReachedException("Native structured generation reached its output limit")
+        from modules.handlers.max_token_recovery import attach_native_output_failure
+
+        error = MaxTokensReachedException("Native structured generation reached its output limit")
+        attach_native_output_failure(error, message, usage)
+        raise error
     content = "".join(block.get("text", "") for block in message["content"])
     yield {"output": validate_structured_json(output_model, content)}
 

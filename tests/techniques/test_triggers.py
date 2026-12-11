@@ -878,3 +878,64 @@ def test_binary_capture_preserves_success_without_warning(scripted_service, tmp_
     assert "Capture unavailable" not in context.render()
     assert all("\ufffd" not in text for text in observed)
     assert len(observed) == 2  # Tool input and output only; binary contents are not observed.
+
+
+def test_capture_directory_is_deduplicated_and_does_not_block_valid_file(scripted_service, tmp_path, monkeypatch):
+    context = RecommendationContext(scripted_service.service, [], [], tmp_path / "context.json")
+    events = []
+    scripted_service.service.events.callback = events.append
+    source = tmp_path / "source.txt"
+    source.write_text("Plain source evidence")
+    monkeypatch.setattr("modules.tools.artifact.resolve_operation_artifact_path",
+                        lambda ref: str(tmp_path if ref == "artifact:directory" else source))
+    context.inspect("artifact:directory")
+    context.inspect("artifact:directory")
+    context.inspect("artifact:source.txt")
+    assert len(context.state["limitations"]) == 1
+    warnings = [row for row in events if row.get("stage") == "capture"]
+    assert len(warnings) == 1
+    assert warnings[0]["reason"] == "directory"
+    assert context.lookup.observations
+
+
+def test_matching_failure_keeps_input_and_suppresses_unchanged_retry(scripted_service, tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    context = RecommendationContext(scripted_service.service, [], [], tmp_path / "context.json")
+    events = []
+    scripted_service.service.events.callback = events.append
+    flush = Mock(side_effect=RuntimeError("sensitive detail"))
+    monkeypatch.setattr(context, "flush", flush)
+    hook = TechniqueObservationHook(context)
+    event = SimpleNamespace(agent=SimpleNamespace(messages=[]))
+    hook.before_model(event)
+    hook.before_model(event)
+    assert flush.call_count == 1
+    assert event.agent.messages == []
+    failures = [row for row in events if row.get("category") == "RuntimeError"]
+    assert len(failures) == 1
+    assert failures[0]["stage"] == "matching"
+    context.lookup.purpose = "Changed scope"
+    hook.before_model(event)
+    assert flush.call_count == 2
+
+
+@pytest.mark.parametrize("quote", ["'", '"'])
+def test_capture_from_escaped_read_artifact_result(scripted_service, tmp_path, monkeypatch, quote):
+    context = RecommendationContext(scripted_service.service, ["reconnaissance"], [], tmp_path / "escaped.json")
+    captured = []
+    monkeypatch.setattr(context, "inspect", lambda reference, **kwargs: captured.append(reference))
+    wrapper = "\\" + quote
+    result_text = (
+        "{'lines': [{'content': '"
+        + wrapper + "artifact:artifacts/source.js" + wrapper
+        + "'}]}"
+    )
+    result = {"status": "success", "content": [{"text": result_text}]}
+    event = SimpleNamespace(
+        tool_use={"name": "read_artifact", "toolUseId": "read-escaped", "input": {}}, result=result,
+    )
+    TechniqueObservationHook(context).after_tool(event)
+    assert captured == ["artifact:artifacts/source.js"]
+    assert result["status"] == "success"
+    assert result["content"][0]["text"] == result_text

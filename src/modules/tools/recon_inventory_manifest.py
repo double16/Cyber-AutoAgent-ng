@@ -15,6 +15,7 @@ from urllib.parse import parse_qsl, urljoin, urlparse, urlunparse
 
 from strands import tool
 
+from modules.tools.api_contract_inventory import api_document_records, contract_inventory
 from modules.tools.inventory_provenance import merge_operation_provenance, set_operation_provenance
 
 SUPPORTED_RECON_FORMATS = (
@@ -29,6 +30,9 @@ SUPPORTED_RECON_FORMATS = (
     "specialized_recon",
     "auth_chain",
     "client_bundle_inventory",
+    "openapi",
+    "html",
+    "http_capture",
     "technology_inventory",
     "inventory_manifest",
 )
@@ -45,6 +49,7 @@ RECON_FORMAT_ALIASES = {
     "technology_clues": "technology_inventory",
     "inventory": "inventory_manifest",
     "manifest": "inventory_manifest",
+    "swagger": "openapi",
 }
 URL_PATTERN = re.compile(r"https?://[^\s\]\[<>{}\"']+")
 STATUS_PATTERN = re.compile(r"(?:status(?:_code)?[=: ]+|\bStatus:\s*)(\d{3})", re.IGNORECASE)
@@ -369,7 +374,7 @@ def _parse_client_bundle_inventory(text: str) -> list[dict[str, Any]]:
         return []
 
     records = [_record(target)]
-    for path in [*api_paths, *spa_routes]:
+    for path in spa_routes:
         if classify_client_route(path) != "concrete":
             continue
         records.append(_record(urljoin(target.rstrip("/") + "/", path.lstrip("/"))))
@@ -408,6 +413,16 @@ def attach_client_bundle_evidence(
     from modules.tools.client_request_extraction import attach_request_operations
 
     attach_request_operations(manifest, payload, target=target, target_id=target_id)
+    # Route declarations are navigation surfaces, not application request contracts.
+    route_urls = {urljoin(payload.get("target", ""), route) for route in payload.get("spa_routes", [])}
+    for item in manifest["items"]:
+        attributes = item.get("attributes", {})
+        if attributes.get("request_usage"):
+            continue
+        if item.get("kind") == "endpoint" and item.get("value") in route_urls:
+            item.setdefault("attributes", {})["http_subject_kind"] = "navigation"
+        elif item.get("kind") == "parameter":
+            item.setdefault("attributes", {})["http_subject_kind"] = "discovery_candidate"
     reference = payload.get("analysis_artifact")
     if not isinstance(reference, str) or not reference.startswith("artifact:"):
         return
@@ -523,7 +538,9 @@ def _is_complete_http_url(value: str) -> bool:
     return True
 
 
+
 PARSERS = {
+    "openapi": api_document_records,
     "katana": _parse_katana,
     "feroxbuster": _parse_feroxbuster,
     "ffuf": _parse_ffuf,
@@ -540,7 +557,23 @@ PARSERS = {
 
 
 def _infer_format(text: str) -> str:
+    from modules.tools.api_contract_inventory import parse_api_document
+
+    if re.match(r"\s*(?:<!doctype\s+html\b|<(?:html|form|a)\b)", text, re.IGNORECASE):
+        return "html"
+    try:
+        parse_api_document(text)
+    except ValueError:
+        pass
+    else:
+        return "openapi"
     values = _json_values(text)
+    if len(values) == 1 and isinstance(values[0], dict):
+        value = values[0]
+        if isinstance(value.get("log"), dict) and isinstance(value["log"].get("entries"), list):
+            return "http_capture"
+        if isinstance(value.get("request"), dict) and value["request"].get("url") and "authentication_context" in value:
+            return "http_capture"
     if (
         len(values) == 1
         and isinstance(values[0], dict)
@@ -879,6 +912,7 @@ def write_inventory_manifest(path: str, manifest: dict[str, Any]) -> dict[str, A
         "artifact_ref": reference,
         "item_count": len(validated["items"]),
         "validation_status": "valid",
+        "validation_scope": "inventory_schema",
         "sha256": digest,
     }
 
@@ -948,6 +982,13 @@ def _canonicalize_inventory_manifest_source(
         if item_id in item_ids:
             raise ValueError("inventory_manifest source item ids must be unique")
         item_ids.add(item_id)
+        if kind == "endpoint":
+            parsed_value = urlparse(value)
+            if parsed_value.scheme not in {"http", "https"} or not parsed_value.netloc:
+                raise ValueError(
+                    f"inventory_manifest source item {item_id} at $.items[{index}].value "
+                    "requires an absolute HTTP(S) URL"
+                )
         if "attributes" in item and not isinstance(item["attributes"], dict):
             raise ValueError(f"inventory_manifest source item {item_id} attributes must be an object")
         attributes = item.setdefault("attributes", {})
@@ -1006,7 +1047,7 @@ def _read_inventory_source(
     normalized_format = RECON_FORMAT_ALIASES.get(normalized_format, normalized_format)
     if normalized_format == "auto":
         normalized_format = _infer_format(text)
-    if normalized_format not in {*PARSERS, "inventory_manifest"}:
+    if normalized_format not in {*PARSERS, "inventory_manifest", "html", "http_capture"}:
         raise ValueError(f"source_format must be auto or one of: {', '.join(SUPPORTED_RECON_FORMATS)}")
     bound_target, resolved_target_id = resolve_inventory_target(target or target_id, target_id)
     if normalized_format == "inventory_manifest":
@@ -1021,11 +1062,42 @@ def _read_inventory_source(
             target_id=resolved_target_id,
         )
 
+    if normalized_format == "http_capture":
+        from modules.tools.http_capture_inventory import http_capture_inventory
+
+        return source_ref, normalized_format, http_capture_inventory(
+            text, target=bound_target, target_id=resolved_target_id, source_ref=source_ref,
+        )
+    if normalized_format == "html":
+        from modules.tools.html_request_inventory import html_inventory
+
+        return source_ref, normalized_format, html_inventory(
+            text, page_url=bound_target, target=bound_target, target_id=resolved_target_id, source_ref=source_ref,
+        )
+    if normalized_format == "openapi":
+        try:
+            return source_ref, normalized_format, contract_inventory(
+                text, document_url=bound_target.rstrip("/") + "/", target=bound_target,
+                target_id=resolved_target_id, source_ref=source_ref,
+            )
+        except (TypeError, AttributeError, KeyError) as error:
+            raise ValueError("Malformed API operation declarations") from error
     records = PARSERS[normalized_format](text)
     if normalized_format == "ffuf":
         _mark_ffuf_wildcard_records(records)
     if not records:
-        raise ValueError(f"No inventory candidates were parsed from {normalized_format} output")
+        message = f"No inventory candidates were parsed from {normalized_format} output"
+        try:
+            detected_format = _infer_format(text)
+        except ValueError:
+            pass
+        else:
+            if detected_format != normalized_format:
+                message += (
+                    f"; detected source format {detected_format}. "
+                    f'Retry with source_format="{detected_format}" or source_format="auto"'
+                )
+        raise ValueError(message)
     if _canonical_url(bound_target):
         for record in records:
             if str(record.get("url") or "").startswith("/"):
@@ -1047,11 +1119,11 @@ def _read_inventory_source(
     if normalized_format == "client_bundle_inventory":
         payload = _json_values(text)[0]
         attach_client_bundle_evidence(manifest, payload, target=bound_target, target_id=resolved_target_id)
-        manifest["route_candidates"] = [
+        manifest["route_candidates"] = [*payload.get("route_candidates", []), *[
             {"value": route, "classification": classify_client_route(route)}
             for route in [*payload["api_paths"], *payload["spa_routes"]]
             if classify_client_route(route) in {"pattern", "template"}
-        ]
+        ]]
         for candidate in payload.get("route_candidates", []):
             if candidate not in manifest["route_candidates"]:
                 manifest["route_candidates"].append(candidate)
@@ -1070,7 +1142,8 @@ def _inventory_item_identity(item: dict[str, Any]) -> str:
         # aligned with that identity so sources that spell a technology differently
         # do not survive as separate items with the same deterministic ID.
         value = str(value or "").casefold()
-    identity = {"target_id": item.get("target_id"), "kind": kind, "value": value}
+    identity = {"target_id": item.get("target_id"), "kind": kind, "value": value,
+                "semantic_key": item.get("attributes", {}).get("semantic_key")}
     if kind == "parameter":
         attributes = item.get("attributes", {})
         identity["endpoint_id"] = attributes.get("endpoint_id")
@@ -1168,6 +1241,29 @@ def _merge_inventory_manifests(sources: Iterable[tuple[str, dict[str, Any]]]) ->
     }
 
 
+class InventorySynthesisError(ValueError):
+    """Carry source diagnostics when no usable inventory remains."""
+
+    def __init__(self, rejected_sources: list[dict[str, Any]]):
+        self.rejected_sources = rejected_sources
+        super().__init__("No valid in-scope inventory items from sources: " + json.dumps(rejected_sources))
+
+
+def _validate_consolidation_source(manifest: dict[str, Any]) -> dict[str, Any]:
+    """Apply the canonical loader to a private staging artifact before merging."""
+
+    from modules.tools.memory import _load_inventory_manifest, _operation_output_root, canonical_artifact_reference
+
+    descriptor, path = tempfile.mkstemp(prefix=".inventory-source-", suffix=".json", dir=_operation_output_root())
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+            json.dump(manifest, output)
+        validated, _digest = _load_inventory_manifest(canonical_artifact_reference(path), persist_normalization=False)
+        return validated
+    finally:
+        os.unlink(path)
+
+
 def consolidate_recon_artifacts(
     source_artifacts: Iterable[str],
     output_file: str,
@@ -1193,13 +1289,42 @@ def consolidate_recon_artifacts(
                 target_id=target_id,
                 target=target,
             )
+            # Merge complementary records before the canonical loader deduplicates endpoints.
+            manifest = _validate_consolidation_source(_merge_inventory_manifests([(source_ref, manifest)]))
         except (OSError, TypeError, ValueError) as error:
-            skipped.append({"source_artifact": artifact, "reason": str(error)})
+            from modules.tools.artifact import resolve_operation_artifact_path
+
+            code = "unsupported_recon_source"
+            digest = "unavailable"
+            try:
+                with open(resolve_operation_artifact_path(artifact), "rb") as source:
+                    raw_source = source.read()
+                digest = hashlib.sha256(raw_source).hexdigest()
+                _infer_format(raw_source.decode("utf-8", errors="replace"))
+                code = "rejected_inventory_source"
+            except (OSError, TypeError, ValueError):
+                pass
+            skipped.append({"source_artifact": artifact, "source_sha256": digest,
+                            "reason": str(error), "code": code})
             continue
         processed.append((source_ref, manifest))
         processed_details.append({"source_artifact": source_ref, "source_format": _source_format})
+    if not processed:
+        raise InventorySynthesisError(skipped)
     manifest = _merge_inventory_manifests(processed)
+    manifest["unassessed_gaps"].extend(
+        dict(entry) for entry in skipped if entry["code"] == "rejected_inventory_source"
+    )
     if mapping_coverage is not None:
+        mapping_coverage = json.loads(json.dumps(mapping_coverage))
+        accepted_refs = {reference for reference, _manifest in processed}
+        rejected_refs = {entry["source_artifact"] for entry in skipped}
+        for coverage in mapping_coverage:
+            provider_refs = set(coverage.get("source_artifact_refs", []))
+            if provider_refs & rejected_refs and not provider_refs & accepted_refs:
+                coverage["complete"] = False
+                coverage["rejected_sources"] = [entry for entry in skipped
+                                                if entry["source_artifact"] in provider_refs]
         manifest["mapping_coverage"] = mapping_coverage
         manifest["unassessed_gaps"].extend(
             f"Mapping workstream {coverage['workstream']} is incomplete: "
@@ -1260,7 +1385,10 @@ def recon_output_to_inventory_manifest(
     target_id: str = "target-1",
     target: str = "",
 ) -> str:
-    """Convert supported recon output or validate-copy an inventory manifest into a validated inventory manifest."""
+    """Convert recon output or validate-copy an inventory manifest.
+
+    Validation covers inventory schema only, not assigned task coverage or semantic evidence support.
+    """
 
     source_ref, normalized_format, manifest = _read_inventory_source(
         source_artifact,

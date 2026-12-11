@@ -2,6 +2,10 @@
 
 import os
 
+# Disable dotenv loading before ANY module imports (litellm and other import-time
+# dotenv consumers would otherwise load the local .env during collection).
+os.environ["PYTHON_DOTENV_DISABLED"] = "true"
+
 # Tests use bundled provider metadata and must not fetch it during imports.
 os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
 import shutil
@@ -19,9 +23,6 @@ from modules.config.models.capabilities import (
     get_model_pricing,
 )
 from modules.tools import result_cache
-
-# Disable dotenv loading in tests
-os.environ["PYTHON_DOTENV_DISABLED"] = "true"
 
 # Disable download from models.dev, use cache or snapshot
 os.environ["DEV_CLIENT_OFFLINE"] = "true"
@@ -68,6 +69,12 @@ for _var in (
     "CYBER_AGENT_PROVIDER",
     "CYBER_AGENT_LLM_MODEL",
     "CYBER_AGENT_EMBEDDING_MODEL",
+    "CYBER_AGENT_EMBEDDING_PROVIDER",
+    "CYBER_AGENT_EMBEDDING_API_BASE",
+    "CYBER_AGENT_EMBEDDING_API_KEY",
+    "CYBER_AGENT_EMBEDDING_DIMENSIONS",
+    "CYBER_AGENT_LLM_API_BASE",
+    "CYBER_AGENT_LLM_API_KEY",
     "CYBER_AGENT_SWARM_MODEL",
     "CYBER_AGENT_EVALUATION_MODEL",
     "RAGAS_EVALUATOR_MODEL",
@@ -87,6 +94,11 @@ for _var in (
     "MAX_COMPLETION_TOKENS",
     "MAX_TOKENS",
     "ENABLE_OBSERVABILITY",
+    "ENABLE_PHOENIX",
+    "PHOENIX_HOST",
+    "PHOENIX_COLLECTOR_ENDPOINT",
+    "PHOENIX_PROJECT_NAME",
+    "PHOENIX_API_KEY",
     "QDRANT_URL",
     "QDRANT_API_KEY",
 ):
@@ -100,6 +112,12 @@ def restore_provider_override_environment():
         "CYBER_AGENT_PROVIDER",
         "CYBER_AGENT_LLM_MODEL",
         "CYBER_AGENT_EMBEDDING_MODEL",
+        "CYBER_AGENT_EMBEDDING_PROVIDER",
+        "CYBER_AGENT_EMBEDDING_API_BASE",
+        "CYBER_AGENT_EMBEDDING_API_KEY",
+        "CYBER_AGENT_EMBEDDING_DIMENSIONS",
+        "CYBER_AGENT_LLM_API_BASE",
+        "CYBER_AGENT_LLM_API_KEY",
         "CYBER_AGENT_SWARM_MODEL",
         "CYBER_AGENT_EVALUATION_MODEL",
         "CYBER_MEMORY_MODE",

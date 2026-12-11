@@ -48,3 +48,37 @@ POST discovery is not a default mapping action in this read-only module. Preserv
 operations as candidates without executing them unless the objective and assigned task explicitly
 authorize the interaction and its state changes. Keep read-only authorization comparisons GET-only.
 Pass any authorized method explicitly to advanced_payload_coordinator; it never falls back to POST.
+
+Request usage inventory is authoritative for mapping and replay. Preserve each found method, URL,
+query/header inputs, and body together under attributes.request_usage; endpoint method/input summaries
+are not executable combinations. Bare API constants are discovery candidates, not parameterless GETs.
+Keep symbolic values and resolve required inputs through scoped prerequisite work before execution.
+Source-defined requests and API contracts establish declarations, not successful server behavior.
+
+When assigned paths look like an API (/api or versioned API prefixes), JSON API responses were observed,
+or API documentation is linked, call api_manifest_inventory. Include explicit manifest/Swagger UI
+references and observed endpoints. Valid OpenAPI/Swagger manifests authoritatively define declared
+methods, parameters, bodies, and security requirements. Keep conflicting observed usages and cite their
+provenance. Failed schema acquisition is a retained discovery limitation, not permission to invent requests.
+
+Map available validated role contexts separately, including schema documents, pages, forms, and lazy
+bundles. Declare authentication_requirement for role-specific mapping tasks. Missing credentials,
+failed authentication, stale sessions, and tools unable to carry the selected authentication are coverage
+gaps; unknown role inventory is not empty inventory. Continue accessible contexts without closing the gaps.
+When contexts become available, create supplemental artifact-producing mapping tasks. Publish a new
+inventory snapshot; existing task snapshots remain frozen and completed equivalent coverage is retained.
+
+Pass opaque credential IDs to authenticated HTTP/API discovery tools; static parsers receive artifacts
+and discovery provenance only. Authentication headers/cookies/query keys are controller-owned, separate
+from application inputs. Browser discovery requires the selected identity's independently validated
+browser session. External tools require a registered, compatible authentication adapter; use a compatible
+tool or preserve a tool/context gap. Never silently fall back to anonymous requests or copy secrets into
+commands, reports, or logs. Do not refresh authentication solely because a resource returned an error.
+
+Comparison evidence must cite actual request/response captures with the selected usage and identities.
+Inventory manifests and API schemas establish contract provenance, not an HTTP comparison.
+
+Preserve each assigned request_usage independently. Neighboring methods or bodies on the same path
+are related context only. Retain concrete bindings for symbolic inputs. Do not substitute GET evidence
+for a write usage; preserve an explicit gap when the assigned operation cannot be safely executed.
+Generic errors and invalid-input responses are observations, not negative authorization conclusions.

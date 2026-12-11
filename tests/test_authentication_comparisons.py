@@ -260,6 +260,8 @@ def test_missing_identities_fail_before_prompt_building(matrix_case, monkeypatch
     )
     monkeypatch.setattr(workflow, "get_memory_client", lambda **_kwargs: client)
     controller.state = workflow.WorkflowStateStore("OP_AUTH")
+    # This test exercises missing credentials independently of legacy procedure replacement.
+    monkeypatch.setattr(controller, "_replace_missing_procedure_methods", lambda *_args: False)
     monkeypatch.setattr(controller, "_authentication_agent_tool_names", lambda *_args: [
         "capture_browser_authenticated_context",
     ])

@@ -167,7 +167,8 @@ def test_request_header_names_accept_arbitrary_valid_names_and_reject_duplicates
         authentication._normalize_request_header_names(["Bad Header"])
 
 
-def test_authenticated_http_request_can_disable_redirects_for_controller(monkeypatch, assume_context_proven):
+def test_authenticated_http_request_can_disable_redirects_for_controller(monkeypatch, assume_context_proven, tmp_path):
+    monkeypatch.setattr(authentication, "_operation_output_root", lambda: str(tmp_path))
     target = "https://target.test"
     credential_id = "credential-1"
     session = Mock()
@@ -193,6 +194,10 @@ def test_authenticated_http_request_can_disable_redirects_for_controller(monkeyp
 
     assert response["status_code"] == 302
     assert session.get.call_args.kwargs["allow_redirects"] is False
+    capture_path = authentication._operation_output_root() + "/" + response["capture_ref"].removeprefix("artifact:")
+    capture = json.loads(Path(capture_path).read_text())
+    assert capture["authentication_context"]["credential_id"] == credential_id
+    assert capture["request"]["url"] == f"{target}/private"
 
 
 def test_authenticated_request_protects_arbitrary_credential_header(monkeypatch):
@@ -2269,3 +2274,18 @@ def test_authenticated_request_errors_are_sanitized_and_preserve_recovery_catego
     if failure == "redirect":
         assert "allow_redirects=False" in str(caught.value)
         assert session.get.call_count == 1
+
+
+def test_cookie_context_cannot_be_silently_replaced_with_an_authorization_header(monkeypatch):
+    target = "https://target.test"
+    context = authentication._AuthenticationContext(target, "A", Mock(), {}, {}, target + "/private")
+    monkeypatch.setattr(authentication, "_operation_id", lambda: "OP")
+    monkeypatch.setattr(authentication, "_get_database_store", lambda: None)
+    monkeypatch.setattr(authentication, "_active_record", lambda *_args, **_kwargs: (
+        SimpleNamespace(task_uid="task"), {"target": target}, "A"))
+    monkeypatch.setitem(authentication._CONTEXTS, ("OP", target, "A"), context)
+    with pytest.raises(ValueError, match="controller-owned credential headers"):
+        authentication.authenticated_http_request(
+            "GET", target + "/private", "A", headers={"Authorization": "other identity"},
+        )
+    context.session.get.assert_not_called()

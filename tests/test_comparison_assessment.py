@@ -9,6 +9,7 @@ import pytest
 from modules.agents import multi_agent_workflow as workflow
 from modules.agents.structured_outputs import WorkflowDecisionOutput
 from modules.tools.memory import AcceptanceResult, OperationTarget
+from tests.helpers.comparison import comparison_wire_runner as _wire_runner
 from tests.helpers.comparison import operation_support
 from tests.test_worker_flows import _use_sqlite_workflow_state
 from tests.test_worker_flows import worker_case as worker_case
@@ -57,13 +58,13 @@ def test_comparison_assessment_controls_completion_with_production_state(
         return json.dumps({"status": "done", "reason": "Recorded acceptance is satisfied",
                            "comparison_assessment": assessment})
 
-    controller.text_runner = evaluator
+    controller.text_runner = _wire_runner(evaluator)
     decision = controller._evaluate_task(store.get_plan("OP_AUTH"), store.get_plan("OP_AUTH").phases[0], task)
-    assert decision.status == ("done" if outcome == "supported" else "partial_failure")
+    assert decision.status == ("done" if outcome == "supported" else "partial_failure"), decision.reason
     assert "Required comparison assessment" in prompts[0]
     assert "Matching invalid-input or generic error responses" in prompts[0]
     if outcome == "inconclusive":
-        assert decision.repair_kind == "execution" and reason in decision.unresolved_evidence_gaps
+        assert decision.repair_kind == "execution" and reason in decision.unresolved_evidence_gaps, decision.reason
         assert "within the frozen scope" in decision.instructions
     saved = store.get_tasks("OP_AUTH")[0].recovery_context["comparison_assessment"]
     assert saved["outcome"] == outcome and saved["operation_id"] == "OP_AUTH"
@@ -172,10 +173,10 @@ def test_comparison_schema_repair_accepts_corrected_assessment(worker_case, monk
         return json.dumps({"status": "done", "comparison_assessment": {
             "operation_support": operation_support("supported", [reference]),
             "outcome": "supported", "reason": "Operation and comparison demonstrated",
-            "operation_evidence_refs": [reference], "comparison_evidence_refs": [reference, reference],
+            "operation_evidence_refs": [reference], "comparison_evidence_refs": [reference],
         }})
 
-    controller.text_runner = model
+    controller.text_runner = _wire_runner(model)
     decision = controller._evaluate_task(store.get_plan("OP_AUTH"), store.get_plan("OP_AUTH").phases[0], task)
     assert decision.status == "done" and len(calls) == 2
     saved = store.get_tasks("OP_AUTH")[0].recovery_context["comparison_assessment"]
@@ -251,7 +252,7 @@ def test_inconclusive_comparison_runs_one_evidence_producing_repair(tmp_path, mo
 
     controller = workflow.MultiAgentWorkflowController(
         runtime=runtime, budget=BudgetConfig(max_duration_minutes=60), state_store=state,
-        text_runner=model, work_runner=actor,
+        text_runner=_wire_runner(model), work_runner=actor,
     )
     controller._run_task(plan, plan.phases[0], task)
     assert len(actors) == 2 and len(evaluations) == 2
@@ -279,7 +280,7 @@ def test_comparison_schema_is_required_in_structured_transport_and_repair(
 
     def structured(_role, prompt, _tools, _system, model):
         models.append(model)
-        assert model is ComparisonTaskDecisionOutput
+        assert issubclass(model, ComparisonTaskDecisionOutput)
         assert "comparison_assessment" in model.model_json_schema()["required"]
         assert '"comparison_assessment":' in prompt
         assert "Authorized comparison citations" in prompt
@@ -300,7 +301,7 @@ def test_comparison_schema_is_required_in_structured_transport_and_repair(
             "operation_evidence_refs": [reference], "comparison_evidence_refs": [reference],
         }}
 
-    controller.structured_runner = structured
+    controller.structured_runner = _wire_runner(structured)
     controller.text_runner = lambda *_args: pytest.fail("structured output is available")
     controller._evaluate_task(store.get_plan("OP_AUTH"), store.get_plan("OP_AUTH").phases[0], task)
     assert len(models) == 2
@@ -318,11 +319,11 @@ def test_availability_cannot_satisfy_operation_support(worker_case, monkeypatch,
     })
     _use_sqlite_workflow_state(controller, store, monkeypatch)
     task = controller.state.list_tasks()[0]
-    controller.text_runner = lambda *_args: json.dumps({"status": "done", "comparison_assessment": {
+    controller.text_runner = _wire_runner(lambda *_args: json.dumps({"status": "done", "comparison_assessment": {
         "outcome": "supported", "reason": "Responses are identical",
         "operation_support": {"status": "established", "basis": basis, "evidence_refs": [reference]},
         "operation_evidence_refs": [reference], "comparison_evidence_refs": [reference],
-    }})
+    }}))
     decision = controller._evaluate_task(store.get_plan("OP_AUTH"), store.get_plan("OP_AUTH").phases[0], task)
     assert decision.status == "partial_failure" and decision.repair_kind == "execution"
     saved = store.get_tasks("OP_AUTH")[0].recovery_context["comparison_assessment"]
@@ -331,9 +332,11 @@ def test_availability_cannot_satisfy_operation_support(worker_case, monkeypatch,
 
 def test_operation_support_refs_are_required_and_scoped():
     reference = "artifact:valid.txt"
+    policy = "artifact:policy.json"
     data = {"comparison_assessment": {
         "outcome": "supported", "reason": "Resource policy evidenced",
-        "operation_support": {"status": "established", "basis": "established_access_policy", "evidence_refs": []},
+        "operation_support": {"status": "established", "basis": "established_access_policy", "evidence_refs": [],
+                              "policy_evidence_refs": [policy]},
         "operation_evidence_refs": [reference], "comparison_evidence_refs": [reference],
     }}
     # Use a normalization boundary stub to isolate semantic schema validation from file availability.
@@ -342,14 +345,14 @@ def test_operation_support_refs_are_required_and_scoped():
     with patch.object(workflow, "canonical_artifact_reference", side_effect=lambda ref: ref):
         with pytest.raises(ValueError, match="requires artifact evidence"):
             workflow.MultiAgentWorkflowController._comparison_assessment_from_data(data, required=True,
-                                                                                   allowed_refs=[reference])
+                allowed_refs=[reference, policy], policy_source_refs=[policy])
         data["comparison_assessment"]["operation_support"]["evidence_refs"] = ["artifact:other.txt"]
         with pytest.raises(ValueError, match="unauthorized artifact"):
             workflow.MultiAgentWorkflowController._comparison_assessment_from_data(data, required=True,
-                                                                                   allowed_refs=[reference])
+                allowed_refs=[reference, policy], policy_source_refs=[policy])
         data["comparison_assessment"]["operation_support"]["evidence_refs"] = [reference]
         assert workflow.MultiAgentWorkflowController._comparison_assessment_from_data(
-            data, required=True, allowed_refs=[reference],
+            data, required=True, allowed_refs=[reference, policy], policy_source_refs=[policy],
         )["outcome"] == "supported"
 
 
@@ -412,3 +415,50 @@ def test_reader_fallback_is_a_failure_envelope():
     )
     assert isinstance(fallback["data"], workflow.EvaluatorFailure)
     assert fallback["data"]["diagnostics"]["source"] == "artifact_read_limit_exhausted"
+
+
+def test_native_citation_repetition_retries_finalization_without_inspection(worker_case, monkeypatch, tmp_path):
+    from strands.types.exceptions import MaxTokensReachedException
+
+    from modules.handlers.max_token_recovery import attach_native_output_failure
+
+    controller, task, store, _target, _observed = worker_case
+    evidence = tmp_path / "response.json"
+    evidence.write_text('{"response":{"status_code":200,"body":"expected result"}}')
+    reference = f"artifact:{evidence}"
+    store.patch_task("OP_AUTH", task.task_uid, evidence_additions=[reference], recovery_context_updates={
+        "authentication_requirement": {"comparison": "account"},
+    })
+    _use_sqlite_workflow_state(controller, store, monkeypatch)
+    task = controller.state.list_tasks()[0]
+    calls = []
+
+    def structured(role, prompt, tools, system, model):
+        calls.append((tools, model.model_json_schema()))
+        if len(calls) == 1:
+            error = MaxTokensReachedException("length")
+            attach_native_output_failure(error, {"content": [{"text": '[' + '"citation",' * 200}]}, {})
+            error.native_finalization_messages = [
+                {"role": "assistant", "content": [{"text": "Inspected subject and identities"}]},
+                {"role": "user", "content": [{"toolResult": {
+                    "toolUseId": "read-1", "status": "success", "content": [{"text": "EXACT_INSPECTED_RESULT"}],
+                }}]},
+            ]
+            raise error
+        assert tools == []
+        assert "EXACT_INSPECTED_RESULT" in prompt
+        assert "repetitive output" in prompt
+        assert calls[0][1] == calls[1][1]
+        return {"status": "done", "comparison_assessment": {
+            "outcome": "supported", "reason": "Suitable operation and both identities evidenced",
+            "operation_support": operation_support("supported", [reference]),
+            "operation_evidence_refs": [reference], "comparison_evidence_refs": [reference],
+        }}
+
+    controller.structured_runner = _wire_runner(structured)
+    decision = controller._evaluate_task(store.get_plan("OP_AUTH"), store.get_plan("OP_AUTH").phases[0], task)
+    assert decision.status == "done"
+    assert len(calls) == 2
+    saved = store.get_tasks("OP_AUTH")[0].recovery_context
+    assert saved["comparison_citation_registry"]["task_uid"] == task.task_uid
+    assert saved["comparison_assessment"]["comparison_evidence_refs"] == ["artifact:response.json"]

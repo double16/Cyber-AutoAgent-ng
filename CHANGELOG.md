@@ -2,6 +2,12 @@
 
 ### Features
 
+- Add optional Arize Phoenix observability alongside Langfuse. Enable with `ENABLE_PHOENIX=true` (opt-in, disabled
+  by default) to export the same traces to an independent Phoenix backend with `openinference.project.name` stamped
+  as a shared resource attribute. Configure via the `phoenix` Docker Compose profile (`PHOENIX_HOST`,
+  `PHOENIX_PROJECT_NAME`, `PHOENIX_API_KEY`) or directly via the environment. Phoenix is disabled by default everywhere;
+  an unavailable Phoenix server is reported with a warning and the assessment continues with local telemetry only.
+- Configure independent chat and embedding endpoints and credentials.
 - Add a web technique for image metadata extraction, manipulation and synthetic fixture creation
   with ImageMagick and ExifTool, including controlled downstream application injection tests.
 - Upgrade Stagehand to >=4.5.0,<5 with provider callbacks, schema validation, and JSON repair fallback.

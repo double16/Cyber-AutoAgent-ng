@@ -2,9 +2,21 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+from dataclasses import dataclass
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StrictBool, WithJsonSchema, model_validator
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    StrictBool,
+    WithJsonSchema,
+    create_model,
+    model_validator,
+)
 
 from modules.tools.artifact_references import require_artifact_reference
 from modules.tools.memory import TaskProposal
@@ -57,6 +69,11 @@ class StrictStructuredOutput(BaseModel):
 
 
 class PlanPhaseOutput(StrictStructuredOutput):
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra=lambda schema: schema.update(required=list(schema["properties"])),
+    )
+
     id: int
     title: str
     produces_hypotheses: bool
@@ -76,6 +93,11 @@ class PlanPhaseOutput(StrictStructuredOutput):
 
 
 class PlanOutput(StrictStructuredOutput):
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra=lambda schema: schema.update(required=list(schema["properties"])),
+    )
+
     objective: str
     constraints: list[str] = Field(default_factory=list)
     current_phase: int = 1
@@ -83,9 +105,31 @@ class PlanOutput(StrictStructuredOutput):
 
 
 class CritiqueOutput(StrictStructuredOutput):
-    approved: StrictBool
-    feedback: list[str] = Field(default_factory=list)
+    approved: StrictBool = Field(description="Approve when no material issue remains; rejection requires feedback.")
+    feedback: list[str] = Field(
+        default_factory=list,
+        description="For rejection, provide at least one non-empty, actionable material issue. Empty on approval.",
+    )
     repairable: bool | None = None
+
+    @model_validator(mode="after")
+    def validate_rejection_feedback(self) -> CritiqueOutput:
+        if any(not item.strip() for item in self.feedback):
+            raise ValueError("Critic feedback must contain non-empty strings")
+        if not self.approved and not self.feedback:
+            raise ValueError("Critic rejection requires at least one actionable feedback item")
+        return self
+
+
+class PlanCritiqueOutput(CritiqueOutput):
+    """Plan review requires an explicit decision and correction payload."""
+
+    feedback: list[str] = Field(description="Actionable rejection reasons; empty only on approval.")
+    repairable: StrictBool = False
+
+    model_config = ConfigDict(
+        extra="forbid", json_schema_extra={"required": ["approved", "feedback", "repairable"]},
+    )
 
 
 class TaskPromptIssueOutput(StrictStructuredOutput):
@@ -171,6 +215,7 @@ class OperationSupportOutput(StrictStructuredOutput):
     status: Literal["established", "unestablished"]
     basis: Literal["observed_intended_behavior", "established_access_policy", "availability_only", "unestablished"]
     evidence_refs: list[ArtifactEvidenceReference] = Field(default_factory=list)
+    policy_evidence_refs: list[ArtifactEvidenceReference] = Field(default_factory=list)
 
 
 class ComparisonAssessmentOutput(StrictStructuredOutput):
@@ -197,6 +242,12 @@ class TaskReviewDecisionOutput(StrictStructuredOutput):
 
 
 class WorkflowDecisionOutput(TaskReviewDecisionOutput):
+    @model_validator(mode="after")
+    def validate_repair_instructions(self) -> WorkflowDecisionOutput:
+        if self.repair is not None and self.repair.kind == "none" and self.instructions.strip():
+            raise ValueError("repair.kind=none requires empty instructions; select acceptance or execution repair")
+        return self
+
     comparison_assessment: ComparisonAssessmentOutput | None = None
     finding_recommendation: FindingRecommendationOutput | None = None
 
@@ -334,7 +385,7 @@ class TopicsOutput(StrictStructuredOutput):
 WORKFLOW_OUTPUT_MODELS: dict[str, type[BaseModel]] = {
     "task_creator": TaskProposalBatchOutput,
     "plan_creator": PlanOutput,
-    "plan_critic": CritiqueOutput,
+    "plan_critic": PlanCritiqueOutput,
     "authentication_flow_critic": FlowCritiqueOutput,
     "registration_flow_critic": FlowCritiqueOutput,
     "task_prompt_builder": TaskPromptOutput,
@@ -358,3 +409,51 @@ def structured_output_dict(value: Any) -> dict[str, Any]:
     if isinstance(value, dict):
         return value
     raise ValueError(f"structured output must be a Pydantic model or dict, received {type(value).__name__}")
+
+
+@dataclass(frozen=True, init=False)
+class ComparisonCitationRegistry:
+    """Immutable task-bound model aliases; membership never establishes semantic support."""
+
+    entries: tuple[tuple[str, str], ...]
+    output_model: Any
+
+    def __init__(self, operation_id: str, task_uid: str, references: list[str], snapshot_id: str = "") -> None:
+        refs = sorted(set(references))
+        digest = hashlib.sha256(json.dumps([operation_id, task_uid, snapshot_id, refs]).encode()).hexdigest()[:16]
+        object.__setattr__(self, "entries", tuple(
+            (f"ev:{digest}:E{index}", ref) for index, ref in enumerate(refs, 1)
+        ))
+        ids = tuple(key for key, _ in self.entries)
+        citation_list = list[Literal[ids]] if ids else list[str]
+        def field():
+            return Field(default_factory=list, max_length=len(ids))
+        support = create_model(
+            "BoundOperationSupport", __base__=OperationSupportOutput,
+            evidence_refs=(citation_list, field()), policy_evidence_refs=(citation_list, field()),
+        )
+        assessment = create_model(
+            "BoundComparisonAssessment", __base__=ComparisonAssessmentOutput,
+            operation_support=(support, ...), operation_evidence_refs=(citation_list, field()),
+            comparison_evidence_refs=(citation_list, field()),
+        )
+        object.__setattr__(self, "output_model", create_model(
+            "BoundComparisonDecision", __base__=ComparisonTaskDecisionOutput,
+            comparison_assessment=(assessment, ...),
+        ))
+
+    def resolve(self, payload: dict) -> dict:
+        result = json.loads(json.dumps(payload))
+        assessment = result.get("comparison_assessment") or {}
+        mapping = dict(self.entries)
+        for record, fields in (
+            (assessment, ("operation_evidence_refs", "comparison_evidence_refs")),
+            (assessment.get("operation_support") or {}, ("evidence_refs", "policy_evidence_refs")),
+        ):
+            for name in fields:
+                values = record.get(name, [])
+                if (not isinstance(values, list) or len(values) > len(mapping)
+                        or any(not isinstance(value, str) or value not in mapping for value in values)):
+                    raise ValueError("Unknown, stale, foreign, or excessive comparison citation IDs")
+                record[name] = list(dict.fromkeys(mapping[value] for value in values))
+        return result

@@ -1528,6 +1528,7 @@ def authenticated_http_request(
     """Make one request through a validated operation-local authenticated context.
 
     Credential headers and query parameters are controller-owned and cannot be overridden by the task.
+    Returns capture_ref for durable request/response evidence, including the selected identity context.
     """
 
     normalized_headers = dict(headers or {})
@@ -1544,7 +1545,7 @@ def authenticated_http_request(
         raise AuthenticatedRequestError(
             "AUTH_CONTEXT_REFRESH_REQUIRED", AUTH_CONTEXT_REFRESH_REQUIRED_ERROR.split(": ", 1)[1],
         )
-    owned_headers = {name.lower() for name in context.headers} | {"cookie"}
+    owned_headers = {name.lower() for name in context.headers} | {"cookie", "authorization", "proxy-authorization"}
     if any(name.lower() in owned_headers for name in normalized_headers):
         raise ValueError("controller-owned credential headers cannot be overridden")
     owned_params = {name.lower() for name in context.params}
@@ -1572,4 +1573,11 @@ def authenticated_http_request(
             "AUTH_REQUEST_INVALID", "Request could not be executed; check request inputs.",
         ) from error
     store.record_credential_usage(operation_id, credential_id, task_uid=task.task_uid, outcome="succeeded")
-    return json.dumps(redact({"status_code": response.status_code, "headers": dict(response.headers), "body": response.text}))
+    from modules.tools.http_evidence_capture import capture_http_exchange
+
+    result = {"status_code": response.status_code, "headers": dict(response.headers), "body": response.text}
+    result["capture_ref"] = capture_http_exchange(
+        _operation_output_root(), task_uid=task.task_uid, credential_id=credential_id, method=method, url=url,
+        headers=normalized_headers, body=body, response=result.copy(),
+    )
+    return json.dumps(redact(result))

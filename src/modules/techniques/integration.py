@@ -82,7 +82,11 @@ def evaluate_task_techniques(runtime, task, reason, outcomes, *, plan=None) -> N
     if service is None:
         return
     try:
-        from modules.tools.artifact import create_bounded_artifact_reader, resolve_operation_artifact_path
+        from modules.tools.artifact import (
+            create_bounded_artifact_reader,
+            create_bounded_artifact_searcher,
+            resolve_operation_artifact_path,
+        )
 
         references = set(task.evidence)
         for outcome in outcomes or []:
@@ -106,6 +110,10 @@ def evaluate_task_techniques(runtime, task, reason, outcomes, *, plan=None) -> N
                         max_reads_per_artifact=2,
                         max_lines_per_read=200,
                         max_output_chars=8000,
+                    ),
+                    create_bounded_artifact_searcher(
+                        max_searches=4, allowed_artifact_refs=available,
+                        max_searches_per_artifact=2, max_output_chars=8000,
                     )
                 ]
                 if available

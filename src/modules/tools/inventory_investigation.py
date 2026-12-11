@@ -19,6 +19,11 @@ def investigation_entries(
     entries: list[dict[str, Any]] = []
     items = manifest["items"]
     records = [subject]
+    usage = subject.get("attributes", {}).get("request_usage")
+    if usage:
+        entries.append({"type": "request_usage", "item_id": subject["id"], **usage})
+        entries.extend({"type": "usage_evidence", "item_id": subject["id"], **evidence}
+                       for evidence in subject.get("attributes", {}).get("usage_evidence", []))
     parent_id = subject.get("attributes", {}).get("endpoint_id")
     if parent_id:
         parents = [item for item in items if item["id"] == parent_id]
@@ -67,10 +72,12 @@ def investigation_entries(
 
 def prioritize_entries(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Keep subject-local declarations and bounded verbatim source blocks ahead of metadata."""
-    records, groups, trailing, candidates = [], [], [], []
+    records, groups, trailing, candidates, usages = [], [], [], [], []
     for entry in entries:
         kind = entry["type"]
-        if kind == "input_candidate":
+        if kind in {"request_usage", "usage_evidence"}:
+            usages.append(entry)
+        elif kind == "input_candidate":
             candidates.append(entry)
         elif kind == "record":
             records.append(entry)
@@ -97,7 +104,7 @@ def prioritize_entries(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
         count = 2 if group[0]["type"] != "source_excerpt" else 1
         heads.extend(group[:count])
         tails.extend(group[count:])
-    return records[:1] + candidates + heads + tails + records[1:] + trailing
+    return usages + records[:1] + candidates + heads + tails + records[1:] + trailing
 
 
 def investigation_page(

@@ -591,7 +591,14 @@ class OllamaModel(Model):
             if getattr(response, "done_reason", None) == "length":
                 from strands.types.exceptions import MaxTokensReachedException
 
-                raise MaxTokensReachedException("Native structured generation reached its output limit")
+                from modules.handlers.max_token_recovery import attach_native_output_failure
+
+                error = MaxTokensReachedException("Native structured generation reached its output limit")
+                attach_native_output_failure(error, {"role": "assistant", "content": [
+                    {"text": response.message.content or ""},
+                    {"reasoningContent": {"reasoningText": {"text": response.message.thinking or ""}}},
+                ]}, {"outputTokens": response.eval_count, "inputTokens": response.prompt_eval_count})
+                raise error
             if all(getattr(response, key, None) is not None
                    for key in ("prompt_eval_count", "eval_count", "total_duration")):
                 yield self.format_chunk({"chunk_type": "metadata", "data": response})

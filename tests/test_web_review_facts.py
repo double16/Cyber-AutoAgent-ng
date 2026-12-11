@@ -1,0 +1,217 @@
+"""Acquisition facts preserve declaration provenance, not behavioral conclusions."""
+
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from modules.operation_plugins.web.review_facts import acquisition_summary, review_facts
+
+
+@pytest.mark.parametrize("scenario", ["valid", "failed", "malformed", "unreadable", "changed_after_validation",
+                                      "unchanged", "wrong_publication", "unrelated_tool", "missing_digest",
+                                      "incomplete_new"])
+def test_repair_requires_changed_exact_digest_from_current_validation(scenario):
+    from modules.operation_plugins.web.review_facts import validate_repair_publication
+    from modules.tools.memory import PublicationValidationError
+
+    task = SimpleNamespace(recovery_context={"inventory_resolution": True,
+        "inventory_assignment": [{"item_id": "subject", "target_id": "target-1"}]})
+    doc = {"items": [], "unassessed_gaps": [
+        {"item_id": "subject", "target_id": "target-1", "reason": "Source binding unavailable"}]}
+    result = {"artifact_ref": "artifact:validated", "sha256": "new"}
+    if scenario == "missing_digest":
+        result.pop("sha256")
+    outcome = SimpleNamespace(success=scenario != "failed",
+        tool_name="read_artifact" if scenario == "unrelated_tool" else "recon_output_to_inventory_manifest",
+        raw_output_summary="", output_summary="narration" if scenario == "malformed" else json.dumps(result))
+
+    def load(reference):
+        if scenario == "unreadable" and reference == "artifact:validated":
+            raise OSError("unavailable")
+        if scenario == "incomplete_new" and reference == "artifact:old":
+            return doc, "old"
+        return {} if scenario == "incomplete_new" else doc, (
+            "mutated" if scenario == "changed_after_validation" else "new")
+
+    references = ["artifact:other"] if scenario == "wrong_publication" else ["artifact:accepted-copy"]
+    if scenario == "incomplete_new":
+        references.insert(0, "artifact:old")
+    if scenario == "wrong_publication":
+        def load(reference):
+            return doc, "other" if reference == "artifact:other" else "new"
+    rejected = {"new"} if scenario == "unchanged" else {"old"}
+    if scenario == "valid":
+        validate_repair_publication(task, references, [outcome], rejected, load)
+    else:
+        with pytest.raises(PublicationValidationError, match="Publication incomplete|changed copy validated"):
+            validate_repair_publication(task, references, [outcome], rejected, load)
+
+
+@pytest.mark.parametrize("mode", ["runtime", "inventory", "procedure", "mapping_role", "recon_role"])
+def test_mapping_review_omits_runtime_comparisons_and_includes_shared_semantics(mode):
+    from modules.operation_plugins.web.review_facts import review_policy
+
+    mapping = mode != "runtime"
+    task = SimpleNamespace(acceptance=SimpleNamespace(basis=SimpleNamespace(
+        procedure=SimpleNamespace(output_kind="inventory_manifest") if mode == "procedure" else None)),
+        recovery_context={"inventory_resolution": mode == "inventory", "phase_task_contract": {
+            "task_role": {"mapping_role": "mapping", "recon_role": "recon"}.get(mode, "execution")}})
+    policy = "Shared\n## Runtime comparison review\nRequire successful owner execution\n## Mapping and shared review\nMap"
+    rendered = review_policy(task, policy, "Declared inputs can remain symbolic")
+    assert ("Require successful owner execution" in rendered) is not mapping
+    assert ("Declared inputs can remain symbolic" in rendered) is mapping
+
+
+def manifest():
+    return {"items": [{"attributes": {"request_usage": {"method": "GET"}}}, {}],
+            "mapping_coverage": [{"workstream": "api_contracts", "attempts": [
+                {"outcome": "contract", "url": "https://target.test/spec", "artifact_ref": "artifact:spec"},
+                {"outcome": "unavailable"}, {"outcome": "reference_document"},
+            ]}, {"workstream": "other", "attempts": [{"outcome": "unavailable"}]}]}
+
+
+@pytest.mark.parametrize("procedure", [None, SimpleNamespace(methods=("analyze",), gap_policy="record_unassessed")])
+def test_review_facts_use_saved_records_and_frozen_scope(procedure):
+    task = SimpleNamespace(acceptance=SimpleNamespace(
+        basis=SimpleNamespace(procedure=procedure), criteria=[SimpleNamespace(id="criterion-1")]),
+        recovery_context={"authentication_requirement": {"comparison": "none", "roles": []}})
+    outcome = SimpleNamespace(success=True, tool_name="api_manifest_inventory", raw_output_summary="", artifact_refs=(),
+                              output_summary=json.dumps({"artifact_ref": "artifact:inventory"}))
+    facts = review_facts(task, [outcome], lambda ref: (manifest(), "digest"))
+    assert '"criterion_ids": ["criterion-1"]' in facts
+    assert "contracts=1, request_usages=1, failed_candidates=1" in facts
+    assert "https://target.test/spec,artifact:spec" in facts
+    assert "acquired_contracts[1]" in facts
+
+
+@pytest.mark.parametrize("kind", ["failed", "other", "malformed", "unreadable"])
+def test_review_facts_do_not_promote_unavailable_or_unstructured_output(kind):
+    task = SimpleNamespace(acceptance=SimpleNamespace(basis=SimpleNamespace(procedure=None), criteria=[]),
+                           recovery_context={})
+    outcome = SimpleNamespace(success=kind != "failed", tool_name="other" if kind == "other"
+                              else "api_manifest_inventory", raw_output_summary="", artifact_refs=(),
+                              output_summary="narration" if kind == "malformed"
+                              else json.dumps({"artifact_ref": "artifact:inventory"}))
+
+    def unavailable(ref):
+        raise OSError("missing")
+
+    assert "API acquisition" not in review_facts(task, [outcome], unavailable)
+
+
+def test_empty_manifest_does_not_invent_contracts():
+    assert acquisition_summary({}) == {"contracts": [], "contract_count": 0,
+                                       "request_usage_count": 0, "failed_candidate_count": 0}
+
+
+def test_journal_artifact_refs_survive_truncated_output_and_deduplicate():
+    from modules.handlers.tool_recovery import ToolOutcomeJournal
+
+    task = SimpleNamespace(acceptance=SimpleNamespace(basis=SimpleNamespace(procedure=None), criteria=[]),
+                           recovery_context={})
+    result = {"artifact_ref": "artifact:inventory", "acquisition_summary": {"padding": "x" * 2000}}
+    outcome = ToolOutcomeJournal().append(tool_use_id="fetch", tool_name="api_manifest_inventory",
+        success=True, correctable=False, tool_input={}, output={"content": [{"text": json.dumps(result)}]})
+    assert len(outcome.output_summary) <= 500
+    assert "artifact:inventory" in outcome.artifact_refs
+    facts = review_facts(task, [outcome, outcome], lambda _: (manifest(), "digest"))
+    assert facts.count("API acquisition") == 1
+
+
+def test_unrelated_manifests_do_not_become_api_acquisition():
+    task = SimpleNamespace(acceptance=SimpleNamespace(basis=SimpleNamespace(procedure=None), criteria=[]),
+                           recovery_context={})
+    outcome = SimpleNamespace(success=True, tool_name="api_manifest_inventory", artifact_refs=("artifact:other",),
+                              raw_output_summary="", output_summary="")
+    assert "API acquisition" not in review_facts(task, [outcome], lambda _: ({"items": []}, "digest"))
+
+
+def test_discovery_reviews_keep_exact_copy_diagnostics():
+    from modules.operation_plugins.web.review_facts import discovery_reviews
+
+    task = SimpleNamespace(recovery_context={"inventory_resolution": True, "inventory_assignment": [
+        {"item_id": "subject", "target_id": "target-1"}]})
+    gap = {"item_id": "subject", "reason": "Missing binding"}
+    doc = {"items": [{"id": "subject", "target_id": "target-1",
+                       "attributes": {"resolution_status": "unresolved_gap"}}], "unassessed_gaps": [gap]}
+    reviews = discovery_reviews(task, ["artifact:frozen", "artifact:frozen", "memory:unrelated"],
+                                lambda ref: (doc, "digest"))
+    assert len(reviews) == 1
+    assert reviews[0]["subjects"][0]["resolution_status_present"] is True
+    assert reviews[0]["subjects"][0]["gap_present"] is True
+    assert reviews[0]["validated"] is False
+    assert reviews[0]["errors"][0]["target_id"] == "target-1"
+    gap["target_id"] = "target-1"
+    assert discovery_reviews(task, ["artifact:fixed"], lambda _: (doc, "new"))[0]["validated"] is True
+
+
+def test_discovery_review_facts_render_subjects_errors_and_unavailable_copy():
+    task = SimpleNamespace(acceptance=SimpleNamespace(basis=SimpleNamespace(procedure=None), criteria=[]),
+        recovery_context={"inventory_resolution": True, "inventory_assignment": [
+            {"item_id": "subject", "target_id": "target-1"}]})
+    results = [SimpleNamespace(status="satisfied", evidence_refs=["artifact:published", "artifact:missing"])]
+
+    def load(ref):
+        if ref.endswith("missing"):
+            raise OSError("missing")
+        return {"items": []}, "digest"
+
+    facts = review_facts(task, [], load, results)
+    assert "subjects[1]" in facts and "errors[1]" in facts
+    assert "artifact:published,digest,false" in facts
+    assert "manifest_unavailable" in facts
+    assert "semantic support remains for review" in facts
+
+
+def test_publication_validator_rejects_missing_evidence_and_accepts_gap():
+    from types import SimpleNamespace
+
+    import pytest
+
+    from modules.operation_plugins.web.review_facts import validate_publication
+
+    task = SimpleNamespace(recovery_context={
+        "inventory_resolution": True,
+        "inventory_assignment": [{"item_id": "subject", "target_id": "target-1"}],
+    })
+    manifest = {"items": [{"id": "subject", "target_id": "target-1", "attributes": {
+        "source_subject_ids": ["subject"],
+        "request_usage": {"method": "GET", "url": "https://target.test/resource",
+                          "parameters": [], "headers": [], "body": {"state": "absent"}},
+    }}]}
+    def loader(reference):
+        return manifest, "digest"
+
+    with pytest.raises(ValueError, match="attributes.usage_evidence"):
+        validate_publication(task, ["artifact:manifest.json"], loader)
+    manifest["unassessed_gaps"] = [{
+        "item_id": "subject", "target_id": "target-1", "reason": "No source binding",
+    }]
+    validate_publication(task, ["artifact:manifest.json"], loader)
+
+
+@pytest.mark.parametrize("mode", ["normal", "truncated", "changed", "unavailable"])
+def test_publication_repair_excerpts_are_bounded_and_digest_bound(mode):
+    from modules.operation_plugins.web.review_facts import publication_repair_context
+
+    def load(ref):
+        assert ref == "artifact:rejected"
+        if mode == "unavailable":
+            raise OSError("not readable")
+        return {"items": [{"id": "subject", "value": "x" * 200}],
+                "unassessed_gaps": []}, "changed" if mode == "changed" else "digest"
+
+    rendered = publication_repair_context([{"artifact_ref": "artifact:rejected", "sha256": "digest"}], load,
+                                        max_chars=100 if mode == "truncated" else 8000)
+    if mode == "changed":
+        assert "changed since rejection" in rendered
+        assert "subject" not in rendered
+    elif mode == "unavailable":
+        assert "Unavailable publication" in rendered
+    elif mode == "truncated":
+        assert "Excerpt truncated" in rendered
+        assert len(rendered) < 200
+    else:
+        assert "items[1]{entry}" in rendered
+        assert "subject" in rendered

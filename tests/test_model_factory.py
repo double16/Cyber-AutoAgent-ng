@@ -189,7 +189,10 @@ def test_create_ollama_litellm_and_gemini_models(monkeypatch, config_manager):
     assert ollama_model._output_tokens == 8192
     assert ollama_model.kwargs["ollama_client_args"]["trust_env"] is False
 
-    fake_litellm = SimpleNamespace(get_max_tokens=Mock(return_value=500), context_window_fallbacks=None)
+    fake_litellm = SimpleNamespace(
+        get_max_tokens=Mock(return_value=500), context_window_fallbacks=None,
+        get_supported_openai_params=lambda **_: ["thinking"],
+    )
     monkeypatch.setitem(sys.modules, "litellm", fake_litellm)
     monkeypatch.setattr(litellm_mod, "LiteLLMModel", FakeModel)
     monkeypatch.setenv("CYBER_CONTEXT_WINDOW_FALLBACKS", "bedrock/model:bedrock/fallback")
@@ -401,7 +404,10 @@ def test_create_models_propagate_enabled_sdk_streaming(monkeypatch, config_manag
     monkeypatch.setattr(ollama_mod, "OllamaModel", FakeModel)
     monkeypatch.setattr(models_pkg, "get_capabilities", lambda *_args: fake_capabilities())
     monkeypatch.setattr(patches, "patch_ollama_model_json_toolcalls", Mock())
-    fake_litellm = SimpleNamespace(get_max_tokens=Mock(return_value=500), context_window_fallbacks=None)
+    fake_litellm = SimpleNamespace(
+        get_max_tokens=Mock(return_value=500), context_window_fallbacks=None,
+        get_supported_openai_params=lambda **_: ["thinking"],
+    )
     monkeypatch.setitem(sys.modules, "litellm", fake_litellm)
     monkeypatch.setattr(litellm_mod, "LiteLLMModel", FakeModel)
 
@@ -756,7 +762,9 @@ def test_litellm_model_applies_sagemaker_reasoning_and_azure_response_options(mo
     monkeypatch.setattr(mod, "_get_parameters_by_role", lambda *_args: parameters)
     monkeypatch.setattr(mod, "get_capabilities", lambda *_args: fake_capabilities())
     monkeypatch.setattr(litellm_module, "LiteLLMModel", FakeModel)
-    monkeypatch.setitem(sys.modules, "litellm", SimpleNamespace(get_max_tokens=lambda _model: 400))
+    monkeypatch.setitem(sys.modules, "litellm", SimpleNamespace(
+        get_max_tokens=lambda _model: 400, get_supported_openai_params=lambda **_: ["thinking"],
+    ))
     monkeypatch.setattr(mod, "_apply_context_window_fallbacks", Mock())
 
     sagemaker = mod.create_litellm_model("sagemaker/model", "us-east-1", role="task_executor")
@@ -908,3 +916,35 @@ def test_configure_litellm_runtime_disables_proxy():
     assert litellm.module_level_aclient.trust_env is False
     assert litellm.aiohttp_trust_env is False
     assert litellm.disable_aiohttp_trust_env is True
+
+
+def test_litellm_model_uses_explicit_chat_connection_only(monkeypatch, config_manager):
+    import strands.models.litellm as sdk
+
+    config_manager.env.update({
+        "CYBER_AGENT_LLM_API_BASE": "http://127.0.0.1:10100/inference/v1",
+        "CYBER_AGENT_LLM_API_KEY": "chat-fixture",
+        "CYBER_AGENT_EMBEDDING_API_BASE": "http://127.0.0.1:11434",
+        "CYBER_AGENT_EMBEDDING_API_KEY": "embedding-fixture",
+    })
+    monkeypatch.setattr(sdk, "LiteLLMModel", FakeModel)
+    model = mod.create_litellm_model("openai/custom", "us-east-1", role="task_executor")
+    assert model.client_args["api_base"] == "http://127.0.0.1:10100/inference/v1"
+    assert model.client_args["api_key"] == "chat-fixture"
+    assert "embedding-fixture" not in model.client_args.values()
+
+
+@pytest.mark.parametrize("supported,reasoning,expected", [
+    (["thinking"], True, True), ([], True, False), (None, True, False), (["thinking"], False, False),
+])
+def test_litellm_thinking_requires_advertised_parameter(monkeypatch, config_manager, supported, reasoning, expected):
+    import strands.models.litellm as sdk
+
+    monkeypatch.setattr(sdk, "LiteLLMModel", FakeModel)
+    monkeypatch.setitem(sys.modules, "litellm", SimpleNamespace(
+        get_max_tokens=lambda _: None,
+        get_supported_openai_params=lambda **_: supported,
+    ))
+    monkeypatch.setattr(mod, "get_capabilities", lambda *_: fake_capabilities(supports_reasoning=reasoning))
+    model = mod.create_litellm_model("openai/custom", "us-east-1", role="task_executor")
+    assert ("thinking" in model.client_args) is expected

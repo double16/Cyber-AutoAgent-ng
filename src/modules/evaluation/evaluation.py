@@ -19,11 +19,11 @@ from dataclasses import dataclass
 from typing import Any
 
 import ollama
-from langchain_aws import BedrockEmbeddings, ChatBedrock
+from langchain_aws import ChatBedrock
 from langchain_core.callbacks import BaseCallbackHandler
-from langchain_google_genai import ChatGoogleGenerativeAI, GoogleGenerativeAIEmbeddings
+from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_litellm import ChatLiteLLM
-from langchain_ollama import ChatOllama, OllamaEmbeddings
+from langchain_ollama import ChatOllama
 from langfuse import Langfuse, propagate_attributes
 from pydantic import BaseModel
 
@@ -328,45 +328,14 @@ class CyberAgentEvaluator:
                 client_kwargs=client_kwargs,
                 **reasoning_kwargs,
             )
-            langchain_embeddings = OllamaEmbeddings(
-                model=config_manager.getenv(
-                    "CYBER_AGENT_EMBEDDING_MODEL", server_config.embedding.model_id
-                ),
-                base_url=ollama_host,
-                client_kwargs=client_kwargs,
-            )
 
-            self.llm = LangchainLLMWrapper(langchain_chat)
-            self.embeddings = LangchainEmbeddingsWrapper(langchain_embeddings)
-            self._chat_model = langchain_chat
         elif server_type == "litellm":
             # Universal mode using LiteLLM via LangChain community wrapper
             model_id = evaluation_model_id
-            langchain_chat = ChatLiteLLM(model=model_id)
+            from modules.config.connections import connection_args
 
-            # Embeddings for LiteLLM: prefer Bedrock embeddings when model has bedrock/ prefix
-            embed_model_id = config_manager.getenv(
-                "CYBER_AGENT_EMBEDDING_MODEL", server_config.embedding.model_id
-            )
-            if isinstance(embed_model_id, str) and embed_model_id.startswith(
-                "bedrock/"
-            ):
-                embed_id = embed_model_id.replace("bedrock/", "")
-            else:
-                # Fallback to Titan embeddings as a baseline
-                embed_id = "amazon.titan-embed-text-v2:0"
+            langchain_chat = ChatLiteLLM(model=model_id, **connection_args(config_manager.env, "LLM"))
 
-            from botocore.config import Config as BotocoreConfig
-
-            langchain_embeddings = BedrockEmbeddings(
-                model_id=embed_id,
-                region_name=config_manager.get_default_region(),
-                config=BotocoreConfig(proxies={}),
-            )
-
-            self.llm = LangchainLLMWrapper(langchain_chat)
-            self.embeddings = LangchainEmbeddingsWrapper(langchain_embeddings)
-            self._chat_model = langchain_chat
         elif server_type == "gemini":
             # Remote mode using Google GenAI
             langchain_chat = ChatGoogleGenerativeAI(
@@ -374,16 +343,7 @@ class CyberAgentEvaluator:
                 client_args={"trust_env": False},
                 **reasoning_kwargs,
             )
-            langchain_embeddings = GoogleGenerativeAIEmbeddings(
-                model=config_manager.getenv(
-                    "CYBER_AGENT_EMBEDDING_MODEL", server_config.embedding.model_id
-                ),
-                client_args={"trust_env": False},
-            )
 
-            self.llm = LangchainLLMWrapper(langchain_chat)
-            self.embeddings = LangchainEmbeddingsWrapper(langchain_embeddings)
-            self._chat_model = langchain_chat
         elif server_type == "bedrock":
             # Remote mode using AWS Bedrock
             from botocore.config import Config as BotocoreConfig
@@ -394,19 +354,16 @@ class CyberAgentEvaluator:
                 region_name=config_manager.get_default_region(),
                 config=boto_config,
             )
-            langchain_embeddings = BedrockEmbeddings(
-                model_id=config_manager.getenv(
-                    "CYBER_AGENT_EMBEDDING_MODEL", server_config.embedding.model_id
-                ),
-                region_name=config_manager.get_default_region(),
-                config=boto_config,
-            )
 
-            self.llm = LangchainLLMWrapper(langchain_chat)
-            self.embeddings = LangchainEmbeddingsWrapper(langchain_embeddings)
-            self._chat_model = langchain_chat
         else:
             raise ValueError(f"Unsupported provider: {server_type}")
+
+        from modules.storage.qdrant import build_embeddings
+
+        langchain_embeddings = build_embeddings(config_manager.get_qdrant_memory_config(server_type))
+        self.llm = LangchainLLMWrapper(langchain_chat)
+        self.embeddings = LangchainEmbeddingsWrapper(langchain_embeddings)
+        self._chat_model = langchain_chat
 
         self._usage_tracker = EvaluationUsageCallback(
             model_id=str(evaluation_model_id),

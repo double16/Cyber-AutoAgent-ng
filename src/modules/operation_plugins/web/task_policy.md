@@ -12,7 +12,13 @@ Authorization comparison criteria require evidence that the intended application
 with its inventory-defined method and required inputs. Matching invalid-input responses or generic errors alone
 are inconclusive; establish suitable parameter values within scope and use a bounded correction when
 operation inputs were wrong. Legitimate denial or resource concealment can support a negative result
-when the evidence establishes that behavior.
+when the evidence establishes that behavior. Do not record no_vulnerability from generic errors,
+invalid inputs or SPA shells. Successful public requests may remain accessibility observations without
+establishing correct authorization enforcement.
+Before replaying an application request as another account, establish a successful owner request
+with suitable concrete inputs and retain its capture. Success means the intended application behavior,
+not just HTTP 200. Reuse a suitable current-operation owner baseline when available. If it cannot be
+established, retain an inconclusive comparison and the prerequisite gap rather than comparing errors.
 
 Controller captures may await semantic acceptance. Assess the retained request and response evidence before
 requesting new execution. Pending acceptance alone is not an evidence gap. Refresh authentication only for a
@@ -48,12 +54,64 @@ recorded extraction counts, status, and retained gaps to assess the assigned map
 focused repair when unexamined relevant calls leave that objective unsupported; zero resolved operations
 alone is not failure.
 
-During assigned endpoint or workflow mapping, attempt bounded POST discovery on relevant in-scope
-endpoints when the module, objective, and assigned task permit it, even without a form or API declaration
-of POST support. Use minimal benign inputs based on available endpoint evidence; avoid destructive
-actions and do not execute registration or unrelated workflows. Preserve the request method, inputs,
-response status, response artifact, and any coverage gap in inventory evidence. An attempted method
-is not a confirmed application operation, and a response alone does not establish a vulnerability.
-Use direct request tools for method discovery. Pass the selected method explicitly to
-advanced_payload_coordinator for separately authorized parameter or vulnerability testing; it never
-falls back to POST. Do not use method discovery to bypass restrictions on security-control testing.
+During assigned endpoint or workflow mapping, inspect API manifests, JavaScript and HTML usages
+before selecting requests. Only attempt bounded POST discovery when the assigned task explicitly
+permits method probing. Retain guessed probes and generic errors as discovery evidence or negative
+controls, not declared application usages. Do not synthesize empty JSON requests from bare path
+constants. Preserve the full method/input/body combination and response evidence for every probe.
+A response alone does not establish a vulnerability or a supported application operation.
+Pass a selected method explicitly to advanced_payload_coordinator for separately authorized testing;
+it never falls back to POST. Method discovery cannot bypass security-control testing restrictions.
+
+Request usage inventory is authoritative for mapping and replay. Preserve each found method, URL,
+query/header inputs, and body together under attributes.request_usage; endpoint method/input summaries
+are not executable combinations. Bare API constants are discovery candidates, not parameterless GETs.
+Keep symbolic values and resolve required inputs through scoped prerequisite work before execution.
+Source-defined requests and API contracts establish declarations, not successful server behavior.
+SPA routes remain useful navigation inventory even without an application request_usage. An explicitly
+assigned navigation task may GET its route and record accessibility only. Standalone parameter names
+are discovery context, not independent requests. For request_contract_mapping tasks, inspect scoped
+artifacts and publish a manifest retaining resolved usages and unresolved gaps; do not execute guessed
+requests or test controls. Use extraction_summary in saved bundle analysis for deterministic counts
+and status, then inspect relevant unresolved_requests. Do not calculate counts from partial previews.
+
+When a task authorizes execution of a frozen request_usage, preserve its recorded method, URL,
+headers and body combination. Resolve symbolic inputs to suitable concrete values and retain those bindings with execution evidence.
+Related usages on the same route do not count toward the assigned usage. Prefer structured HTTP
+request tools or task-bound request/response captures; shell output alone cannot prove a method/body
+combination. If an assigned write cannot be safely executed, preserve an explicit coverage gap.
+
+When assigned paths look like an API (/api or versioned API prefixes), JSON API responses were observed,
+or API documentation is linked, call api_manifest_inventory. Include explicit manifest/Swagger UI
+references and observed endpoints. Valid OpenAPI/Swagger manifests authoritatively define declared
+methods, parameters, bodies, and security requirements. Keep conflicting observed usages and cite their
+provenance. Failed schema acquisition is a retained discovery limitation, not permission to invent requests.
+
+Map available validated role contexts separately, including schema documents, pages, forms, and lazy
+bundles. Declare authentication_requirement for role-specific mapping tasks. Missing credentials,
+failed authentication, stale sessions, and tools unable to carry the selected authentication are coverage
+gaps; unknown role inventory is not empty inventory. Continue accessible contexts without closing the gaps.
+When contexts become available, create supplemental artifact-producing mapping tasks. Publish a new
+inventory snapshot; existing task snapshots remain frozen and completed equivalent coverage is retained.
+
+Pass opaque credential IDs to authenticated HTTP/API discovery tools; static parsers receive artifacts
+and discovery provenance only. Authentication headers/cookies/query keys are controller-owned, separate
+from application inputs. Browser discovery requires the selected identity's independently validated
+browser session. External tools require a registered, compatible authentication adapter; use a compatible
+tool or preserve a tool/context gap. Never silently fall back to anonymous requests or copy secrets into
+commands, reports, or logs. Do not refresh authentication solely because a resource returned an error.
+
+Comparison evidence must cite actual request/response captures with the selected usage and identities.
+Inventory manifests and API schemas establish contract provenance, not an HTTP comparison.
+
+Discovery resolution must publish a gap for each unresolved assignment using exact identifiers, e.g.
+`{"item_id":"assigned-id","target_id":"target-1","reason":"Required source binding unavailable"}`.
+Do not infer missing bindings or fabricate request usages.
+
+Request declarations and execution readiness are separate. For request_inputs resolution assignments,
+inspect scoped sources and current-operation prerequisite artifacts without target execution. Preserve
+original declarations. Publish concrete usages with source_subject_ids and input_binding_evidence (canonical
+artifact references supporting the bindings), or exact subject/target gaps with evidence-backed reasons.
+Schema examples are candidates, never established credentials or owned resources. Authentication remains
+controller-managed. A validated gap completes resolution; execution and authorization remain unassessed.
+A frozen execution task still requires matching execution proof; documenting a gap does not satisfy it.
