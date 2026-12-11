@@ -204,7 +204,13 @@ async def api_manifest_inventory(
             "contracts": sum(capture.get("outcome") == "contract" for capture in captures),
         }
     ]
-    return json.dumps(write_inventory_manifest(output_file, manifest))
+    from modules.operation_plugins.web.review_facts import acquisition_summary
+
+    summary = acquisition_summary(manifest)
+    manifest["acquisition_summary"] = summary
+    result = write_inventory_manifest(output_file, manifest)
+    result["acquisition_summary"] = summary
+    return json.dumps(result)
 
 
 @tool

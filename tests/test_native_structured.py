@@ -415,3 +415,29 @@ def test_truncated_finalization_tail_never_becomes_retained_evidence():
     retained = retained_finalization_prompt("Review task", caught.value)
     assert "COMPLETE_INSPECTION_NOTES" in retained
     assert "TRUNCATED_FINAL_DECISION" not in retained
+
+
+@pytest.mark.parametrize("repair_kind", ["none", "acceptance"])
+def test_native_evaluator_repair_consistency_retains_exact_mapping_context(repair_kind):
+    from modules.agents.structured_outputs import WorkflowDecisionOutput
+
+    class ReviewProvider(Provider):
+        async def structured_output(self, output_model, prompt, system_prompt=None, **kwargs):
+            self.calls.append(("native", deepcopy(prompt), output_model, system_prompt))
+            yield {"output": {"status": "partial_failure", "instructions": "Document the retained interface",
+                              "repair": {"kind": repair_kind, "evidence_gaps": ["criterion-1: missing section"]}}}
+
+    model = ReviewProvider()
+    agent = Agent(model=model, callback_handler=None)
+    policy = "Mapping does not require login. contracts=1, failed_candidates=1. criterion-1."
+    if repair_kind == "none":
+        with pytest.raises(ValueError, match="requires empty instructions") as caught:
+            invoke_structured(agent, "Return a consistent repair", WorkflowDecisionOutput,
+                              investigate=True, investigation_prompt=policy)
+        retained = retained_finalization_prompt(policy + "\nReturn a consistent repair", caught.value)
+        assert policy in retained
+    else:
+        result = invoke_structured(agent, "Return a consistent repair", WorkflowDecisionOutput,
+                                   investigate=True, investigation_prompt=policy)
+        assert result.structured_output.repair.kind == "acceptance"
+    assert policy in str(model.calls[-1][1])

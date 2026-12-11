@@ -7259,6 +7259,7 @@ class TaskProposalValidationError(ValueError):
         message: str,
         *,
         proposal_index: int | None = None,
+        affected_proposal_indexes: list[int] | None = None,
         criterion_index: int | None = None,
         criterion_id: str = "",
         criterion_description: str = "",
@@ -7271,7 +7272,11 @@ class TaskProposalValidationError(ValueError):
             "criterion_description": criterion_description,
             "source": source,
         }
+        if affected_proposal_indexes is not None:
+            self.diagnostic["affected_proposal_indexes"] = affected_proposal_indexes
         detail_parts = [message]
+        if affected_proposal_indexes is not None:
+            detail_parts.append(f"affected_proposal_indexes={affected_proposal_indexes}")
         if proposal_index is not None:
             detail_parts.append(f"proposal_index={proposal_index}")
         if criterion_index is not None:
@@ -7319,6 +7324,18 @@ class TaskProposalRepairGuard:
 
         diagnostic = getattr(error, "diagnostic", {})
         proposal_index = diagnostic.get("proposal_index") if isinstance(diagnostic, dict) else None
+        if isinstance(diagnostic, dict) and "affected_proposal_indexes" in diagnostic:
+            indexes = diagnostic["affected_proposal_indexes"]
+            if (
+                isinstance(indexes, list) and indexes
+                and all(type(index) is int and 0 <= index < len(self.baseline) for index in indexes)
+                and len(set(indexes)) == len(indexes)
+            ):
+                self.valid_indexes.difference_update(indexes)
+            else:
+                self.valid_indexes.clear()
+                self.baseline.clear()
+            return
         if type(proposal_index) is int and 0 <= proposal_index < len(self.baseline):
             self.valid_indexes.discard(proposal_index)
         else:
@@ -8155,8 +8172,6 @@ def _reconcile_inventory_manifest(path: str, manifest: dict[str, Any]) -> dict[s
         "candidate_count": len(candidates),
         "added_count": added,
     }
-    if added:
-        _write_inventory_manifest_atomically(path, manifest)
     return manifest
 
 
@@ -8284,17 +8299,53 @@ def _normalize_inventory_interaction(item_id: str, attributes: dict[str, Any]) -
     return changed
 
 
+class PublicationValidationError(ValueError):
+    """A publication requires artifact correction before acceptance can be recorded."""
+
+    def __init__(self, message: str, diagnostics: list[dict[str, Any]]):
+        super().__init__(message)
+        self.diagnostics = diagnostics
+
+
+def _publish_inventory_snapshot(reference: str, manifest: dict[str, Any]) -> str:
+    """Publish a transformed inventory without overwriting its source."""
+    source = _artifact_path_from_ref(reference)
+    with open(source, encoding="utf-8") as stream:
+        if json.load(stream) == manifest:
+            return canonical_artifact_reference(reference)
+    canonical = json.dumps(manifest, sort_keys=True, separators=(",", ":"))
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    directory = os.path.join(_operation_output_root(), "artifacts", "inventory_snapshots")
+    os.makedirs(directory, exist_ok=True)
+    destination = os.path.join(directory, f"{digest}.json")
+    if os.path.exists(destination):
+        with open(destination, encoding="utf-8") as stream:
+            if json.load(stream) != manifest:
+                raise ValueError(f"Inventory snapshot collision: {destination}")
+    else:
+        _write_inventory_manifest_atomically(destination, manifest)
+    published = canonical_artifact_reference(destination)
+    logger.info("Published inventory snapshot source=%s output=%s sha256=%s", reference, published, digest)
+    return published
+
+
 def _load_inventory_manifest(
     reference: str,
     *,
     reconcile: bool = False,
-    persist_normalization: bool = True,
+    persist_normalization: bool = False,
+    document: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], str]:
+    """Read a normalized compatibility view without writing the source.
+
+    persist_normalization remains accepted for legacy callers; publication is explicit.
+    reconcile adds retained discoveries to the returned view only.
+    """
     path = _artifact_path_from_ref(reference)
     try:
         with open(path, "rb") as manifest_file:
             raw_manifest = manifest_file.read()
-        manifest = json.loads(raw_manifest)
+        manifest = json.loads(raw_manifest) if document is None else json.loads(json.dumps(document))
     except (OSError, json.JSONDecodeError) as error:
         raise ValueError(f"Invalid inventory manifest: {reference}") from error
     if not isinstance(manifest, dict):
@@ -8308,9 +8359,7 @@ def _load_inventory_manifest(
     except Exception:
         target_values = {}
     items = manifest.get("items")
-    normalized_root = False
-    if _normalize_inventory_target_ids(items, target_values):
-        normalized_root = True
+    _normalize_inventory_target_ids(items, target_values)
     removed_count = 0
     if isinstance(items, list):
         filtered_items = [item for item in items if not _is_out_of_scope_inventory_item(item, target_values)]
@@ -8318,7 +8367,6 @@ def _load_inventory_manifest(
         if removed_count:
             manifest["items"] = filtered_items
             items = filtered_items
-            normalized_root = True
     gaps = manifest.get("unassessed_gaps")
     missing_schema_version = "schema_version" not in manifest
     compatibility_shape = (
@@ -8333,9 +8381,6 @@ def _load_inventory_manifest(
     )
     if missing_schema_version and compatibility_shape:
         manifest["schema_version"] = INVENTORY_MANIFEST_SCHEMA_VERSION
-        normalized_root = True
-    if normalized_root and persist_normalization:
-        _write_inventory_manifest_atomically(path, manifest)
     if removed_count:
         logger.info(
             "Removed out-of-scope inventory items reference=%s removed_count=%d",
@@ -8365,7 +8410,6 @@ def _load_inventory_manifest(
         )
     allowed_kinds = set(INVENTORY_MANIFEST_ITEM_KINDS)
     item_ids = []
-    normalized_inventory = False
     validated_items = []
     for item_index, item in enumerate(items):
         if not isinstance(item, dict):
@@ -8388,8 +8432,7 @@ def _load_inventory_manifest(
             )
             continue
         try:
-            if _normalize_inventory_interaction(item_id, attributes):
-                normalized_inventory = True
+            _normalize_inventory_interaction(item_id, attributes)
         except ValueError as error:
             diagnostics.append(str(error))
             continue
@@ -8428,7 +8471,6 @@ def _load_inventory_manifest(
         )
     for item, normalized_value in normalized_values:
         item["value"] = normalized_value
-        normalized_inventory = True
     endpoint_keys = set()
     deduplicated_items = []
     duplicate_endpoint_count = 0
@@ -8441,7 +8483,6 @@ def _load_inventory_manifest(
                item.get("attributes", {}).get("semantic_key"))
         if route and key in endpoint_keys:
             duplicate_endpoint_count += 1
-            normalized_inventory = True
             continue
         if route:
             endpoint_keys.add(key)
@@ -8455,8 +8496,6 @@ def _load_inventory_manifest(
         )
     if reconcile:
         manifest = _reconcile_inventory_manifest(path, manifest)
-    elif normalized_inventory and persist_normalization:
-        _write_inventory_manifest_atomically(path, manifest)
     canonical = json.dumps(manifest, sort_keys=True, separators=(",", ":"))
     return manifest, hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
@@ -8534,12 +8573,9 @@ def _freeze_and_validate_acceptance(contract: AcceptanceContract, existing_tasks
     for reference in basis.source_refs:
         prefix, value = reference.split(":", 1)
         if prefix == "artifact":
-            artifact_path = _artifact_path_from_ref(reference)
-            producers = [task for task in existing_tasks if artifact_path in _task_evidence_artifact_paths(task)]
-            # Replanned/replaced tasks may retain inherited evidence references. An artifact is
-            # usable once at least one task that produced or persisted it is complete.
-            if producers and not any(task.status == "done" for task in producers):
-                raise ValueError(f"Acceptance basis producer task is not done: {reference}")
+            # Artifact availability does not declare a dependency on tasks citing it.
+            # Explicit task references and controller source selection enforce completion.
+            _artifact_path_from_ref(reference)
         elif prefix == "task":
             task = next((item for item in existing_tasks if item.task_uid == value), None)
             if task is None or task.status != "done":
@@ -8559,10 +8595,11 @@ def _freeze_and_validate_acceptance(contract: AcceptanceContract, existing_tasks
     if len(artifact_refs) != 1:
         raise ValueError("coverage acceptance basis requires exactly one inventory manifest artifact")
     _manifest, snapshot_hash = _load_inventory_manifest(artifact_refs[0])
+    published_ref = _publish_inventory_snapshot(artifact_refs[0], _manifest)
     frozen_basis = AcceptanceBasis(
         kind="snapshot",
         description=basis.description,
-        source_refs=basis.source_refs,
+        source_refs=[published_ref if ref == artifact_refs[0] else ref for ref in basis.source_refs],
         snapshot_hash=snapshot_hash,
         item_ids=basis.item_ids,
     )
@@ -8616,7 +8653,10 @@ def _normalize_task_proposal(proposal: TaskProposal) -> _NormalizedTaskProposal:
     """Discard required wire fields that do not apply to the inferred proposal mode."""
 
     basis_kind = proposal.inferred_basis_kind
-    limits = proposal.limits.model_dump(exclude_none=True) if basis_kind == "procedure" else None
+    limits = (
+        proposal.limits.model_dump(exclude_none=True, exclude={"description"})
+        if basis_kind == "procedure" else None
+    )
     return _NormalizedTaskProposal(proposal=proposal, basis_kind=basis_kind, limits=limits)
 
 
@@ -9404,6 +9444,18 @@ def _create_tasks_from_proposals(
     op_id = _operation_id()
     plan = _get_active_plan()
     current_phase = plan.current_phase
+    if expected_snapshot_ref is not None:
+        existing = _get_database_store().get_tasks(op_id)
+        proposals = [_resolve_proposal_snapshot_refs(proposal, existing) for proposal in proposals]
+        affected = [
+            index for index, proposal in enumerate(proposals)
+            if proposal.snapshot_refs != [expected_snapshot_ref]
+        ]
+        if affected:
+            raise TaskProposalValidationError(
+                f"task-creation batch requires snapshot reference {expected_snapshot_ref}",
+                affected_proposal_indexes=affected,
+            )
 
     existing_tasks = _get_database_store().get_tasks(op_id)
     staged_tasks: list[Task] = []
@@ -10176,7 +10228,7 @@ def _validate_acceptance_result_evidence(
                 if not _is_inventory_manifest_candidate(reference):
                     continue
                 try:
-                    _load_inventory_manifest(reference, reconcile=task.acceptance.basis.kind == "procedure")
+                    _load_inventory_manifest(reference)
                 except ValueError as error:
                     rejected.append(f"{reference}: {error}")
                 else:
@@ -10192,7 +10244,7 @@ def _validate_acceptance_result_evidence(
                 raise ValueError(
                     f"Acceptance criterion {criterion.id} requires {requirement.min_count} "
                     f"inventory_manifest evidence reference(s); received {matching}.{diagnostic} "
-                    "Repair the identified item fields in the same artifact, preserve its artifact:artifacts/... "
+                    "Repair the identified item fields in a new artifact, submit its returned artifact:artifacts/... "
                     "reference, and resubmit. Required root fields: schema_version=1, non-empty items, and "
                     "unassessed_gaps list."
                 )
@@ -10751,6 +10803,7 @@ def build_record_task_acceptance_tool(
     task: Task | None = None,
     execution_evidence_resolver: Callable[[Task, AcceptanceCriterion], dict[str, list[str]]] | None = None,
     acceptance_reconciler: Callable[[Task, dict[str, Any]], dict[str, Any]] | None = None,
+    publication_validator: Callable[[Task, list[str]], None] | None = None,
 ) -> Any:
     """Build a model-facing acceptance tool bound to one controller-selected task."""
 
@@ -10935,6 +10988,8 @@ def build_record_task_acceptance_tool(
                     f"task_uid={current_task.task_uid} source_reference={unavailable_source}"
                 ) from error
             raise
+        if status == "satisfied" and publication_validator is not None:
+            publication_validator(current_task, evidence_refs)
         execution_evidence_refs = [
             reference
             for requirement in criterion.execution_requirements

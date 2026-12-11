@@ -23,6 +23,8 @@ def test_links_and_get_post_forms_are_separate_usages():
     assert usages[1]["parameters"][0]["required"] is True
     assert usages[2]["body"]["encoding"] == "multipart/form-data"
     assert usages[2]["body"]["fields"][0]["location"] == "body"
+    assert usages[2]["body"]["fields"][0]["part_type"] == "file"
+    assert "filename" not in usages[2]["body"]["fields"][0]
     assert {gap["reason"] for gap in result["unassessed_gaps"]} == {
         "script_controlled_form",
         "unsupported_form_method",

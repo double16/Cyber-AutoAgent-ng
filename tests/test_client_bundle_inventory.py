@@ -106,6 +106,12 @@ def test_client_bundle_inventory_writes_extraction_and_scoped_manifest(
         (artifacts / "inventory-manifest.json").read_text(encoding="utf-8")
     )
     assert result["api_path_count"] == 1
+    assert extraction["extraction_summary"] == {
+        name: result[name] for name in (
+            "request_operation_count", "unresolved_request_count", "request_analysis_status",
+            "spa_route_count", "api_path_count",
+        )
+    }
     assert extraction["api_paths"] == ["/api/products"]
     assert extraction["spa_routes"] == ["/userprofile"]
     assert extraction["auth_storage_keys"] == ["token"]
@@ -406,3 +412,29 @@ def test_bundle_context_provenance_requires_matching_source_hash(tmp_path, monke
     )
     payload = json.loads((tmp_path / "artifacts/extraction.json").read_text())
     assert payload["discovery_context"]["mode"] == ("authenticated" if valid else "unknown")
+
+
+@pytest.mark.parametrize("formatted", [True, False])
+def test_request_locations_bind_to_exact_analysis_bytes(monkeypatch, tmp_path, formatted):
+    import hashlib
+
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    original = b'fetch("/api/raw")'
+    analyzed = '/* café */\nfetch("/api/formatted");\nfetch(dynamicPath);'.encode()
+    (artifacts / "app.js").write_bytes(original)
+    _operation_root(monkeypatch, tmp_path)
+    monkeypatch.setattr(bundle_tool, "resolve_inventory_target", lambda *_: ("https://target.test", "target-1"))
+    monkeypatch.setattr(bundle_tool, "_format_bundle_with_webcrack",
+                        lambda _: (analyzed, "formatted") if formatted else (None, "unavailable"))
+    bundle_tool.client_bundle_inventory("artifact:artifacts/app.js", "artifacts/extracted.json",
+                                        "artifacts/manifest.json")
+    payload = json.loads((artifacts / "extracted.json").read_text())
+    expected = analyzed if formatted else original
+    entries = payload["operations"] + payload["unresolved_requests"]
+    assert entries
+    for entry in entries:
+        assert entry["analysis_sha256"] == hashlib.sha256(expected).hexdigest()
+        assert entry["analysis_artifact"] == payload["analysis_artifact"]
+        location = entry["source_location"]
+        assert entry["source_excerpt"] == expected[location["start_byte"]:location["end_byte"]].decode()

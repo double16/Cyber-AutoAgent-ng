@@ -369,3 +369,43 @@ def test_citation_registry_binds_snapshot_and_evidence_set():
     ):
         with pytest.raises(ValueError):
             registry.resolve(payload)
+
+
+@pytest.mark.parametrize("repair_kind", ["acceptance", "execution"])
+def test_explicit_repair_instructions_require_actionable_kind(repair_kind):
+    with pytest.raises(ValueError, match="requires empty instructions"):
+        WorkflowDecisionOutput(status="partial_failure", instructions="Revise the saved artifact",
+                               repair={"kind": "none", "evidence_gaps": ["criterion-1: missing section"]})
+    output = WorkflowDecisionOutput(status="partial_failure", instructions="Revise the saved artifact",
+                                    repair={"kind": repair_kind, "evidence_gaps": ["criterion-1: missing section"]})
+    assert output.repair.kind == repair_kind
+
+
+def test_terminal_limitations_do_not_force_repair():
+    output = WorkflowDecisionOutput(status="partial_failure", instructions=None,
+                                    repair={"kind": "none", "evidence_gaps": ["Missing external prerequisite"]})
+    assert output.instructions == ""
+    assert output.repair.kind == "none"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("repair_kind", ["none", "acceptance", "execution"])
+async def test_output_tool_runtime_validates_repair_consistency(repair_kind):
+    from unittest.mock import Mock
+
+    from strands.tools.structured_output.structured_output_tool import StructuredOutputTool
+
+    context = Mock()
+    events = [event async for event in StructuredOutputTool(WorkflowDecisionOutput).stream({
+        "toolUseId": "decision", "input": {
+            "status": "partial_failure", "instructions": "Revise retained documentation",
+            "repair": {"kind": repair_kind, "evidence_gaps": ["criterion-1: missing documentation"]},
+        },
+    }, {}, structured_output_context=context)]
+    result = events[-1].tool_result
+    assert result["status"] == ("error" if repair_kind == "none" else "success")
+    if repair_kind == "none":
+        assert "requires empty instructions" in result["content"][0]["text"]
+        context.store_result.assert_not_called()
+    else:
+        assert context.store_result.call_args.args[1].repair.kind == repair_kind

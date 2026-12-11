@@ -3,7 +3,7 @@
 import re
 from urllib.parse import unquote
 
-from modules.tools.http_request_usages import resolve_request
+from modules.tools.http_request_usages import request_structure_errors, resolve_request
 
 
 def baseline_prompt_scope(context: dict) -> str | None:
@@ -11,6 +11,11 @@ def baseline_prompt_scope(context: dict) -> str | None:
     contract = context.get("phase_task_contract", {})
     if contract.get("module") != "web" or contract.get("workstream") != "unauthenticated_baseline":
         return None
+    if context.get("http_execution_kind") == "navigation":
+        return (
+            "Capture GET accessibility of the assigned frozen navigation surfaces and retain durable responses. "
+            "SPA shells establish accessibility only, not application operation success or authorization enforcement."
+        )
     return (
         "Capture the assigned frozen unauthenticated request usages and retain durable response evidence. "
         "Resolve inputs only from scoped sources. Record unavailable inputs and contract conflicts as coverage gaps. "
@@ -20,6 +25,9 @@ def baseline_prompt_scope(context: dict) -> str | None:
 
 def request_contract_diagnostics(usage: dict) -> list[dict]:
     """Identify contradictory declarations without repairing authoritative source data."""
+    errors = request_structure_errors(usage)
+    if errors:
+        return [{"reason": "invalid_request_contract", "field_error": error} for error in errors]
     placeholders = set(re.findall(r"\{([^{}]+)\}", unquote(usage.get("url", ""))))
     declared = {p["name"] for p in usage.get("parameters", []) if p.get("location") == "path"}
     return [
@@ -31,6 +39,8 @@ def request_contract_diagnostics(usage: dict) -> list[dict]:
 def controller_usage_input(attributes: dict) -> tuple[str, list[str]] | None:
     """Return a fully resolved headerless/bodyless request, or require executor resolution."""
     usage = attributes.get("request_usage")
+    if usage is None and attributes.get("http_subject_kind") == "discovery_candidate":
+        raise ValueError("Discovery candidate requires source-backed usage resolution")
     if usage is None:
         if attributes.get("interaction", {}).get("inputs"):
             raise ValueError("Legacy request inputs require source-backed usage resolution")

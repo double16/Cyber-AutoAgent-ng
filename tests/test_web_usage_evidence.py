@@ -122,7 +122,7 @@ def test_controller_receipts_require_assigned_request(monkeypatch, method, accep
     controller.state = SimpleNamespace(patch_task=Mock())
     usage = request_usage("PUT", BASE + "/file?path=x", body=literal("marker"))
     task = SimpleNamespace(
-        task_uid="task",
+        task_uid="task", recovery_context={},
         acceptance=SimpleNamespace(
             basis=SimpleNamespace(
                 kind="snapshot",
@@ -234,6 +234,69 @@ def test_schema_body_requires_matching_encoding_and_valid_shape():
     assert request_bindings(usage, {**request, "body": None}) == {}
 
 
+@pytest.mark.parametrize("encoding,content_type,wire", [
+    ("urlencoded", "application/x-www-form-urlencoded", "owner=alice&tag=&tag=two"),
+    ("multipart", "multipart/form-data; boundary=BOUND", "--BOUND\r\nContent-Disposition: form-data; name=\"owner\"\r\n\r\nalice\r\n--BOUND\r\nContent-Disposition: form-data; name=\"upload\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\nhello\r\n--BOUND--\r\n"),
+])
+def test_structured_bodies_match_required_values_repetition_and_file_metadata(encoding, content_type, wire):
+    fields = [
+        {"name": "owner", "value": literal("alice")},
+        {"name": "tag", "required": False, "repeated": True},
+    ]
+    if encoding == "multipart":
+        fields.append({"name": "upload", "filename": "a.txt", "part_type": "file", "content_type": "text/plain"})
+    usage = request_usage("POST", BASE + "/object", body={
+        "state": "structured", "encoding": encoding, "fields": fields,
+    })
+    request = {"method": "POST", "url": BASE + "/object", "headers": {"Content-Type": content_type}, "body": wire}
+    assert request_bindings(usage, request) == {"body": wire}
+    wrong = wire.replace("alice", "wrong")
+    assert request_bindings(usage, {**request, "body": wrong}) is None
+    assert request_bindings(usage, {**request, "headers": {"Content-Type": "text/plain"}}) is None
+
+
+def test_multipart_rejects_missing_boundary_and_binary_without_bytes():
+    usage = request_usage("POST", BASE + "/upload", body={"state": "structured", "encoding": "multipart",
+        "fields": [{"name": "file", "part_type": "file", "filename": "x.bin"}]})
+    request = {"method": "POST", "url": BASE + "/upload", "headers": {"Content-Type": "multipart/form-data"},
+               "body": b"<binary>"}
+    assert request_bindings(usage, request) is None
+
+
+def test_structured_json_fields_do_not_allow_unrelated_fields_to_substitute():
+    usage = request_usage("POST", BASE + "/object", body={"state": "structured", "encoding": "json",
+        "fields": [{"name": "owner", "value": literal("alice")}]})
+    request = {"method": "POST", "url": BASE + "/object", "headers": {"Content-Type": "application/json"},
+               "body": '{"unrelated":"wrong"}'}
+    assert request_bindings(usage, request) is None
+
+
+def test_controller_receipt_rejects_unrelated_body_fields(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from modules.agents import multi_agent_workflow as workflow
+
+    usage = request_usage("POST", BASE + "/owner", body={"state": "structured", "encoding": "urlencoded",
+        "fields": [{"name": "owner", "value": literal("alice")}]})
+    task = SimpleNamespace(task_uid="task", recovery_context={}, acceptance=SimpleNamespace(basis=SimpleNamespace(
+        kind="snapshot", source_refs=("artifact:inventory.json",), item_ids=("endpoint",), snapshot_hash="hash")))
+    controller = object.__new__(workflow.MultiAgentWorkflowController)
+    controller.runtime = SimpleNamespace(config=SimpleNamespace(module="web"))
+    controller.state = SimpleNamespace(patch_task=Mock())
+    monkeypatch.setattr(workflow, "_load_inventory_manifest", lambda _: ({"items": [
+        {"id": "endpoint", "attributes": {"request_usage": usage}}
+    ]}, "hash"))
+    controller._execution_input = lambda _: {"method": "POST", "url": BASE + "/owner",
+        "headers": {"Content-Type": "application/x-www-form-urlencoded"}, "body": "unrelated=wrong"}
+    controller._execution_output_refs = lambda _: {"artifact:capture.json"}
+    monkeypatch.setattr("modules.operation_plugins.web.usage_evidence.read_capture_document", lambda _: {})
+    candidate = (SimpleNamespace(tool_use_id="tool"), frozenset({"request"}))
+    assert controller._usage_execution_candidates(task, [candidate]) == []
+    gaps = controller.state.patch_task.call_args.kwargs["recovery_context_updates"]["execution_coverage_gaps"]
+    assert gaps["unmatched_requests"][0]["missing_inputs"]
+
+
 def test_ambiguous_queries_unknown_locations_and_remote_schema_stay_gaps():
     assert request_bindings(request_usage("GET", BASE + "/?q=x"), {"method": "GET", "url": BASE + "/?q=x&q=y"}) is None
     usage = request_usage("GET", BASE, parameters=[{"name": "x", "location": "cookie", "value": literal("y")}])
@@ -280,7 +343,7 @@ def test_controller_usage_filter_preserves_provenance_and_legacy_gaps(monkeypatc
     usage = request_usage("PUT", BASE + "/file?path=x", body=literal("marker"))
     attributes = {"request_usage": usage} if mode != "legacy" else {"interaction": {"inputs": [{"name": "path"}]}}
     task = SimpleNamespace(
-        task_uid="task",
+        task_uid="task", recovery_context={},
         acceptance=SimpleNamespace(
             basis=SimpleNamespace(
                 kind="snapshot",
@@ -534,7 +597,7 @@ def test_request_capture_must_belong_to_task_and_invocation(monkeypatch, capture
     controller.runtime = SimpleNamespace(config=SimpleNamespace(module="web"))
     controller.state = SimpleNamespace(patch_task=Mock())
     usage = request_usage("GET", BASE + "/file")
-    task = SimpleNamespace(task_uid="task", auth_context={}, acceptance=SimpleNamespace(basis=SimpleNamespace(
+    task = SimpleNamespace(task_uid="task", auth_context={}, recovery_context={}, acceptance=SimpleNamespace(basis=SimpleNamespace(
         kind="snapshot", source_refs=["artifact:inventory.json"], item_ids=["item"], snapshot_hash="frozen",
     )))
     monkeypatch.setattr(workflow, "_load_inventory_manifest", lambda _: (
@@ -575,3 +638,53 @@ def test_frozen_source_failure_has_controller_diagnostic(monkeypatch, failure):
     sink = {}
     assert controller._usage_execution_candidates(task, [], diagnostic_sink=sink) == []
     assert sink["source_error"] == ("frozen_source_unavailable" if failure == "unreadable" else "frozen_snapshot_mismatch")
+
+
+def test_unknown_encoding_and_ordered_repetition():
+    from modules.operation_plugins.web.usage_evidence import _structured_body_matches
+
+    assert not _structured_body_matches({"encoding": "unknown", "fields": []}, "anything", {})
+    body = {"encoding": "urlencoded", "fields": [{"name": "tag", "value": "a"}, {"name": "tag", "value": "b"}]}
+    headers = {"content-type": "application/x-www-form-urlencoded"}
+    assert _structured_body_matches(body, "tag=a&tag=b", headers)
+    assert not _structured_body_matches(body, "tag=b&tag=a", headers)
+
+
+def test_json_literals_preserve_types():
+    from modules.operation_plugins.web.usage_evidence import _structured_body_matches
+    body = {"encoding": "json", "fields": [{"name": "count", "value": {"state": "literal", "value": 1}}]}
+    headers = {"content-type": "application/json"}
+    assert _structured_body_matches(body, '{"count":1}', headers)
+    assert not _structured_body_matches(body, '{"count":"1"}', headers)
+
+
+@pytest.mark.parametrize("body,valid", [("", True), ("hello", True), (None, False), (12, False)])
+def test_plain_text_schema_validates_wire_string(body, valid):
+    usage = request_usage("POST", BASE + "/text", body={
+        "state": "schema", "media_type": "text/plain", "required": True,
+        "schema": {"type": "string"},
+    })
+    request = {"method": "POST", "url": BASE + "/text", "body": body,
+               "headers": {"Content-Type": "text/plain; charset=utf-8"}}
+    assert (request_bindings(usage, request) is not None) is valid
+    assert request_bindings(usage, {**request, "headers": {"Content-Type": "application/json"}}) is None
+    usage["body"]["schema"]["minLength"] = 6
+    assert request_bindings(usage, request) is None
+
+
+@pytest.mark.parametrize("media,body,headers,expected", [
+    ("application/json", "not-json", {"Content-Type": "application/json"}, "body:json_decode"),
+    ("application/json", "{}", {"Content-Type": "application/json"}, "body:schema_validation"),
+    ("application/json", '"ok"', {"Content-Type": "text/plain"}, "body:content_type"),
+    ("application/xml", "<x/>", {"Content-Type": "application/xml"}, "body:unsupported_encoding"),
+    ("text/plain", "", {"Content-Type": "text/plain"}, "body:schema_validation"),
+    (None, "opaque", {}, "body:unsupported_encoding"),
+])
+def test_schema_mismatch_diagnostics_are_specific_without_values(media, body, headers, expected):
+    from modules.operation_plugins.web.usage_evidence import missing_request_inputs
+
+    usage = request_usage("POST", BASE + "/object", body={"state": "schema", "media_type": media,
+        "schema": {"type": "string", "minLength": 1}})
+    request = {"method": "POST", "url": BASE + "/object", "headers": headers, "body": body}
+    assert request_bindings(usage, request) is None
+    assert missing_request_inputs(usage, request) == [expected]

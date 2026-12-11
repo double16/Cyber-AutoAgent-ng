@@ -155,7 +155,7 @@ def test_private_identifiers_cannot_enter_requests_and_feedback_is_redacted(scri
 def test_evaluator_can_read_only_task_evidence_and_continuation_replays_recommendations(
     scripted_service, tmp_path, monkeypatch
 ):
-    from modules.techniques.feedback import ContributionFeedback
+    from modules.techniques.feedback import ContributionFeedback, IndependentFeedbackReview
     from modules.techniques.integration import recommendation_prompt
 
     state = scripted_service
@@ -170,14 +170,16 @@ def test_evaluator_can_read_only_task_evidence_and_continuation_replays_recommen
     seen_tools = []
 
     def evaluate(role, prompt, schema, tools=None):
-        assert schema is ContributionFeedback
+        assert schema in {ContributionFeedback, IndependentFeedbackReview}
         assert "artifact:evidence.txt" in prompt
         seen_tools.extend(tools)
         return original(role, prompt, schema, tools)
 
     monkeypatch.setattr(state.service, "_json", evaluate)
     evaluate_task_techniques(runtime, task, "Comparison evidence available", [])
-    assert len(seen_tools) == 1
+    assert len(seen_tools) == 4
+    assert seen_tools[0] is not seen_tools[2]
+    assert {tool.tool_spec["name"] for tool in seen_tools} == {"read_artifact", "search_artifact"}
     selected = SimpleNamespace(
         _cyber_technique_context=SimpleNamespace(
             render=lambda: "\n## Technique lookup recommendations\nConsider JWT guidance",

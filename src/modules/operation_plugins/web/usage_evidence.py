@@ -1,6 +1,8 @@
 """Web-owned matching of frozen request usages to actual execution inputs."""
 
+import email
 import json
+import string
 from dataclasses import dataclass, field
 from urllib.parse import parse_qsl, urlsplit
 
@@ -10,6 +12,139 @@ from referencing.exceptions import Unresolvable
 
 from modules.operation_plugins.web.request_usage import request_contract_diagnostics
 from modules.tools.http_request_usages import request_usage
+
+
+def _field_rows(fields):
+    """Normalize declared structured fields without losing repeated names."""
+    if isinstance(fields, dict):
+        return [dict(value, name=name) if isinstance(value, dict) else {"name": name, "value": value}
+                for name, value in fields.items()]
+    if isinstance(fields, list) and all(isinstance(row, dict) for row in fields):
+        return fields
+    return None
+
+
+def _state_value(value):
+    if isinstance(value, dict):
+        state = value.get("state")
+        if state == "literal":
+            return True, value.get("value", "")
+        if state in {None, "symbolic", "dynamic"}:
+            resolved = value.get("resolved_value", value.get("value"))
+            if resolved is not None and not (isinstance(resolved, str) and "__CLIENT_DYNAMIC__" in resolved):
+                return True, resolved
+            return False, None
+        return False, None
+    return (value is not None, value)
+
+
+def _structured_body_matches(body, actual_body, headers):
+    """Match declared URL-encoded or multipart fields against captured wire data."""
+    encoding = str(body.get("encoding", body.get("media_type", ""))).lower()
+    aliases = {"application/x-www-form-urlencoded": "urlencoded", "urlencoded": "urlencoded",
+               "form": "urlencoded", "multipart/form-data": "multipart", "multipart": "multipart",
+               "application/json": "json", "json": "json"}
+    kind = aliases.get(encoding)
+    if kind is None:
+        return False
+    content_type = headers.get("content-type", "")
+    if kind == "json":
+        if headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
+            return False
+        try:
+            decoded = json.loads(actual_body)
+        except (ValueError, TypeError):
+            return False
+        if not isinstance(decoded, dict):
+            return False
+        observed = [(key, value) for key, raw_value in decoded.items()
+                    for value in (raw_value if isinstance(raw_value, list) else [raw_value])]
+    elif kind == "urlencoded":
+        if content_type.split(";", 1)[0].strip().lower() != "application/x-www-form-urlencoded":
+            return False
+        if not isinstance(actual_body, str):
+            return False
+        observed = parse_qsl(actual_body, keep_blank_values=True)
+    else:
+        header = email.message_from_string(f"Content-Type: {content_type}\n\n", policy=email.policy.default)
+        boundary = header.get_boundary()
+        boundary_characters = string.ascii_letters + string.digits + "'()+_,-./:=? "
+        if (header.get_content_type().lower() != "multipart/form-data" or not boundary
+                or len(boundary) > 70 or any(char in boundary for char in "\r\n")
+                or boundary.endswith(" ") or not set(boundary) <= set(boundary_characters)
+                or not isinstance(actual_body, (str, bytes))):
+            return False
+        raw = actual_body.encode() if isinstance(actual_body, str) else actual_body
+        envelope = (f"Content-Type: multipart/form-data; boundary={boundary}\r\nMIME-Version: 1.0\r\n\r\n".encode() + raw)
+        message = email.message_from_bytes(envelope, policy=email.policy.default)
+        if not message.is_multipart() or message.defects:
+            return False
+        observed = []
+        for part in message.iter_parts():
+            disposition = part.get_content_disposition()
+            name = part.get_param("name", header="content-disposition")
+            if disposition != "form-data" or not name or part.defects:
+                return False
+            payload = part.get_payload(decode=True)
+            observed.append({"name": name, "value": payload, "filename": part.get_filename(),
+                             "content_type": part.get_content_type()})
+    declared = _field_rows(body.get("fields"))
+    if declared is None:
+        return False
+    occurrences = {}
+    for declared_field in declared:
+        name = declared_field.get("name")
+        if not isinstance(name, str) or not name or "__CLIENT_DYNAMIC__" in name or "{" in name:
+            return False
+        matches = [row for row in observed if (row[0] if isinstance(row, tuple) else row["name"]) == name]
+        required = declared_field.get("required", True)
+        repeated = declared_field.get("repeated", declared_field.get("multiple", False))
+        if required and not matches:
+            return False
+        count = sum(row.get("name") == name for row in declared)
+        if count > 1:
+            index = occurrences.get(name, 0)
+            occurrences[name] = index + 1
+            if len(matches) > count:
+                return False
+            matches = matches[index:index + 1]
+            if required and not matches:
+                return False
+        elif not repeated and len(matches) > 1:
+            return False
+        if not matches and not required:
+            continue
+        declaration = declared_field.get("value", declared_field.get("content"))
+        expected, expected_value = _state_value(declaration)
+        if isinstance(declaration, dict) and declaration.get("state") == "symbolic" and not expected:
+            for row in matches:
+                value = row[1] if isinstance(row, tuple) else row["value"]
+                if not value or value == b"__CLIENT_DYNAMIC__" or value == "__CLIENT_DYNAMIC__":
+                    return False
+        filename = declared_field.get("filename")
+        part_kind = declared_field.get("part_type")
+        part_type = declared_field.get("content_type", declared_field.get("media_type"))
+        if part_type is None and part_kind != "file":
+            part_type = part_kind
+        if filename is not None and (not matches or any(row.get("filename") != filename for row in matches)):
+            return False
+        if part_kind == "file" and (not matches or any(not row.get("filename") for row in matches)):
+            return False
+        if part_type is not None and (
+            not matches or any(row.get("content_type", "").lower() != str(part_type).lower() for row in matches)
+        ):
+            return False
+        if expected:
+            for row in matches:
+                value = row[1] if isinstance(row, tuple) else row["value"]
+                if isinstance(value, bytes):
+                    value = value.decode(errors="replace")
+                if kind == "json":
+                    if type(value) is not type(expected_value) or value != expected_value:
+                        return False
+                elif str(value) != str(expected_value):
+                    return False
+    return True
 
 
 def normalized_usage(usage: dict, base: str) -> dict:
@@ -47,6 +182,26 @@ def declaration_matches(assigned: dict, declaration: dict, base: str) -> bool:
         return normalized_usage(assigned, base) == normalized_usage(candidate, base)
     except (KeyError, TypeError, ValueError, AttributeError):
         return False
+
+
+def _schema_body_error(body: dict, actual_body, headers: dict) -> str | None:
+    """Validate supported wire encodings without including sensitive values in errors."""
+    media = str(body.get("media_type") or "").lower()
+    if not media or (media != "text/plain" and not media.endswith(("/json", "+json"))):
+        return "body:unsupported_encoding"
+    if headers.get("content-type", "").split(";", 1)[0].strip().lower() != media:
+        return "body:content_type"
+    try:
+        value = actual_body if media == "text/plain" else json.loads(actual_body)
+    except (ValueError, TypeError):
+        return "body:json_decode"
+    schema = body.get("schema", {})
+    schema = schema.get("schema", schema)
+    try:
+        jsonschema.validate(value, schema, registry=Registry())
+    except (jsonschema.ValidationError, jsonschema.SchemaError, Unresolvable, ValueError, TypeError):
+        return "body:schema_validation"
+    return None
 
 
 def request_bindings(usage: dict, request: dict) -> dict | None:
@@ -115,19 +270,21 @@ def request_bindings(usage: dict, request: dict) -> dict | None:
                 return None
         else:
             media = body.get("media_type")
-            if media and headers.get("content-type", "").split(";", 1)[0].strip().lower() != media.lower():
+            content_type = headers.get("content-type", "")
+            structured_encoding = str(body.get("encoding", media or "")).lower()
+            if media and media.lower() not in {"urlencoded", "form", "multipart"} and content_type.split(";", 1)[0].strip().lower() != media.lower():
                 return None
             if body["state"] == "schema":
-                schema = body.get("schema", {})
-                schema = schema.get("schema", schema)
-                # Unsupported encodings remain gaps; do not pretend opaque bytes validate a schema.
-                if not media or not media.endswith(("/json", "+json")):
+                if _schema_body_error(body, actual_body, headers):
                     return None
-                try:
-                    value = json.loads(actual_body)
-                    jsonschema.validate(value, schema, registry=Registry())
-                except (jsonschema.ValidationError, jsonschema.SchemaError, Unresolvable, ValueError, TypeError):
+            elif body.get("fields") is not None or structured_encoding in {
+                "urlencoded", "form", "application/x-www-form-urlencoded", "multipart", "multipart/form-data",
+                "json", "application/json"
+            }:
+                if not _structured_body_matches(body, actual_body, headers):
                     return None
+            elif body["state"] == "structured" or (media and content_type.split(";", 1)[0].strip().lower() != media.lower()):
+                return None
             bindings["body"] = actual_body
         return bindings
     except (KeyError, TypeError, ValueError, AttributeError):
@@ -160,6 +317,20 @@ def missing_request_inputs(usage: dict, request: dict) -> list[str]:
     body = usage.get("body", {})
     if body.get("state", "absent") != "absent" and body.get("required", True) and request.get("body") is None:
         fields.append("body")
+    elif request.get("body") is not None and body.get("state") == "structured":
+        encoding = str(body.get("encoding", body.get("media_type", ""))).lower()
+        supported = {"json", "application/json", "urlencoded", "form", "application/x-www-form-urlencoded",
+                     "multipart", "multipart/form-data"}
+        if encoding not in supported:
+            fields.append("body:unsupported_encoding")
+        elif encoding in {"multipart", "multipart/form-data"} and "boundary=" not in headers.get("content-type", "").lower():
+            fields.append("body:multipart_boundary")
+        elif body.get("fields") is not None:
+            fields.append("body:structured_fields")
+        else:
+            fields.append("body:structured_capture")
+    elif request.get("body") is not None and body.get("state") == "schema":
+        fields.append(_schema_body_error(body, request["body"], headers) or "body:schema_validation")
     return fields or ["input_shape_or_value"]
 
 

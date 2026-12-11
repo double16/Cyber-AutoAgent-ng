@@ -37,9 +37,11 @@ class _HTMLUsages(HTMLParser):
                 if tag == "input" and attrs.get("type") != "file" and "value" in attrs
                 else symbolic(attrs["name"])
             )
-            self.form["inputs"].append(
-                {"name": attrs["name"], "location": "query", "value": value, "required": "required" in attrs}
-            )
+            entry = {"name": attrs["name"], "location": "query", "value": value,
+                     "required": "required" in attrs}
+            if tag == "input" and attrs.get("type", "text").lower() == "file":
+                entry["part_type"] = "file"
+            self.form["inputs"].append(entry)
 
     def handle_endtag(self, tag):
         if tag != "form" or self.form is None:

@@ -242,6 +242,12 @@ class TaskReviewDecisionOutput(StrictStructuredOutput):
 
 
 class WorkflowDecisionOutput(TaskReviewDecisionOutput):
+    @model_validator(mode="after")
+    def validate_repair_instructions(self) -> WorkflowDecisionOutput:
+        if self.repair is not None and self.repair.kind == "none" and self.instructions.strip():
+            raise ValueError("repair.kind=none requires empty instructions; select acceptance or execution repair")
+        return self
+
     comparison_assessment: ComparisonAssessmentOutput | None = None
     finding_recommendation: FindingRecommendationOutput | None = None
 

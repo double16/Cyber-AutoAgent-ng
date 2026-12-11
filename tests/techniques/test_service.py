@@ -569,7 +569,8 @@ def test_feedback_reader_is_created_per_decision(scripted_service, monkeypatch, 
     legacy = [object()]
 
     def evaluate(service, use, context, tools, **kwargs):
-        seen.append(tools)
+        factory = kwargs.get("tools_factory")
+        seen.append(factory() if factory else tools)
         return SimpleNamespace(reason="No demonstrated contribution", score=0)
 
     monkeypatch.setattr("modules.techniques.feedback.evaluate_feedback", evaluate)

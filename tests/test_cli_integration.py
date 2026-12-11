@@ -909,7 +909,7 @@ def test_run_agent_until_terminal_state_honors_sdk_limit_tool_cap_and_callback_s
         current_message="go", initial_prompt="go", budget_cfg=budget, operation_start=0,
         max_duration=None, logger=Mock(), run_policy=cyberautoagent.AgentRunPolicy(max_tool_calls=1),
     )
-    assert capped.reason == "agent_completed_required_tools"
+    assert capped.reason == "tool_limit_exhausted"
 
     stopped_handler = Handler(stop=True)
     stopped = cyberautoagent.run_agent_until_terminal_state(
@@ -2649,8 +2649,9 @@ def test_run_agent_until_terminal_state_policy_stops_at_max_tool_calls(monkeypat
         ),
     )
 
-    assert result.reason == "max_tools"
-    assert result.message == "Stopped after max tools"
+    assert result.reason == "tool_limit_exhausted"
+    assert result.message == "Tool-call limit exhausted before completion"
+    assert result.details == {"tool_calls": 1, "limit": 1}
     assert agent.calls == ["initial"]
 
 

@@ -990,7 +990,10 @@ def run_agent_until_terminal_state(
                 if name not in run_policy.ignored_terminal_tool_names
             )
             if run_policy.max_tool_calls and run_tool_total >= run_policy.max_tool_calls:
-                return AgentRunResult(run_policy.terminal_reason, run_policy.terminal_message)
+                return AgentRunResult(
+                    "tool_limit_exhausted", "Tool-call limit exhausted before completion",
+                    details={"tool_calls": run_tool_total, "limit": run_policy.max_tool_calls},
+                )
 
             if _run_policy_allows_terminal_text(
                 agent_callback_handler,

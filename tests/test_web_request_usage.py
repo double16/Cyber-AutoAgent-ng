@@ -164,3 +164,35 @@ def test_coverage_reuse_maps_unchanged_usages_across_snapshot_revisions(monkeypa
     assert memory._completed_coverage_item_ids([task], "new-hash", 3, "baseline", {"items": [item]}) == {"new"}
     assert memory._completed_coverage_item_ids([task], "new-hash", 3, "other", {"items": [item]}) == set()
     assert memory._completed_coverage_item_ids([task], "new-hash", 3, "baseline") == set()
+
+
+def test_typed_discovery_candidate_cannot_be_replayed():
+    with pytest.raises(ValueError, match="Discovery candidate"):
+        controller_usage_input({"http_subject_kind": "discovery_candidate"})
+    assert controller_usage_input({"http_subject_kind": "navigation"}) is None
+
+
+def test_spa_inventory_preserves_navigation_and_parameter_candidates():
+    from modules.tools.recon_inventory_manifest import attach_client_bundle_evidence
+
+    manifest = {"items": [
+        {"id": "route", "kind": "endpoint", "value": "https://target.test/marketplace"},
+        {"id": "param", "kind": "parameter", "value": "filter"},
+    ]}
+    attach_client_bundle_evidence(manifest, {
+        "target": "https://target.test/", "spa_routes": ["/marketplace"],
+        "analysis_artifact": "artifact:artifacts/bundle.json",
+    })
+    assert len(manifest["items"]) == 2
+    assert manifest["items"][0]["attributes"]["http_subject_kind"] == "navigation"
+    assert manifest["items"][1]["attributes"]["http_subject_kind"] == "discovery_candidate"
+
+
+def test_navigation_baseline_prompt_cannot_claim_application_operation():
+    from modules.operation_plugins.web.request_usage import baseline_prompt_scope
+
+    scope = baseline_prompt_scope({"phase_task_contract": {
+        "module": "web", "workstream": "unauthenticated_baseline",
+    }, "http_execution_kind": "navigation"})
+    assert "GET accessibility" in scope
+    assert "not application operation success" in scope

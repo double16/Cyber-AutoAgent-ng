@@ -250,3 +250,34 @@ async def test_acquisition_retries_keep_identity_and_record_count(monkeypatch, a
     await discovery.mapping_fetch_artifact("https://target.test/app.js", "artifacts/app.js", credential)
     assert sidecars[0]["acquisition_attempts"] == 2
     assert sidecars[0]["discovery_context"]["credential_id"] == credential
+
+
+@pytest.mark.asyncio
+async def test_acquisition_summary_retains_success_despite_failed_alternatives(monkeypatch, acquisition):
+    async def fetch(method, url):
+        if url.endswith("swagger.json"):
+            return {"status": 200, "body": json.dumps({
+                "openapi": "3.0.0", "paths": {"/x": {"get": {}}}
+            })}
+        return {"status": 404, "body": ""}
+
+    monkeypatch.setattr(discovery, "http_request", fetch)
+    result = json.loads(await discovery.api_manifest_inventory(output_file="out.json"))
+    summary = result["acquisition_summary"]
+    assert summary == acquisition["acquisition_summary"]
+    assert summary["contract_count"] == 1
+    assert summary["request_usage_count"] == 1
+    assert summary["failed_candidate_count"] > 0
+    assert summary["contracts"][0]["url"].endswith("swagger.json")
+
+
+@pytest.mark.asyncio
+async def test_acquisition_summary_all_failed(monkeypatch, acquisition):
+    async def fetch(method, url):
+        return {"status": 404, "body": ""}
+
+    monkeypatch.setattr(discovery, "http_request", fetch)
+    result = json.loads(await discovery.api_manifest_inventory(output_file="out.json"))
+    assert result["acquisition_summary"]["contract_count"] == 0
+    assert result["acquisition_summary"]["request_usage_count"] == 0
+    assert result["acquisition_summary"]["contracts"] == []

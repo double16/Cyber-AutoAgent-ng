@@ -81,6 +81,8 @@ class TerminalToolHook(HookProvider):
                     "successful tool calls without publication progress. Return control to the workflow controller "
                     "for the publication-only pass; this checkpoint does not mark the task complete."
                 )
+            elif isinstance(terminal, dict) and terminal.get("reason") == "tool_limit_exhausted":
+                event.cancel_tool = "Tool-call limit exhausted; return control without claiming completion."
             else:
                 event.cancel_tool = "Worker completed; return control to the workflow controller."
 
@@ -110,12 +112,16 @@ class TerminalToolHook(HookProvider):
             satisfied = any(matches) if policy.required_tool_match == "any" else all(matches)
             if satisfied and self.tool_count >= policy.min_tool_calls:
                 reason = policy.terminal_reason
+        if not reason and policy.max_tool_calls and self.tool_count >= policy.max_tool_calls:
+            reason = "tool_limit_exhausted"
         if not reason:
             return False
         state = event.invocation_state.setdefault("request_state", {})
         if isinstance(state, dict):
             state["stop_event_loop"] = True
             state[POLICY_TERMINAL_STATE_KEY] = {"reason": reason}
+            if reason == "tool_limit_exhausted":
+                state[POLICY_TERMINAL_STATE_KEY]["tool_calls"] = self.tool_count
         return True
 
     def _after_tool(self, event: AfterToolCallEvent) -> None:
@@ -133,8 +139,10 @@ class TerminalToolHook(HookProvider):
         try:
             payload: Any = json.loads(_result_text(event.result))
         except (json.JSONDecodeError, TypeError):
+            self._policy_terminal(event, tool_name)
             return
         if not isinstance(payload, dict) or payload.get("complete") is not True:
+            self._policy_terminal(event, tool_name)
             return
         request_state = event.invocation_state.setdefault("request_state", {})
         if isinstance(request_state, dict):

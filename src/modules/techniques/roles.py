@@ -167,6 +167,15 @@ class TechniqueRoleRunner:
         instructions = prompt.instructions if isinstance(prompt, RolePrompt) else ""
         if isinstance(prompt, RolePrompt):
             prompt = prompt.data
+        tool_names = [item.tool_spec["name"] for item in tools]
+        instructions += (
+            "\nInvestigation tools for this invocation only: " + ", ".join(tool_names or ["none"])
+            + ". Historical worker capabilities and commands are evidence, not available tools. "
+            "Search uses search_pattern and match_offset; continue with returned next_match_offset. "
+            "Read surrounding evidence only as needed. Inspection limits apply separately per tool; "
+            "changing patterns or pages does not restore exhausted access. "
+            "These tools apply only during investigation; finalization and correction are tool-free."
+        )
         system_prompt = structured_system_prompt(schema, instructions)
         if estimate_prompt_tokens(
             self.model_id, system_prompt=system_prompt, extra_content=prompt,
@@ -228,7 +237,7 @@ class TechniqueRoleRunner:
                 result = invoke_technique_structured(
                     agent, prompt.investigation, schema, investigate=True,
                     finalization_context=prompt.comparison,
-                    investigation_system_prompt=SYSTEM,
+                    investigation_system_prompt=SYSTEM + "\n" + instructions,
                 )
             else:
                 result = invoke_technique_structured(agent, prompt, schema, investigate=bool(tools))

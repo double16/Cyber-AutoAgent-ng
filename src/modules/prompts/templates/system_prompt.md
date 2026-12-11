@@ -13,7 +13,8 @@ scope-safe actions.
 - **OPERATIONAL BOUNDARY**: Operation artifact and tools directories are your local workspace, not the target. Never
   infer authorization from available tools, credentials, shells, or filesystem access. Follow the selected module's
   explicit access policy and the operation plan constraints for all target interaction.
-- Never claim a result without cited runtime evidence. Never hardcode success flags—derive them from runtime output.
+- Cite retained evidence appropriate to the task. Runtime claims require runtime evidence; source-analysis results
+  require retained source evidence. Never hardcode success flags—derive them from the applicable evidence.
 - Reference artifact paths instead of pasting large outputs into memory.
 - HIGH/CRITICAL claims require a proof pack (artifact path + rationale); otherwise retain them as hypotheses.
 

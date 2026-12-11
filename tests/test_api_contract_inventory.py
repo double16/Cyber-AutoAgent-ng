@@ -235,3 +235,77 @@ def test_yaml_date_examples_remain_json_serializable_strings():
     value = parse_schema_document("example: 2026-12-04\nvalues: [2026-12-04]\n")
     assert value == {"example": "2026-12-04", "values": ["2026-12-04"]}
     json.dumps(value)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("headers", {"accept": "<required>"}),
+    ("parameters", ["q"]),
+    ("body", "unknown"),
+    ("headers", [{"name": "Accept", "location": "header", "value": {"state": "literal"}}]),
+])
+def test_malformed_request_contract_is_actionable(field, value):
+    usage = request_usage("GET", TARGET + "/x")
+    usage[field] = value
+    with pytest.raises(ValueError, match=field):
+        resolve_request(usage)
+
+
+@pytest.mark.parametrize("change,field", [
+    ({"method": None}, "method"),
+    ({"url": " "}, "url"),
+    ({"parameters": {}}, "parameters"),
+    ({"headers": [None]}, "headers[0]"),
+    ({"headers": [{"name": "", "location": "header"}]}, "headers[0].name"),
+    ({"parameters": [{"name": "q", "location": None}]}, "parameters[0].location"),
+    ({"parameters": [{"name": "q", "value": None}]}, "parameters[0].value"),
+    ({"body": {"state": []}}, "body"),
+    ({"body": {"state": {}}}, "body"),
+    ({"body": {"state": "unknown"}}, "body"),
+    ({"body": {"state": "literal"}}, "body.value"),
+    ({"body": {"state": "symbolic", "expression": 7}}, "body.expression"),
+    ({"body": {"state": "schema", "schema": []}}, "body.schema"),
+    ({"body": {"state": "structured", "fields": "invalid"}}, "body.fields"),
+])
+def test_request_contract_shape_errors_are_deterministic(change, field):
+    from modules.tools.http_request_usages import request_structure_errors
+
+    usage = {**request_usage("POST", TARGET), **change}
+    assert any(field in error for error in request_structure_errors(usage))
+    with pytest.raises(ValueError, match="Invalid request contract"):
+        resolve_request(usage)
+
+
+@pytest.mark.parametrize("usage", [None, [], "request"])
+def test_request_contract_requires_object(usage):
+    from modules.tools.http_request_usages import request_structure_errors
+
+    assert request_structure_errors(usage) == ["request_usage must be an object"]
+
+
+@pytest.mark.parametrize("body", [
+    {"state": "schema", "schema": {}, "media_type": "application/json"},
+    {"state": "structured", "encoding": "urlencoded", "fields": []},
+    {"state": "structured", "encoding": "json", "fields": {}},
+    {"state": "symbolic"},
+    {"state": "symbolic", "expression": ""},
+])
+def test_supported_body_declarations_are_valid_but_not_directly_replayable(body):
+    from modules.operation_plugins.web.request_usage import request_contract_diagnostics
+
+    usage = request_usage("POST", TARGET, body=body)
+    assert request_contract_diagnostics(usage) == []
+    with pytest.raises(ValueError, match="body requires resolution"):
+        resolve_request(usage)
+
+
+def test_declaration_only_inputs_remain_unresolved_and_defaults_are_compatible():
+    from modules.tools.http_request_usages import request_structure_errors
+
+    usage = request_usage("GET", TARGET, parameters=[{"name": "q"}])
+    original = json.dumps(usage, sort_keys=True)
+    assert request_structure_errors(usage) == []
+    assert json.dumps(usage, sort_keys=True) == original
+    with pytest.raises(ValueError, match="input requires resolution"):
+        resolve_request(usage)
+    usage["parameters"][0]["value"] = literal("")
+    assert resolve_request(usage) == (TARGET + "?q=", {}, None)

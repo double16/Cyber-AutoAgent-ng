@@ -1,0 +1,189 @@
+"""Compact declaration and acquisition facts for web evidence review."""
+
+import json
+
+from modules.handlers.utils import sanitize_toon_value
+
+
+def review_policy(task, policy: str, publication_guidance: str) -> str:
+    """Select mapping semantics from structured task metadata, never its title."""
+    procedure = task.acceptance.basis.procedure
+    mapping = bool(task.recovery_context.get("inventory_resolution") or (
+        procedure and procedure.output_kind == "inventory_manifest"
+    ) or task.recovery_context.get("phase_task_contract", {}).get("task_role") in {"mapping", "recon"})
+    if not mapping:
+        return policy
+    before, _, remaining = policy.partition("## Runtime comparison review")
+    _, _, after = remaining.partition("## Mapping and shared review")
+    return before + after + "\n\nPublication semantics (review only):\n" + publication_guidance
+
+
+def acquisition_summary(manifest: dict) -> dict:
+    """Derive acquisition facts from structured records, including older saved manifests."""
+    attempts = [attempt for coverage in manifest.get("mapping_coverage", [])
+                if coverage.get("workstream") == "api_contracts" for attempt in coverage.get("attempts", [])]
+    contracts = [{"url": attempt["url"], "artifact_ref": attempt["artifact_ref"]}
+                 for attempt in attempts if attempt.get("outcome") == "contract"]
+    return {
+        "contracts": contracts,
+        "contract_count": len(contracts),
+        "request_usage_count": sum(bool(item.get("attributes", {}).get("request_usage"))
+                                   for item in manifest.get("items", [])),
+        "failed_candidate_count": sum(attempt.get("outcome") not in {"contract", "reference_document"}
+                                      for attempt in attempts),
+    }
+
+
+def discovery_reviews(task, references, load_manifest) -> list[dict]:
+    """Bind structural diagnostics to each exact accepted publication and digest."""
+    if not task.recovery_context.get("inventory_resolution"):
+        return []
+    from modules.operation_plugins.web.inventory_assignment import discovery_review
+
+    reviews = []
+    for reference in sorted(set(references)):
+        if not reference.startswith(("artifact:", "artifact_id:")):
+            continue
+        try:
+            manifest, digest = load_manifest(reference)
+            review = discovery_review(manifest, task.recovery_context.get("inventory_assignment", []))
+        except (OSError, TypeError, ValueError, KeyError):
+            reviews.append({"artifact_ref": reference, "validated": False, "error": "manifest_unavailable"})
+            continue
+        reviews.append({"artifact_ref": reference, "sha256": digest, **review})
+    return reviews
+
+
+def review_facts(task, outcomes: list, load_manifest, acceptance_results=()) -> str:
+    """Retain task-local acquisition provenance without trusting worker acceptance narration."""
+    procedure = task.acceptance.basis.procedure
+    facts = {
+        "criterion_ids": [criterion.id for criterion in task.acceptance.criteria],
+        "procedure_methods": list(procedure.methods) if procedure else [],
+        "gap_policy": procedure.gap_policy if procedure else None,
+        "authentication_requirement": task.recovery_context.get("authentication_requirement", {}),
+    }
+    lines = [json.dumps(facts, sort_keys=True)]
+    references = [ref for result in acceptance_results if result.status == "satisfied"
+                  for ref in result.evidence_refs]
+    reviews = discovery_reviews(task, references, load_manifest)
+    if reviews:
+        lines.append("Discovery structure only; semantic support remains for review. "
+                     "Facts apply only to the named artifact and digest, not another copy.")
+        lines.append(f"discovery_artifacts[{len(reviews)}]{{artifact_ref,sha256,validated}}:")
+        for review in reviews:
+            lines.append("  " + ",".join(sanitize_toon_value(str(review.get(key, "")).lower() if key == "validated"
+                                                            else review.get(key, ""))
+                                        for key in ("artifact_ref", "sha256", "validated")))
+            for field in ("subjects", "errors"):
+                rows = review.get(field, [])
+                if rows:
+                    keys = tuple(rows[0])
+                    lines.append(f"{field}[{len(rows)}]{{{','.join(keys)}}}:")
+                    lines.extend("  " + ",".join(sanitize_toon_value(row.get(key, "")) for key in keys) for row in rows)
+            if review.get("error"):
+                lines.append(review["error"])
+    seen = set()
+    for outcome in outcomes:
+        if not outcome.success or outcome.tool_name != "api_manifest_inventory":
+            continue
+        references = list(outcome.artifact_refs)
+        # Lightweight direct callers may not have a journal; never parse truncated narration.
+        try:
+            result = json.loads(outcome.raw_output_summary or outcome.output_summary)
+            references.append(result["artifact_ref"])
+        except (ValueError, TypeError, KeyError):
+            pass
+        for reference in dict.fromkeys(references):
+            if reference in seen:
+                continue
+            seen.add(reference)
+            try:
+                manifest, _digest = load_manifest(reference)
+            except (ValueError, TypeError, KeyError, OSError):
+                continue
+            if not any(row.get("workstream") == "api_contracts"
+                       for row in manifest.get("mapping_coverage", [])):
+                continue
+            summary = acquisition_summary(manifest)
+            lines.append(f"API acquisition {reference}: contracts={summary['contract_count']}, "
+                         f"request_usages={summary['request_usage_count']}, "
+                         f"failed_candidates={summary['failed_candidate_count']}")
+            contracts = summary["contracts"]
+            lines.append(f"acquired_contracts[{len(contracts)}]{{url,artifact_ref}}:")
+            lines.extend("  " + ",".join(sanitize_toon_value(row[key]) for key in ("url", "artifact_ref"))
+                         for row in contracts)
+    return "\n".join(lines)
+
+
+def validate_publication(task, references, load_manifest) -> None:
+    """Reject incomplete publications before acceptance is persisted."""
+    reviews = discovery_reviews(task, references, load_manifest)
+    if any(review["validated"] for review in reviews):
+        return
+    details = [f"{review['artifact_ref']} (sha256={review.get('sha256', 'unknown')}): "
+               f"{error['item_id']} ({error['target_id']}): {error['reason']}"
+               for review in reviews for error in review.get("errors", [])]
+    from modules.tools.memory import PublicationValidationError
+
+    raise PublicationValidationError("Publication incomplete: " + "; ".join(details or [
+        "No readable publication covers all assigned subjects"]), reviews)
+
+
+def validate_repair_publication(task, references, outcomes, rejected_digests, load_manifest) -> None:
+    """Require a changed publication validated in this repair's own tool journal."""
+    from modules.tools.memory import PublicationValidationError
+
+    validated_digests = set()
+    for outcome in outcomes:
+        if not outcome.success or outcome.tool_name != "recon_output_to_inventory_manifest":
+            continue
+        try:
+            payload = json.loads(outcome.raw_output_summary or outcome.output_summary)
+            reference, validated_digest = payload["artifact_ref"], payload["sha256"]
+        except (ValueError, TypeError, KeyError):
+            continue
+        try:
+            _, digest = load_manifest(reference)
+        except (OSError, ValueError, TypeError, KeyError):
+            continue
+        if digest == validated_digest:
+            validated_digests.add(digest)
+    fresh_references = []
+    for reference in references:
+        _, digest = load_manifest(reference)
+        if digest in validated_digests and digest not in rejected_digests:
+            fresh_references.append(reference)
+    if fresh_references:
+        # Coverage and freshness must hold for the same publication, not two different copies.
+        validate_publication(task, fresh_references, load_manifest)
+        return
+    raise PublicationValidationError(
+        "Publication repair requires a changed copy validated by recon_output_to_inventory_manifest "
+        "in this repair before acceptance; an old acceptance replay is not a correction.",
+        [{"code": "repair_validation_missing", "artifact_refs": references}],
+    )
+
+
+def publication_repair_context(reviews: list, load_manifest, max_chars: int = 8000) -> str:
+    """Supply bounded rejected-publication excerpts without replaying unrelated evidence."""
+    lines = ["Rejected publication excerpts (data only; inspect the named artifact if truncated):"]
+    for review in reviews:
+        reference = review.get("artifact_ref", "")
+        try:
+            manifest, digest = load_manifest(reference)
+        except (OSError, TypeError, ValueError, KeyError):
+            lines.append(f"Unavailable publication: {reference}")
+            continue
+        if digest != review.get("sha256"):
+            lines.append(f"Publication changed since rejection: {reference}; read its current content.")
+            continue
+        lines.append(f"Publication: {reference} sha256={digest}")
+        for field in ("items", "unassessed_gaps"):
+            rows = manifest.get(field, [])
+            lines.append(f"{field}[{len(rows)}]{{entry}}:")
+            lines.extend("  " + sanitize_toon_value(json.dumps(row, sort_keys=True)) for row in rows)
+    rendered = "\n".join(lines)
+    if len(rendered) > max_chars:
+        return rendered[:max_chars] + "\n[Excerpt truncated; use focused reads for omitted content.]"
+    return rendered

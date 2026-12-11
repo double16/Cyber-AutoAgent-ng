@@ -437,7 +437,21 @@ def extract_client_requests(text: str) -> dict:
                     arguments = append.child_by_field_name("arguments").named_children
                     if len(arguments) >= 2:
                         name = resolve(arguments[0])
-                        entries.append({"name": name or _UNKNOWN, "value": input_value(arguments[1])})
+                        entry = {"name": name or _UNKNOWN, "value": input_value(arguments[1])}
+                        if kind == "FormData":
+                            file_type = raw(arguments[1])
+                            source_values = bindings.get(lookup(arguments[1]), [])
+                            file_source = file_type.startswith(("document", "new File", "new Blob")) or (
+                                "files" in file_type.lower() or any(".files" in raw(value).lower()
+                                                                     for value in source_values)
+                            ) or len(arguments) >= 3
+                            if file_source:
+                                entry["part_type"] = "file"
+                                if len(arguments) >= 3:
+                                    filename = resolve(arguments[2])
+                                    if filename is not None:
+                                        entry["filename"] = filename
+                        entries.append(entry)
                 if entries:
                     return {"state": "structured",
                             "encoding": "multipart/form-data" if kind == "FormData" else "urlencoded",
@@ -635,6 +649,8 @@ def attach_request_operations(
         attach_usage(manifest, usage, target=target, target_id=target_id, evidence={
             "kind": "client_source", "source_artifact": payload.get("analysis_artifact"),
             "source_location": operation.get("source_location"), "caller_location": operation.get("caller_location"),
+            "analysis_sha256": operation.get("analysis_sha256", payload.get("analysis_sha256")),
+            "source_excerpt": operation.get("source_excerpt"),
             "discovery_context": payload.get("discovery_context", {"mode": "unknown"}),
         })
     if "extraction" in manifest:

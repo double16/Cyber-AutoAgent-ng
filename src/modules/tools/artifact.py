@@ -39,7 +39,8 @@ _SEARCH_ARTIFACT_INPUT_SCHEMA = {
         "properties": {
             "path": {"type": "string", "description": "Current-operation artifact path or reference"},
             "search_pattern": {"type": "string", "description": "Literal text or regular expression to find"},
-            "search_regex": {"type": "boolean", "default": False},
+            "search_regex": {"type": "boolean", "default": False,
+                             "description": "False searches literal text, including |. Set true for regex alternation."},
             "context_lines": {
                 "type": "integer",
                 "default": 2,
@@ -548,6 +549,8 @@ def _search_artifact(
         "artifact_ref": f"artifact:{os.path.relpath(resolved, root).replace(os.sep, '/')}",
         "mode": "search",
         "regex": regex,
+        "search_pattern": pattern,
+        "search_mode": "regex" if regex else "literal",
         "match_count": len(matching_lines),
         "matches": matches,
         "match_offset": match_offset,
@@ -671,7 +674,7 @@ def create_artifact_searcher(*, max_output_chars: int | None = None) -> Any:
         max_matches: int = 25,
         match_offset: int = 0,
     ) -> str:
-        """Search an entire current-operation artifact and return bounded matching context."""
+        """Search a current-operation artifact; literal by default, search_regex=true enables regex."""
 
         return _search_artifact(
             path,
@@ -723,7 +726,7 @@ def create_bounded_artifact_searcher(
         max_matches: int = 25,
         match_offset: int = 0,
     ) -> str:
-        """Search an entire allowed artifact and return bounded matching context."""
+        """Search an allowed artifact; literal by default, search_regex=true enables regex alternation."""
 
         nonlocal calls
         limit_state.clear()

@@ -413,6 +413,16 @@ def attach_client_bundle_evidence(
     from modules.tools.client_request_extraction import attach_request_operations
 
     attach_request_operations(manifest, payload, target=target, target_id=target_id)
+    # Route declarations are navigation surfaces, not application request contracts.
+    route_urls = {urljoin(payload.get("target", ""), route) for route in payload.get("spa_routes", [])}
+    for item in manifest["items"]:
+        attributes = item.get("attributes", {})
+        if attributes.get("request_usage"):
+            continue
+        if item.get("kind") == "endpoint" and item.get("value") in route_urls:
+            item.setdefault("attributes", {})["http_subject_kind"] = "navigation"
+        elif item.get("kind") == "parameter":
+            item.setdefault("attributes", {})["http_subject_kind"] = "discovery_candidate"
     reference = payload.get("analysis_artifact")
     if not isinstance(reference, str) or not reference.startswith("artifact:"):
         return
@@ -902,6 +912,7 @@ def write_inventory_manifest(path: str, manifest: dict[str, Any]) -> dict[str, A
         "artifact_ref": reference,
         "item_count": len(validated["items"]),
         "validation_status": "valid",
+        "validation_scope": "inventory_schema",
         "sha256": digest,
     }
 
@@ -971,6 +982,13 @@ def _canonicalize_inventory_manifest_source(
         if item_id in item_ids:
             raise ValueError("inventory_manifest source item ids must be unique")
         item_ids.add(item_id)
+        if kind == "endpoint":
+            parsed_value = urlparse(value)
+            if parsed_value.scheme not in {"http", "https"} or not parsed_value.netloc:
+                raise ValueError(
+                    f"inventory_manifest source item {item_id} at $.items[{index}].value "
+                    "requires an absolute HTTP(S) URL"
+                )
         if "attributes" in item and not isinstance(item["attributes"], dict):
             raise ValueError(f"inventory_manifest source item {item_id} attributes must be an object")
         attributes = item.setdefault("attributes", {})
@@ -1068,7 +1086,18 @@ def _read_inventory_source(
     if normalized_format == "ffuf":
         _mark_ffuf_wildcard_records(records)
     if not records:
-        raise ValueError(f"No inventory candidates were parsed from {normalized_format} output")
+        message = f"No inventory candidates were parsed from {normalized_format} output"
+        try:
+            detected_format = _infer_format(text)
+        except ValueError:
+            pass
+        else:
+            if detected_format != normalized_format:
+                message += (
+                    f"; detected source format {detected_format}. "
+                    f'Retry with source_format="{detected_format}" or source_format="auto"'
+                )
+        raise ValueError(message)
     if _canonical_url(bound_target):
         for record in records:
             if str(record.get("url") or "").startswith("/"):
@@ -1212,6 +1241,29 @@ def _merge_inventory_manifests(sources: Iterable[tuple[str, dict[str, Any]]]) ->
     }
 
 
+class InventorySynthesisError(ValueError):
+    """Carry source diagnostics when no usable inventory remains."""
+
+    def __init__(self, rejected_sources: list[dict[str, Any]]):
+        self.rejected_sources = rejected_sources
+        super().__init__("No valid in-scope inventory items from sources: " + json.dumps(rejected_sources))
+
+
+def _validate_consolidation_source(manifest: dict[str, Any]) -> dict[str, Any]:
+    """Apply the canonical loader to a private staging artifact before merging."""
+
+    from modules.tools.memory import _load_inventory_manifest, _operation_output_root, canonical_artifact_reference
+
+    descriptor, path = tempfile.mkstemp(prefix=".inventory-source-", suffix=".json", dir=_operation_output_root())
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+            json.dump(manifest, output)
+        validated, _digest = _load_inventory_manifest(canonical_artifact_reference(path), persist_normalization=False)
+        return validated
+    finally:
+        os.unlink(path)
+
+
 def consolidate_recon_artifacts(
     source_artifacts: Iterable[str],
     output_file: str,
@@ -1237,13 +1289,42 @@ def consolidate_recon_artifacts(
                 target_id=target_id,
                 target=target,
             )
+            # Merge complementary records before the canonical loader deduplicates endpoints.
+            manifest = _validate_consolidation_source(_merge_inventory_manifests([(source_ref, manifest)]))
         except (OSError, TypeError, ValueError) as error:
-            skipped.append({"source_artifact": artifact, "reason": str(error)})
+            from modules.tools.artifact import resolve_operation_artifact_path
+
+            code = "unsupported_recon_source"
+            digest = "unavailable"
+            try:
+                with open(resolve_operation_artifact_path(artifact), "rb") as source:
+                    raw_source = source.read()
+                digest = hashlib.sha256(raw_source).hexdigest()
+                _infer_format(raw_source.decode("utf-8", errors="replace"))
+                code = "rejected_inventory_source"
+            except (OSError, TypeError, ValueError):
+                pass
+            skipped.append({"source_artifact": artifact, "source_sha256": digest,
+                            "reason": str(error), "code": code})
             continue
         processed.append((source_ref, manifest))
         processed_details.append({"source_artifact": source_ref, "source_format": _source_format})
+    if not processed:
+        raise InventorySynthesisError(skipped)
     manifest = _merge_inventory_manifests(processed)
+    manifest["unassessed_gaps"].extend(
+        dict(entry) for entry in skipped if entry["code"] == "rejected_inventory_source"
+    )
     if mapping_coverage is not None:
+        mapping_coverage = json.loads(json.dumps(mapping_coverage))
+        accepted_refs = {reference for reference, _manifest in processed}
+        rejected_refs = {entry["source_artifact"] for entry in skipped}
+        for coverage in mapping_coverage:
+            provider_refs = set(coverage.get("source_artifact_refs", []))
+            if provider_refs & rejected_refs and not provider_refs & accepted_refs:
+                coverage["complete"] = False
+                coverage["rejected_sources"] = [entry for entry in skipped
+                                                if entry["source_artifact"] in provider_refs]
         manifest["mapping_coverage"] = mapping_coverage
         manifest["unassessed_gaps"].extend(
             f"Mapping workstream {coverage['workstream']} is incomplete: "
@@ -1304,7 +1385,10 @@ def recon_output_to_inventory_manifest(
     target_id: str = "target-1",
     target: str = "",
 ) -> str:
-    """Convert supported recon output or validate-copy an inventory manifest into a validated inventory manifest."""
+    """Convert recon output or validate-copy an inventory manifest.
+
+    Validation covers inventory schema only, not assigned task coverage or semantic evidence support.
+    """
 
     source_ref, normalized_format, manifest = _read_inventory_source(
         source_artifact,

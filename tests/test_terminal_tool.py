@@ -78,6 +78,25 @@ def test_terminal_tool_hook_ignores_non_terminal_tool():
     assert event.invocation_state == {}
 
 
+@pytest.mark.parametrize("final_success", [False, True])
+def test_tool_limit_is_enforced_inside_sdk_and_completion_wins_on_last_call(final_success):
+    hook = TerminalToolHook("worker")
+    ready = {"value": False}
+    hook.configure(AgentRunPolicy(max_tool_calls=12, terminal_check=lambda: "accepted" if ready["value"] else None))
+    for index in range(12):
+        ready["value"] = final_success and index == 11
+        event = _event("inspect_or_publish", "retained", status="error" if index == 0 else "success")
+        hook._after_tool(event)
+        if index < 11:
+            assert not event.invocation_state
+    terminal = event.invocation_state["request_state"][POLICY_TERMINAL_STATE_KEY]
+    assert terminal["reason"] == ("accepted" if final_success else "tool_limit_exhausted")
+    queued = SimpleNamespace(invocation_state=event.invocation_state, cancel_tool=False)
+    hook._before_tool(queued)
+    assert queued.cancel_tool
+    assert ("without claiming completion" in queued.cancel_tool) is not final_success
+
+
 def test_task_creator_hook_stops_each_failed_attempt_for_controller_retry():
     hook = TerminalToolHook("task_creator")
     event = _event("create_tasks", "Error", status="error")

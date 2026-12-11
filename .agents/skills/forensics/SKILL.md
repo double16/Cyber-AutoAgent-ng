@@ -147,10 +147,13 @@ Use the SQLite database for structured workflow state when it is available. This
 missing `sqlite3` executable, missing database, corrupted database, or failed query must not fail the forensic
 request. Report the database as unavailable and continue with the operation log and Langfuse playbooks.
 
-SQLite access has a required order: **check availability → run the integrity check → discover the schema → query data**.
-The integrity check is a mandatory gate before any other database command. Run it as a separate, sequential command;
-do not run it in parallel with `.tables`, `.schema`, or `SELECT`. Do not inspect the schema or query rows unless it
-returns exactly `ok`.
+SQLite access has a required order: **check availability → create a consistent snapshot → run the integrity check →
+discover the schema → query data**. Create the snapshot with SQLite's online backup API while the operation may be
+running; do not copy the database file directly. The API reads a consistent database view and includes committed
+WAL changes without modifying the source database. Store the snapshot in a temporary location and use it for every
+subsequent database command. The integrity check is a mandatory gate before schema discovery or queries. Run it as
+a separate, sequential command; do not run it in parallel with `.tables`, `.schema`, or `SELECT`. Do not inspect the
+schema or query rows unless it returns exactly `ok`.
 
 The database is always at `outputs/cyber_autoagent.db`.
 
@@ -170,17 +173,37 @@ fi
 
 Do not install packages or create a replacement database as part of forensic review.
 
-**Step 2: Run the mandatory integrity check**
+**Step 2: Create an online backup snapshot**
 
-Run this before any schema discovery or data query, using a normal writable SQLite connection; do not add
-`-readonly`. Opening the database this way lets SQLite perform any required crash recovery first, such as rolling
-back a hot journal left by an interrupted transaction. The `PRAGMA integrity_check` statement then checks the
-database's structural consistency and reports whether it is `ok`; the pragma itself does not repair arbitrary
-corruption. Keep this command separate and sequential so recovery and the integrity result are established before
-any schema discovery or data query.
+Use Python's standard-library `sqlite3.Connection.backup()` API. Create a private temporary directory for the
+snapshot. Keep it for the duration of the review and remove it afterward. If Python is unavailable or backup creation fails,
+report the database as unavailable and continue with the operation log and Langfuse playbooks. Do not fall back to
+copying the live database file.
 
 ```bash
-if ! integrity=$(sqlite3 outputs/cyber_autoagent.db "PRAGMA integrity_check;"); then
+snapshot_dir=$(mktemp -d "${TMPDIR:-/tmp}/cyber-autoagent-forensics.XXXXXX") || exit 1
+snapshot="$snapshot_dir/snapshot.db"
+if ! python3 -c 'import sqlite3, sys; src = sqlite3.connect(sys.argv[1]); dst = sqlite3.connect(sys.argv[2]); src.backup(dst); dst.close(); src.close()' \
+  outputs/cyber_autoagent.db "$snapshot"; then
+  rm -rf "$snapshot_dir"
+  echo "SKIP: SQLite online backup failed"
+else
+  echo "SQLite snapshot created: $snapshot"
+fi
+```
+
+Use the printed snapshot path below instead of `outputs/cyber_autoagent.db`. Keep the snapshot available until
+all database inspection is complete.
+
+**Step 3: Run the mandatory integrity check on the snapshot**
+
+Run this before any schema discovery or data query, using a normal writable SQLite connection to the snapshot; do
+not add `-readonly`. This permits SQLite recovery on the snapshot without touching the live database. The
+`PRAGMA integrity_check` statement checks structural consistency and reports whether it is `ok`; the pragma itself
+does not repair arbitrary corruption. Keep this command separate and sequential.
+
+```bash
+if ! integrity=$(sqlite3 "$snapshot" "PRAGMA integrity_check;"); then
   echo "SKIP: SQLite integrity check failed"
 elif [ "$integrity" != "ok" ]; then
   echo "SKIP: SQLite database is corrupted: $integrity"
@@ -192,13 +215,13 @@ fi
 If the command fails or returns anything other than exactly `ok`, stop database inspection. Do not retry with another
 connection mode or issue schema/data queries. Report the database lookup failure and continue using other sources.
 
-**Step 3: Discover the schema only after the integrity check passes**
+**Step 4: Discover the schema only after the integrity check passes**
 
 ```bash
 sqlite3 -readonly \
   -cmd ".tables" \
   -cmd ".schema operations" \
-  outputs/cyber_autoagent.db
+  "$snapshot"
 ```
 
 The current workflow schema includes `operations`, `plans`, `tasks`, `task_acceptance_results`,
@@ -208,12 +231,12 @@ The current workflow schema includes `operations`, `plans`, `tasks`, `task_accep
 `credential_rotation_requests`, `authentication_flow_records`, and `credential_task_authorizations`. Schema discovery is
 authoritative if a database has a different migration level.
 
-**Step 4: Query structured operation data**
+**Step 5: Query structured operation data**
 
 Use read-only queries with explicit operation scope. Replace the placeholders with SQL-quoted values:
 
 ```bash
-sqlite3 -readonly -header -column outputs/cyber_autoagent.db \
+sqlite3 -readonly -header -column "$snapshot" \
   "SELECT logical_target, operation_id, created_at
      FROM operations
     ORDER BY created_at DESC
@@ -221,7 +244,7 @@ sqlite3 -readonly -header -column outputs/cyber_autoagent.db \
 ```
 
 ```bash
-sqlite3 -readonly -header -column outputs/cyber_autoagent.db \
+sqlite3 -readonly -header -column "$snapshot" \
   "SELECT p.logical_target, p.operation_id, p.objective, p.current_phase,
           p.total_phases, p.assessment_complete, p.created_at, p.updated_at
      FROM plans AS p
@@ -240,7 +263,7 @@ For acceptance, evidence, findings, preflight, and model-usage details, query on
 discovered schema:
 
 ```bash
-sqlite3 -readonly -header -column outputs/cyber_autoagent.db \
+sqlite3 -readonly -header -column "$snapshot" \
   "SELECT task_uid, criterion_id, status, disposition, summary, evidence_refs, updated_at
      FROM task_acceptance_results
     WHERE logical_target = 'TARGET'
@@ -283,7 +306,7 @@ For credential and authentication provenance, query metadata and lifecycle recor
 `credential_records.payload` column:
 
 ```bash
-sqlite3 -readonly -header -column outputs/cyber_autoagent.db \
+sqlite3 -readonly -header -column "$snapshot" \
   "SELECT credential_id, target, role, operation_id, credential_type, origin, management_policy,
           status, invalid_at, supersedes_credential_id, created_at, updated_at
      FROM credential_records

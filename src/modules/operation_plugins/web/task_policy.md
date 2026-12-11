@@ -15,6 +15,10 @@ operation inputs were wrong. Legitimate denial or resource concealment can suppo
 when the evidence establishes that behavior. Do not record no_vulnerability from generic errors,
 invalid inputs or SPA shells. Successful public requests may remain accessibility observations without
 establishing correct authorization enforcement.
+Before replaying an application request as another account, establish a successful owner request
+with suitable concrete inputs and retain its capture. Success means the intended application behavior,
+not just HTTP 200. Reuse a suitable current-operation owner baseline when available. If it cannot be
+established, retain an inconclusive comparison and the prerequisite gap rather than comparing errors.
 
 Controller captures may await semantic acceptance. Assess the retained request and response evidence before
 requesting new execution. Pending acceptance alone is not an evidence gap. Refresh authentication only for a
@@ -64,6 +68,12 @@ query/header inputs, and body together under attributes.request_usage; endpoint 
 are not executable combinations. Bare API constants are discovery candidates, not parameterless GETs.
 Keep symbolic values and resolve required inputs through scoped prerequisite work before execution.
 Source-defined requests and API contracts establish declarations, not successful server behavior.
+SPA routes remain useful navigation inventory even without an application request_usage. An explicitly
+assigned navigation task may GET its route and record accessibility only. Standalone parameter names
+are discovery context, not independent requests. For request_contract_mapping tasks, inspect scoped
+artifacts and publish a manifest retaining resolved usages and unresolved gaps; do not execute guessed
+requests or test controls. Use extraction_summary in saved bundle analysis for deterministic counts
+and status, then inspect relevant unresolved_requests. Do not calculate counts from partial previews.
 
 When a task authorizes execution of a frozen request_usage, preserve its recorded method, URL,
 headers and body combination. Resolve symbolic inputs to suitable concrete values and retain those bindings with execution evidence.
@@ -93,3 +103,15 @@ commands, reports, or logs. Do not refresh authentication solely because a resou
 
 Comparison evidence must cite actual request/response captures with the selected usage and identities.
 Inventory manifests and API schemas establish contract provenance, not an HTTP comparison.
+
+Discovery resolution must publish a gap for each unresolved assignment using exact identifiers, e.g.
+`{"item_id":"assigned-id","target_id":"target-1","reason":"Required source binding unavailable"}`.
+Do not infer missing bindings or fabricate request usages.
+
+Request declarations and execution readiness are separate. For request_inputs resolution assignments,
+inspect scoped sources and current-operation prerequisite artifacts without target execution. Preserve
+original declarations. Publish concrete usages with source_subject_ids and input_binding_evidence (canonical
+artifact references supporting the bindings), or exact subject/target gaps with evidence-backed reasons.
+Schema examples are candidates, never established credentials or owned resources. Authentication remains
+controller-managed. A validated gap completes resolution; execution and authorization remain unassessed.
+A frozen execution task still requires matching execution proof; documenting a gap does not satisfy it.

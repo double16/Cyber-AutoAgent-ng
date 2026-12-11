@@ -311,7 +311,7 @@ services:
     deploy:
       resources:
         limits:
-          memory: 2G
+          memory: 3G
           cpus: '3.0'
         reservations:
           memory: 2G
@@ -518,7 +518,7 @@ services:
     deploy:
       resources:
         limits:
-          memory: 384M
+          memory: 1024M
           cpus: '0.3'
         reservations:
           memory: 128M

@@ -22,6 +22,11 @@
 
 ## Python Best Practices
 - Use the `uv` tool for python ecosystem, i.e `uv run ...`
+- Use the Python version in `.python-version` for development and validation. Do not override it with an older
+  interpreter to bypass a failure. Reproduce and fix failures on the preferred version, distinguishing application,
+  test, dependency, and environment defects. Explicit interpreter overrides are appropriate for intentional
+  compatibility tests such as the CI matrix, not as workarounds. If older-version support requires compatibility
+  machinery, assess deprecating that support rather than automatically adding shims or downgrading the default.
 - Follow PEP 8 with a 120-character line limit
 - Run `uv run ruff` on new or changed files to validate Python coding standards
 - Use double quotes for Python strings
@@ -74,6 +79,17 @@
 
 ## Design Choices
 - Complexity leans towards deterministic code and away from the LLM where appropriate. Reasoning belongs in the LLM.
+- During development, operation artifacts, generated inventories, plans, tasks, and acceptance records are
+  reproducible outputs, not data that must survive every implementation change. Prefer regenerating them through
+  a fresh operation or an explicitly requested phase reset over adding migrations, backfills, in-place normalization,
+  hash rebasing, or legacy repair paths solely to keep an existing development run usable. Persistence within an
+  operation does not imply compatibility across code revisions. Fix the producer and preserve evidence provenance;
+  do not rewrite historical evidence to make it pass newer validation. Recommend to the user when fresh data or
+  operation reset is beneficial, do not perform it.
+- Database schema evolution may require migrations to preserve application data. Keep schema migrations separate
+  from operation-data compatibility; a schema change does not justify migrating generated task payloads or artifacts.
+  Add operation-data migration or cross-revision compatibility only for an explicit requirement, with its scope and
+  necessity documented.
 - Execution-proof and provenance checks are controller-owned bookkeeping. Do not require an LLM to call a separate
   receipt tool when Python can correlate task-local tool outcomes, frozen subjects, and durable artifacts.
 - Generic controller, memory, and acceptance code must be protocol-, target-, tool-, and model-neutral. Put

@@ -10,6 +10,35 @@ from modules.tools import recon_inventory_manifest as manifest_tool
 from modules.tools.recon_inventory_manifest import recon_output_to_inventory_manifest
 
 
+@pytest.mark.parametrize(
+    ("payload", "detected"),
+    [
+        ({"schema_version": "client_bundle_inventory_v2"}, "client_bundle_inventory"),
+        ({"items": [], "unassessed_gaps": []}, "inventory_manifest"),
+        ({"meta": {"format": "recon_result_v1"}, "endpoints": []}, None),
+        ({"unrecognized": True}, None),
+    ],
+)
+def test_converter_empty_parse_recommends_only_a_different_detected_format(tmp_path, monkeypatch, payload, detected):
+    source = tmp_path / "source.json"
+    source.write_text(json.dumps(payload), encoding="utf-8")
+    output = tmp_path / "inventory.json"
+    monkeypatch.setattr(artifact, "_operation_output_root", lambda: str(tmp_path))
+    monkeypatch.setattr(memory, "_operation_output_root", lambda: str(tmp_path))
+    monkeypatch.setattr(manifest_tool, "resolve_inventory_target", lambda *args: ("https://target.test", "target-1"))
+
+    with pytest.raises(ValueError, match="No inventory candidates") as error:
+        recon_output_to_inventory_manifest(str(source), str(output), source_format="specialized_recon")
+
+    if detected:
+        assert f'detected source format {detected}' in str(error.value)
+        assert f'source_format="{detected}"' in str(error.value)
+        assert 'source_format="auto"' in str(error.value)
+    else:
+        assert str(error.value) == "No inventory candidates were parsed from specialized_recon output"
+    assert not output.exists()
+
+
 @pytest.mark.parametrize("difference", ["endpoint", "location", "target", "unbound", "none"])
 def test_parameter_consolidation_preserves_parent_and_location_identity(difference):
     def parameter(uid, endpoint_id="endpoint-a", location="query", target="target-1"):
@@ -429,6 +458,7 @@ def test_converter_reads_artifact_normalizes_alias_and_writes_valid_manifest(tmp
 
     written = json.loads(output.read_text(encoding="utf-8"))
     assert result["validation_status"] == "valid"
+    assert result["validation_scope"] == "inventory_schema"
     assert result["source_format"] == "ffuf"
     assert result["artifact_ref"] == "artifact:artifacts/inventory.json"
     assert {item["kind"] for item in written["items"]} == {"service", "endpoint", "parameter"}
@@ -493,7 +523,9 @@ def test_consolidation_merges_detected_sources_preserves_provenance_and_skips_un
         "artifact:artifacts/source-manifest.json",
     }
     assert written["unassessed_gaps"] == ["requires authenticated crawl"]
+    assert result["skipped_artifacts"][0]["code"] == "unsupported_recon_source"
     assert result["validation_status"] == "valid"
+    assert result["validation_scope"] == "inventory_schema"
     assert result["skipped_artifacts"][0]["source_artifact"] == "artifact:artifacts/notes.txt"
 
 
@@ -536,6 +568,7 @@ def test_consolidation_merges_case_variant_technologies_with_one_stable_id(tmp_p
     written = json.loads(output.read_text(encoding="utf-8"))
     technologies = [item for item in written["items"] if item["kind"] == "technology"]
     assert result["validation_status"] == "valid"
+    assert result["validation_scope"] == "inventory_schema"
     assert len(technologies) == 1
     assert technologies[0]["id"] == technology_id
     assert technologies[0]["value"] == "jquery"
@@ -602,6 +635,7 @@ def test_consolidation_normalizes_document_target_id_and_technology_inventory(tm
     login = next(item for item in manifest["items"] if item["kind"] == "endpoint" and item["value"].endswith("/login"))
     technology_item = next(item for item in manifest["items"] if item["kind"] == "technology")
     assert result["validation_status"] == "valid"
+    assert result["validation_scope"] == "inventory_schema"
     assert not result["skipped_artifacts"]
     assert all(item["target_id"] == "target-1" for item in manifest["items"])
     assert login["attributes"]["technology"] == {
@@ -643,7 +677,9 @@ def test_consolidation_skips_inventory_fragment_with_a_conflicting_target_id(tmp
     )
 
     assert result["validation_status"] == "valid"
-    assert result["skipped_artifacts"] == [{
+    assert result["validation_scope"] == "inventory_schema"
+    assert [{key: value for key, value in entry.items() if key in {"source_artifact", "reason"}}
+            for entry in result["skipped_artifacts"]] == [{
         "source_artifact": "artifact:artifacts/invalid.json",
         "reason": "inventory_manifest source target_id does not match the resolved synthesis target",
     }]
@@ -1027,3 +1063,74 @@ def test_bundle_implementation_provenance_is_explicit_and_deduplicated(reference
         }
     else:
         assert "attributes" not in manifest["items"][0]
+
+
+@pytest.mark.parametrize("url,valid", [("/api/example", False), ("https://example.test/api/example", True)])
+def test_manifest_source_requires_absolute_endpoint_urls(url, valid):
+    payload = {"schema_version": 1, "items": [{"id": "endpoint", "kind": "endpoint",
+               "target_id": "target-1", "value": url}], "unassessed_gaps": []}
+    if valid:
+        result = manifest_tool._canonicalize_inventory_manifest_source(payload, target_id="target-1")
+        assert result["items"][0]["value"] == url
+    else:
+        with pytest.raises(ValueError, match=r"items\[0\].value.*absolute HTTP"):
+            manifest_tool._canonicalize_inventory_manifest_source(payload, target_id="target-1")
+
+
+@pytest.mark.parametrize("valid_source", [True, False])
+def test_consolidation_isolates_invalid_supplemental_source(tmp_path, monkeypatch, valid_source):
+    import hashlib
+
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    plan = SimpleNamespace(targets=[SimpleNamespace(target_id="target-1", value="https://target.test")])
+    monkeypatch.setattr(artifact, "_operation_output_root", lambda: str(tmp_path))
+    monkeypatch.setattr(memory, "_operation_output_root", lambda: str(tmp_path))
+    monkeypatch.setattr(memory, "_get_active_plan", lambda: plan)
+    payload = {"schema_version": 1, "items": [{"id": "bad", "kind": "endpoint", "target_id": "target-1",
+               "value": "/api/relative"}], "unassessed_gaps": []}
+    bad = artifacts / "bad.json"
+    bad.write_text(json.dumps(payload))
+    refs = ["artifact:artifacts/bad.json"]
+    if valid_source:
+        payload["items"][0].update(id="good", value="https://target.test/api/valid")
+        (artifacts / "good.json").write_text(json.dumps(payload))
+        refs.append("artifact:artifacts/good.json")
+        result = manifest_tool.consolidate_recon_artifacts(refs, "artifacts/merged.json", target="https://target.test")
+        written = json.loads((artifacts / "merged.json").read_text())
+        assert [item["id"] for item in written["items"]] == ["good"]
+        diagnostics = result["skipped_artifacts"]
+        assert written["unassessed_gaps"] == diagnostics
+    else:
+        with pytest.raises(manifest_tool.InventorySynthesisError) as error:
+            manifest_tool.consolidate_recon_artifacts(refs, "artifacts/merged.json", target="https://target.test")
+        diagnostics = error.value.rejected_sources
+        assert not (artifacts / "merged.json").exists()
+    assert diagnostics[0]["source_sha256"] == hashlib.sha256(bad.read_bytes()).hexdigest()
+    assert "$.items[0].value" in diagnostics[0]["reason"]
+    assert not list(tmp_path.glob(".inventory-source-*"))
+
+
+@pytest.mark.parametrize("fallback", [True, False])
+def test_source_validation_merges_evidence_and_reconciles_coverage(tmp_path, monkeypatch, fallback):
+    root = str(tmp_path)
+    (tmp_path / "artifacts").mkdir()
+    monkeypatch.setattr(artifact, "_operation_output_root", lambda: root)
+    monkeypatch.setattr(memory, "_operation_output_root", lambda: root)
+    monkeypatch.setattr(memory, "_get_active_plan", lambda: SimpleNamespace(
+        targets=[SimpleNamespace(target_id="target-1", value="https://target.test")]))
+    rows = [{"id": name, "kind": "endpoint", "target_id": "target-1", "value": "https://target.test/api",
+             "attributes": {"tags": [name]}} for name in ["first", "second"]]
+    (tmp_path / "artifacts/good.json").write_text(json.dumps(
+        {"schema_version": 1, "items": rows, "unassessed_gaps": []}))
+    (tmp_path / "artifacts/bad.json").write_text(json.dumps(
+        {"schema_version": 1, "items": [dict(rows[0], value="/relative")], "unassessed_gaps": []}))
+    refs = ["artifact:artifacts/bad.json"] + (["artifact:artifacts/good.json"] if fallback else [])
+    coverage = [{"workstream": "required", "complete": True, "tasks": [], "source_artifact_refs": refs}]
+    manifest_tool.consolidate_recon_artifacts(
+        ["artifact:artifacts/good.json", "artifact:artifacts/bad.json"], "artifacts/result.json",
+        target="https://target.test", mapping_coverage=coverage)
+    saved = json.loads((tmp_path / "artifacts/result.json").read_text())
+    assert saved["items"][0]["attributes"]["tags"] == ["first", "second"]
+    assert saved["mapping_coverage"][0]["complete"] == fallback
+    assert coverage[0]["complete"] is True
