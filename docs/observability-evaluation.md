@@ -359,3 +359,17 @@ use `workflow.operation.name` so child model and tool operations retain their SD
 Model calls carry their own usage; Phoenix export omits container usage so cumulative
 trace totals count each call once. Langfuse retains its original GenAI usage attributes.
 Missing provider usage remains absent; zero usage is preserved.
+
+Task chain spans read the persisted task outcome when execution exits. `done` maps
+to `OK`; `partial_failure` and `blocked` map to `ERROR`. Other task states leave the
+span status unset. `workflow.task.status` and, when present, `workflow.task.status_reason`
+retain the exact workflow outcome. Escaping exceptions retain normal OpenTelemetry
+error handling; observability lookup failures do not interrupt execution.
+
+Planning spans group the initial creator/critic cycle under `initial_planning` and phase task
+creation under `planning_update`. Persisted plan snapshots emit `plan_update` with the action,
+current phase, phase count, and completion flag; unchanged snapshots do not emit an update.
+Planning succeeds with an OK status; exceptions and task creation failure reasons produce ERROR.
+The `inventory_manifest_scope_filter` diagnostic has ERROR status when entries are rejected
+(and OK when none are rejected). The `generation_failure` diagnostic has ERROR status with
+the exhaustion classification.

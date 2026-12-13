@@ -2003,8 +2003,10 @@ class MultiAgentWorkflowController:
         )
         try:
             tracer = otel_trace.get_tracer(__name__)
-            with tracer.start_as_current_span("inventory_manifest_scope_filter", attributes=attributes):
-                pass
+            with tracer.start_as_current_span("inventory_manifest_scope_filter", attributes=attributes) as span:
+                span.set_status(otel_trace.Status(
+                    otel_trace.StatusCode.ERROR, "Inventory entries outside operation scope were removed"
+                ) if rejected else otel_trace.Status(otel_trace.StatusCode.OK))
         except Exception:
             logger.debug("Failed to emit inventory scope filter trace span", exc_info=True)
         self._emit_workflow_event(
@@ -2166,8 +2168,12 @@ class MultiAgentWorkflowController:
                 trace_attributes["langfuse.trace.name"],
                 context=otel_context.Context(),
                 attributes={**trace_attributes, "openinference.span.kind": "CHAIN"},
-            ):
-                yield trace_attributes
+            ) as span:
+                try:
+                    yield trace_attributes
+                finally:
+                    if span.is_recording():
+                        self._finish_task_trace(span, task.task_uid, interrupted=sys.exc_info()[0] is not None)
         finally:
             if isinstance(runtime_trace_attributes, dict):
                 for key, previous_value in previous_values.items():
@@ -2175,6 +2181,22 @@ class MultiAgentWorkflowController:
                         runtime_trace_attributes.pop(key, None)
                     else:
                         runtime_trace_attributes[key] = previous_value
+
+    def _finish_task_trace(self, span, task_uid: str, *, interrupted: bool = False) -> None:
+        """Use durable task state for observability without affecting execution."""
+        try:
+            task = next((item for item in self.state.list_tasks() if item.task_uid == task_uid), None)
+            if task is None:
+                return
+            span.set_attribute("workflow.task.status", task.status)
+            if task.status_reason:
+                span.set_attribute("workflow.task.status_reason", task.status_reason)
+            if task.status == "done" and not interrupted:
+                span.set_status(otel_trace.StatusCode.OK)
+            elif task.status in {"partial_failure", "blocked"}:
+                span.set_status(otel_trace.Status(otel_trace.StatusCode.ERROR, task.status_reason or task.status))
+        except Exception:
+            logger.debug("Unable to attach persisted task status to trace", exc_info=True)
 
     @contextmanager
     def _taxonomy_annotation_trace_context(
@@ -2249,6 +2271,16 @@ class MultiAgentWorkflowController:
         """Emit a readable plan snapshot after a durable creation or change."""
         if previous_signature is not None and self._plan_signature(plan) == previous_signature:
             return
+
+        with self._planning_trace_context(
+            "plan_update", **{
+                "workflow.plan.action": action,
+                "workflow.plan.current_phase": plan.current_phase,
+                "workflow.plan.total_phases": plan.total_phases,
+                "workflow.plan.assessment_complete": plan.assessment_complete,
+            },
+        ):
+            pass
 
         lines = [
             f"Plan {action}",
@@ -15871,6 +15903,14 @@ Return only the requested JSON decision, with at most three concrete evidence ga
         return f"{system_prompt}\n\n## Module Termination Policy\n{termination_policy}"
 
     def _create_tasks(self, plan: OperationPlan, phase: PlanPhase) -> TaskCreationOutcome:
+        with self._planning_trace_context("planning_update", **{"workflow.phase.id": phase.id}) as span:
+            outcome = self._create_tasks_in_trace(plan, phase)
+            span.set_attribute("workflow.planning.created_count", outcome.created_count)
+            if outcome.failure_reason:
+                span.set_status(otel_trace.Status(otel_trace.StatusCode.ERROR, outcome.failure_reason))
+            return outcome
+
+    def _create_tasks_in_trace(self, plan: OperationPlan, phase: PlanPhase) -> TaskCreationOutcome:
         if phase.dynamic_kind:
             return TaskCreationOutcome(
                 created_count=0,
@@ -18846,7 +18886,29 @@ Original prompt:
             }).instructions,
         )
 
+    @contextmanager
+    def _planning_trace_context(self, name: str, **attributes: Any) -> Iterator[Any]:
+        """Group planning calls and expose their outcome to both trace backends."""
+        trace_attributes = {
+            **(self.runtime.trace_attributes or {}),
+            "openinference.span.kind": "CHAIN",
+            "langfuse.trace.name": name,
+            "session.id": str(self.runtime.operation_id),
+            "workflow.operation.name": name,
+            **attributes,
+        }
+        with otel_trace.get_tracer(__name__).start_as_current_span(
+            name, context=otel_context.Context(), attributes=trace_attributes,
+        ) as span:
+            yield span
+            if span.is_recording() and getattr(span, "status", otel_trace.Status()).status_code == otel_trace.StatusCode.UNSET:
+                span.set_status(otel_trace.StatusCode.OK)
+
     def _create_plan_data(self) -> dict[str, Any]:
+        with self._planning_trace_context("initial_planning"):
+            return self._create_plan_data_in_trace()
+
+    def _create_plan_data_in_trace(self) -> dict[str, Any]:
         system_prompt = self._remove_tool_guide_from_prompt(self.runtime.system_prompt)
         cycle_total = max(1, self.plan_refinement_iterations)
         prior_critic_feedback: list[str] = []

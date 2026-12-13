@@ -26608,3 +26608,162 @@ def test_unchanged_rejected_replay_is_not_repeated(monkeypatch, tmp_path):
     assert len(calls) > 1
     state.record_task_acceptance.assert_called_once()
     assert state.tasks[0].status != "done"
+
+
+@pytest.mark.parametrize("status,expected", [
+    ("done", "OK"), ("partial_failure", "ERROR"), ("blocked", "ERROR"),
+    ("pending", "UNSET"), ("active", "UNSET"), ("superseded", "UNSET"), ("replanned", "UNSET"),
+])
+def test_task_trace_status_uses_durable_outcome(status, expected):
+    from opentelemetry.sdk.trace import TracerProvider
+
+    controller = MultiAgentWorkflowController.__new__(MultiAgentWorkflowController)
+    controller.state = SimpleNamespace(list_tasks=lambda: [SimpleNamespace(
+        task_uid="task", status=status, status_reason="durable reason")])
+    provider = TracerProvider()
+    with provider.get_tracer(__name__).start_as_current_span("task") as span:
+        controller._finish_task_trace(span, "task")
+        assert span.attributes["workflow.task.status"] == status
+        assert span.attributes["workflow.task.status_reason"] == "durable reason"
+        assert span.status.status_code.name == expected
+    provider.shutdown()
+
+
+def test_task_trace_missing_or_unavailable_state_is_best_effort():
+    controller = MultiAgentWorkflowController.__new__(MultiAgentWorkflowController)
+    span = Mock()
+    controller.state = SimpleNamespace(list_tasks=list)
+    controller._finish_task_trace(span, "missing")
+    span.set_status.assert_not_called()
+    controller.state.list_tasks = Mock(side_effect=RuntimeError("unavailable"))
+    controller._finish_task_trace(span, "missing")
+    span.set_attribute.assert_not_called()
+
+
+def test_task_trace_interruption_does_not_mark_span_ok():
+    controller = MultiAgentWorkflowController.__new__(MultiAgentWorkflowController)
+    controller.state = SimpleNamespace(list_tasks=lambda: [SimpleNamespace(
+        task_uid="task", status="done", status_reason=None)])
+    span = Mock()
+    controller._finish_task_trace(span, "task", interrupted=True)
+    span.set_status.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_planning_trace_groups_calls_and_records_outcome(monkeypatch, failure):
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    provider = TracerProvider()
+    exporter = InMemorySpanExporter()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(workflow_mod.otel_trace, "get_tracer", lambda *args: provider.get_tracer("test"))
+    controller = MultiAgentWorkflowController.__new__(MultiAgentWorkflowController)
+    controller.runtime = SimpleNamespace(trace_attributes={"user.id": "user"}, operation_id="operation")
+    controller._create_plan_data_in_trace = Mock(
+        side_effect=ValueError("invalid plan") if failure else None, return_value={"phases": []},
+    )
+    if failure:
+        with pytest.raises(ValueError, match="invalid plan"):
+            controller._create_plan_data()
+    else:
+        assert controller._create_plan_data() == {"phases": []}
+    span = exporter.get_finished_spans()[0]
+    assert span.name == "initial_planning"
+    assert span.attributes["openinference.span.kind"] == "CHAIN"
+    assert span.attributes["user.id"] == "user"
+    assert span.status.status_code.name == ("ERROR" if failure else "OK")
+    provider.shutdown()
+
+
+@pytest.mark.parametrize("reason", ["", "No eligible inventory"])
+def test_planning_update_records_task_creation_outcome(monkeypatch, reason):
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    provider = TracerProvider()
+    exporter = InMemorySpanExporter()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(workflow_mod.otel_trace, "get_tracer", lambda *args: provider.get_tracer("test"))
+    controller = MultiAgentWorkflowController.__new__(MultiAgentWorkflowController)
+    controller.runtime = SimpleNamespace(trace_attributes={}, operation_id="operation")
+    result = workflow_mod.TaskCreationOutcome(created_count=0, attempts=1, failure_reason=reason)
+    controller._create_tasks_in_trace = Mock(return_value=result)
+    assert controller._create_tasks(_plan(), _plan().phases[0]) is result
+    span = exporter.get_finished_spans()[0]
+    assert span.name == "planning_update"
+    assert span.status.status_code.name == ("ERROR" if reason else "OK")
+    assert span.attributes["workflow.planning.created_count"] == 0
+    provider.shutdown()
+
+
+@pytest.mark.parametrize("rejected,expected", [([], "OK"), ([{"reason": "host_mismatch"}], "ERROR")])
+def test_inventory_scope_filter_span_status(monkeypatch, rejected, expected):
+    from opentelemetry.sdk.trace import TracerProvider
+
+    provider = TracerProvider()
+    tracer = provider.get_tracer("test")
+    spans = []
+    original = tracer.start_as_current_span
+
+    @workflow_mod.contextmanager
+    def capture(*args, **kwargs):
+        with original(*args, **kwargs) as span:
+            spans.append(span)
+            yield span
+
+    monkeypatch.setattr(tracer, "start_as_current_span", capture)
+    monkeypatch.setattr(workflow_mod.otel_trace, "get_tracer", lambda *args: tracer)
+    controller = MultiAgentWorkflowController.__new__(MultiAgentWorkflowController)
+    controller._emit_workflow_event = Mock()
+    controller._emit_inventory_scope_filter("artifact:inventory.json", 1, [], rejected)
+    assert spans[0].status.status_code.name == expected
+    provider.shutdown()
+
+
+def test_plan_snapshot_trace_only_for_changed_plan(monkeypatch):
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    provider = TracerProvider()
+    exporter = InMemorySpanExporter()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(workflow_mod.otel_trace, "get_tracer", lambda *args: provider.get_tracer("test"))
+    controller = MultiAgentWorkflowController.__new__(MultiAgentWorkflowController)
+    controller.runtime = SimpleNamespace(trace_attributes={}, operation_id="operation")
+    controller._emit_workflow_event = Mock()
+    plan = _plan()
+    controller._emit_plan_output("updated", plan, controller._plan_signature(plan))
+    assert not exporter.get_finished_spans()
+    controller._emit_plan_output("updated", plan)
+    span = exporter.get_finished_spans()[0]
+    assert span.name == "plan_update"
+    assert span.attributes["workflow.plan.current_phase"] == plan.current_phase
+    assert span.attributes["workflow.plan.action"] == "updated"
+    assert span.status.status_code.name == "OK"
+    provider.shutdown()
+
+
+def test_planning_trace_is_independent_and_parents_model_calls(monkeypatch):
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    provider = TracerProvider()
+    exporter = InMemorySpanExporter()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    tracer = provider.get_tracer("test")
+    monkeypatch.setattr(workflow_mod.otel_trace, "get_tracer", lambda *args: tracer)
+    controller = MultiAgentWorkflowController.__new__(MultiAgentWorkflowController)
+    controller.runtime = SimpleNamespace(trace_attributes={}, operation_id="operation")
+    with tracer.start_as_current_span("operation"):
+        with controller._planning_trace_context("initial_planning") as planning:
+            with tracer.start_as_current_span("model") as model:
+                assert model.parent.span_id == planning.get_span_context().span_id
+    spans = {span.name: span for span in exporter.get_finished_spans()}
+    assert spans["initial_planning"].parent is None
+    assert spans["initial_planning"].context.trace_id != spans["operation"].context.trace_id
+    provider.shutdown()

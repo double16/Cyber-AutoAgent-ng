@@ -1270,8 +1270,10 @@ class AgentEventHandler(PrintingCallbackHandler):
                 "workflow.failure.agent_run_id": failure_record["agent_run_id"],
                 "workflow.failure.generation_id": generation_id,
             },
-        ):
-            pass
+        ) as failure_span:
+            failure_span.set_status(otel_trace.Status(
+                otel_trace.StatusCode.ERROR, f"Generation exhausted tokens: {classification}"
+            ))
         self.emit_ui_event(
             {
                 "type": "model_max_token_exhaustion",

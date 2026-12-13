@@ -2406,3 +2406,22 @@ def test_external_usage_budget_and_persisted_report_rows():
     browser_row = next(row for row in rows if row["model"] == "browser")
     assert browser_row["total_tokens"] == 400
     assert browser_row["cost"] == pytest.approx(0.0005)
+
+
+def test_generation_failure_span_has_error_status(monkeypatch):
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    provider = TracerProvider()
+    exporter = InMemorySpanExporter()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(rb.otel_trace, "get_tracer", lambda *args: provider.get_tracer("test"))
+    make_handler().record_max_token_exhaustion(
+        role="planner", classification="output_truncation", exhaustion_ordinal=1,
+    )
+    span = exporter.get_finished_spans()[0]
+    assert span.name == "generation_failure"
+    assert span.status.status_code.name == "ERROR"
+    assert "output_truncation" in span.status.description
+    provider.shutdown()
