@@ -32,6 +32,8 @@ class AgentRunPolicy:
     max_tool_calls: int = 0
     inspection_tool_names: frozenset[str] = field(default_factory=frozenset)
     max_inspection_calls: int = 0
+    inspection_classifier: Callable[[dict], bool] | None = None
+    stop_after_inspection: bool = False
     actionless_mode: ActionlessMode = "auto"
     ignored_terminal_tool_names: frozenset[str] = field(default_factory=frozenset)
     terminal_reason: str = "agent_completed_required_tools"
@@ -58,6 +60,8 @@ class AgentRunPolicy:
         max_tool_calls: int = 0,
         inspection_tool_names: Iterable[str] = frozenset(),
         max_inspection_calls: int = 0,
+        inspection_classifier: Callable[[dict], bool] | None = None,
+        stop_after_inspection: bool = False,
         actionless_mode: ActionlessMode = "auto",
         ignored_terminal_tool_names: Iterable[str] = frozenset(),
         terminal_reason: str = "agent_completed_required_tools",
@@ -84,6 +88,8 @@ class AgentRunPolicy:
         object.__setattr__(self, "max_tool_calls", max_tool_calls)
         object.__setattr__(self, "inspection_tool_names", frozenset(inspection_tool_names))
         object.__setattr__(self, "max_inspection_calls", max(0, int(max_inspection_calls)))
+        object.__setattr__(self, "inspection_classifier", inspection_classifier)
+        object.__setattr__(self, "stop_after_inspection", stop_after_inspection)
         if actionless_mode not in {"auto", "required_tool", "task_progress"}:
             raise ValueError("actionless_mode must be auto|required_tool|task_progress")
         object.__setattr__(self, "actionless_mode", actionless_mode)

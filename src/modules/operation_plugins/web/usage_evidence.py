@@ -315,7 +315,11 @@ def missing_request_inputs(usage: dict, request: dict) -> list[str]:
                 if str(value) != str(entry["value"]["value"]):
                     fields.append(f"{location}:{name}")
     body = usage.get("body", {})
-    if body.get("state", "absent") != "absent" and body.get("required", True) and request.get("body") is None:
+    if body.get("state", "absent") == "absent" and request.get("body") not in (None, ""):
+        fields.append("body:unexpected")
+    elif body.get("state") == "literal" and request.get("body") != body.get("value"):
+        fields.append("body:literal_value")
+    elif body.get("state", "absent") != "absent" and body.get("required", True) and request.get("body") is None:
         fields.append("body")
     elif request.get("body") is not None and body.get("state") == "structured":
         encoding = str(body.get("encoding", body.get("media_type", ""))).lower()

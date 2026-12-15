@@ -68,9 +68,14 @@ class TerminalToolHook(HookProvider):
     def _before_tool(self, event: BeforeToolCallEvent) -> None:
         """Cancel queued calls after a terminal result in this sequential batch."""
         policy = self.policy
+        if (policy is not None and policy.inspection_classifier
+                and event.tool_use.get("name") not in policy.recovery_allowed_tool_names):
+            event.cancel_tool = "Tool unavailable during publication closure; use the listed closure tools."
+            return
         if (policy is not None and policy.max_inspection_calls
                 and self.inspection_count >= policy.max_inspection_calls
-                and event.tool_use.get("name") in policy.inspection_tool_names):
+                and (policy.inspection_classifier(event.tool_use) if policy.inspection_classifier
+                     else event.tool_use.get("name") in policy.inspection_tool_names)):
             event.cancel_tool = "Inspection limit reached; edit, validate, and record acceptance using retained evidence."
             return
         state = event.invocation_state.get("request_state")
@@ -98,10 +103,19 @@ class TerminalToolHook(HookProvider):
         policy = self.policy
         if policy is None:
             return False
+        if (policy.max_inspection_calls and self.inspection_count >= policy.max_inspection_calls
+                and (policy.inspection_classifier(event.tool_use) if policy.inspection_classifier
+                    else tool_name in policy.inspection_tool_names)):
+            # Canceled inspection attempts must not consume publication closure calls.
+            return False
+        if (policy.inspection_classifier and tool_name not in policy.recovery_allowed_tool_names):
+            return False
         self.called_tools.add(tool_name)
-        if tool_name in policy.inspection_tool_names:
+        if (policy.inspection_classifier(event.tool_use) if policy.inspection_classifier
+                    else tool_name in policy.inspection_tool_names):
             self.inspection_count += 1
-        if tool_name not in policy.ignored_terminal_tool_names:
+        if (tool_name not in policy.ignored_terminal_tool_names
+                and not (policy.inspection_classifier and policy.inspection_classifier(event.tool_use))):
             self.tool_count += 1
         success = _result_success(event.result, event.exception)
         if success:
@@ -122,6 +136,9 @@ class TerminalToolHook(HookProvider):
             satisfied = any(matches) if policy.required_tool_match == "any" else all(matches)
             if satisfied and self.tool_count >= policy.min_tool_calls:
                 reason = policy.terminal_reason
+        if (not reason and policy.stop_after_inspection and policy.max_inspection_calls
+                and self.inspection_count >= policy.max_inspection_calls):
+            reason = "inspection_limit_reached"
         if not reason and policy.max_tool_calls and self.tool_count >= policy.max_tool_calls:
             reason = "tool_limit_exhausted"
         if not reason:

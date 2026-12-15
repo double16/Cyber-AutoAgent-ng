@@ -24,7 +24,8 @@ def test_repair_requires_changed_exact_digest_from_current_validation(scenario):
         result.pop("sha256")
     outcome = SimpleNamespace(success=scenario != "failed",
         tool_name="read_artifact" if scenario == "unrelated_tool" else "recon_output_to_inventory_manifest",
-        raw_output_summary="", output_summary="narration" if scenario == "malformed" else json.dumps(result))
+        artifact_digest=None, raw_output_summary="",
+        output_summary="narration" if scenario == "malformed" else json.dumps(result))
 
     def load(reference):
         if scenario == "unreadable" and reference == "artifact:validated":
@@ -202,7 +203,7 @@ def test_publication_repair_excerpts_are_bounded_and_digest_bound(mode):
         return {"items": [{"id": "subject", "value": "x" * 200}],
                 "unassessed_gaps": []}, "changed" if mode == "changed" else "digest"
 
-    rendered = publication_repair_context([{"artifact_ref": "artifact:rejected", "sha256": "digest"}], load,
+    rendered = publication_repair_context([{"artifact_ref": "artifact:rejected", "sha256": "digest", "subjects": [{"item_id": "subject"}]}], load,
                                         max_chars=100 if mode == "truncated" else 8000)
     if mode == "changed":
         assert "changed since rejection" in rendered
@@ -215,3 +216,54 @@ def test_publication_repair_excerpts_are_bounded_and_digest_bound(mode):
     else:
         assert "items[1]{entry}" in rendered
         assert "subject" in rendered
+
+
+def test_repair_excerpt_selects_assigned_subject_at_end_of_large_manifest():
+    from modules.operation_plugins.web.review_facts import publication_repair_context
+
+    document = {"items": [
+        {"id": f"unrelated-{index}", "value": "x" * 1000} for index in range(750)
+    ] + [{"id": "assigned", "value": "required correction"}],
+        "unassessed_gaps": [{"item_id": "assigned", "reason": "missing input"}]}
+    excerpt = publication_repair_context([
+        {"artifact_ref": "artifact:large", "sha256": "digest", "subjects": [{"item_id": "assigned"}]},
+    ], lambda _: (document, "digest"))
+    assert len(excerpt) < 8000
+    assert "required correction" in excerpt
+    assert "missing input" in excerpt
+    assert "unrelated-" not in excerpt
+
+
+@pytest.mark.parametrize("scenario", ["valid", "failed", "mutated", "unchanged", "unrelated", "incomplete"])
+def test_repair_uses_journal_digest_when_validation_summary_is_truncated(scenario):
+    from modules.handlers.tool_recovery import ToolOutcomeJournal
+    from modules.operation_plugins.web.review_facts import validate_repair_publication
+    from modules.tools.memory import PublicationValidationError
+
+    task = SimpleNamespace(recovery_context={"inventory_resolution": True,
+        "inventory_assignment": [{"item_id": "subject", "target_id": "target-1"}]})
+    reference = "artifact:artifacts/" + "publication_" * 60 + ".json"
+    digest = "a" * 64
+    result = json.dumps({"path": "x" * 600, "artifact_ref": reference, "sha256": digest})
+    outcome = ToolOutcomeJournal().append(
+        tool_use_id="validation", tool_name="read_artifact" if scenario == "unrelated"
+        else "recon_output_to_inventory_manifest", success=scenario != "failed", correctable=False,
+        tool_input={}, output=result,
+    )
+    assert len(outcome.raw_output_summary) == 500
+    with pytest.raises(ValueError):
+        json.loads(outcome.raw_output_summary)
+    assert outcome.artifact_digest == (reference, digest)
+    document = {"items": [], "unassessed_gaps": [] if scenario == "incomplete" else [
+        {"item_id": "subject", "target_id": "target-1", "reason": "Required input unavailable"}]}
+
+    def load(ref):
+        assert ref == reference
+        return document, "b" * 64 if scenario == "mutated" else digest
+
+    rejected = {digest} if scenario == "unchanged" else {"old"}
+    if scenario == "valid":
+        validate_repair_publication(task, [reference], [outcome], rejected, load)
+    else:
+        with pytest.raises(PublicationValidationError):
+            validate_repair_publication(task, [reference], [outcome], rejected, load)

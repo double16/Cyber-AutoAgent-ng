@@ -1,3 +1,14 @@
+## Mapping comparison precedence
+
+For controller-declared mapping assignments, exercise each assigned request and identity independently.
+A successful owner baseline and known access policy are not prerequisites for collecting mapping
+observations. Identical responses, denials and application errors are valid observations when the
+frozen method, inputs and selected identity match. Record similarities, differences and uncertainty;
+do not infer authorization enforcement or no_vulnerability. Missing identity execution, transport
+failures and unsafe unexecuted requests remain explicit gaps and keep mapping partially failed.
+The successful-owner and semantic authorization requirements below apply to authorization verification,
+not mapping. Reuse matching captures; repair a diagnosed request mismatch rather than rereading files.
+
 Target interaction uses authorized external network protocols.
 For assigned mapping tasks, preserve endpoints, concrete routes, and workflows returned by inventory
 tools as inventory evidence. Preserving these outputs does not authorize executing the workflows or
@@ -8,14 +19,15 @@ Declare authentication requirements when proposing tasks: ordinary authenticated
 An empty roles list leaves named roles unrestricted; it does not remove the comparison or request anonymous access.
 Unauthenticated versus authenticated checks require one authenticated account per required role.
 
-Authorization comparison criteria require evidence that the intended application operation was exercised
+Authorization verification criteria require evidence that the intended application operation was exercised
 with its inventory-defined method and required inputs. Matching invalid-input responses or generic errors alone
 are inconclusive; establish suitable parameter values within scope and use a bounded correction when
 operation inputs were wrong. Legitimate denial or resource concealment can support a negative result
 when the evidence establishes that behavior. Do not record no_vulnerability from generic errors,
 invalid inputs or SPA shells. Successful public requests may remain accessibility observations without
 establishing correct authorization enforcement.
-Before replaying an application request as another account, establish a successful owner request
+Before replaying a request as another account during authorization verification, establish a successful
+owner request
 with suitable concrete inputs and retain its capture. Success means the intended application behavior,
 not just HTTP 200. Reuse a suitable current-operation owner baseline when available. If it cannot be
 established, retain an inconclusive comparison and the prerequisite gap rather than comparing errors.

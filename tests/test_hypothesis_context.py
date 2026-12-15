@@ -461,3 +461,17 @@ def test_assembled_generation_and_review_share_authenticated_comparison_meaning(
     assert "unauthenticated execution" in generation
     assert "authenticated identities" in generation
     assert "\nKeep observed facts" in review
+
+
+def test_frozen_mapping_assessments_and_captures_are_readable_hypothesis_sources(producer, tmp_path):
+    mapping = tmp_path / "mapping.json"
+    mapping.write_text('{"authorization":"unassessed","execution_complete":false}')
+    capture = tmp_path / "capture.json"
+    capture.write_text('{"response":{"status_code":403,"body":"denied"}}')
+    task = replace(producer, recovery_context={**producer.recovery_context, "mapping_sources": [{
+        "task_uid": "prior-mapping", "artifact_ref": "artifact:mapping.json",
+        "evidence_refs": ["artifact:capture.json"],
+    }]})
+    sources = context.prerequisite_input_sources(task, {"artifact:inventory.json"})
+    assert {"artifact:mapping.json", "artifact:capture.json"} <= sources
+    assert "artifact:unrelated.json" not in sources

@@ -123,16 +123,18 @@ def publication_case(fake_memory_client, tmp_path, monkeypatch):
     return controller, task, store, plan, manifest, original
 
 
-@pytest.mark.parametrize("reads", [5, 9, 12])
+@pytest.mark.parametrize("reads", [5, 10, 11])
+@pytest.mark.parametrize("submission_mode", ["valid", "corrected", "rejected"])
 @pytest.mark.parametrize("semantic_accepts", [True, False, "execution"])
 def test_sdk_repair_preserves_original_ledger_and_reconciles_replacement(
-    publication_case, reads, semantic_accepts, monkeypatch,
+    publication_case, reads, semantic_accepts, submission_mode, monkeypatch,
 ):
     controller, task, store, plan, manifest, original = publication_case
+    repair_events = []
+    monkeypatch.setattr(controller, "_emit_workflow_event", repair_events.append)
     corrected = json.loads(json.dumps(manifest))
     corrected["items"][0]["attributes"]["interaction"]["operation_provenance"] = "inferred"
     models, policies, prompts = [], [], []
-
     def acceptance(path):
         return ("record_task_acceptance", {"status": "satisfied", "disposition": "observation",
             "summary": "Source-declared contract; no application execution", "evidence_refs": [f"artifact:{path}"]})
@@ -140,14 +142,18 @@ def test_sdk_repair_preserves_original_ledger_and_reconciles_replacement(
     @contextmanager
     def session(role, tools, system):
         repairing = len(models) > 0
+        invalid = json.loads(json.dumps(corrected))
+        invalid["items"][0]["attributes"].pop("request_usage")
+        submissions = []
+        if submission_mode != "valid":
+            submissions.append(("submit_publication_repair", {"items": invalid["items"], "unassessed_gaps": [],
+                                "summary": "Incomplete retained declaration"}))
+        submissions.append(("submit_publication_repair", {
+            "items": (invalid if submission_mode == "rejected" else corrected)["items"], "unassessed_gaps": [],
+            "summary": "Source-declared contract; no application execution"}))
         steps = ([
             ("read_artifact", {"path": "original.json"}) for _ in range(reads)
-        ] + [
-            ("editor", {"path": "corrected.json", "content": json.dumps(corrected)}),
-            ("recon_output_to_inventory_manifest", {"source_artifact": "corrected.json",
-                "output_file": "validated-corrected.json", "source_format": "inventory_manifest"}),
-            acceptance("validated-corrected.json"),
-        ]) if repairing else [
+        ] + submissions) if repairing else [
             ("recon_output_to_inventory_manifest", {"source_artifact": "original.json",
                 "output_file": "validated-original.json", "source_format": "inventory_manifest"}),
             acceptance("validated-original.json"),
@@ -202,27 +208,35 @@ def test_sdk_repair_preserves_original_ledger_and_reconciles_replacement(
     replacement = controller.state.patch_task(replacement.task_uid, status="active")
     controller._run_task(plan, plan.phases[0], replacement)
     current = {item.task_uid: item for item in store.get_tasks("op1")}
-    successful = reads < 12 and semantic_accepts is True
+    successful = semantic_accepts is True and submission_mode != "rejected"
+    submissions = [event for event in repair_events
+                   if event.get("type") == "publication_repair" and event.get("stage") == "submission"]
+    assert submissions[-1]["acceptance_complete"] is (submission_mode != "rejected")
+    assert submissions[-1]["submission_attempts"] == (1 if submission_mode == "valid" else 2)
     assert current[replacement.task_uid].status == ("done" if successful else "partial_failure")
     assert current[task.task_uid].status == ("superseded" if successful else "partial_failure")
     assert len(current) == 2
     assert store.get_acceptance_results("op1", task.task_uid) == parent_ledger
     assert original.read_bytes() == original_bytes
-    assert policies[-1].max_model_turns == policies[-1].max_tool_calls == 12
+    assert policies[-1].max_tool_calls == 2
+    assert policies[-1].max_model_turns == 20
+    assert policies[-1].max_inspection_calls == 10
     assert policies[-1].max_agent_calls == 1
-    assert "store_observation" not in policies[-1].recovery_allowed_tool_names
-    assert models[-1].turns <= 12
-    assert "rejected_publications[1]{artifact_ref,sha256}" in prompts[-1]
+    assert policies[-1].recovery_allowed_tool_names == {
+        "read_artifact", "search_artifact", "get_inventory_item", "submit_publication_repair",
+    }
+    assert models[-1].turns <= 13
+    assert "Assigned repair templates" in prompts[-1]
+    assert "Correct source-only GET provenance" in prompts[-1]
     assert "Rejected publication excerpts" in prompts[-1]
-    assert "items[1]{entry}" in prompts[-1]
-    if reads < 12:
-        child_ledger = store.get_acceptance_results("op1", replacement.task_uid)
-        assert child_ledger[0].evidence_refs != parent_ledger[0].evidence_refs
-        assert bool(current[replacement.task_uid].recovery_context.get("inventory_completion", {}).get(
-            "validated")) is successful
-    else:
-        assert store.get_acceptance_results("op1", replacement.task_uid) == []
+    child_ledger = store.get_acceptance_results("op1", replacement.task_uid)
+    if submission_mode == "rejected":
+        assert child_ledger == []
         assert "tool_limit_exhausted" in current[replacement.task_uid].status_reason
+        return
+    assert child_ledger[0].evidence_refs != parent_ledger[0].evidence_refs
+    assert bool(current[replacement.task_uid].recovery_context.get("inventory_completion", {}).get(
+        "validated")) is successful
 
 
 def test_shared_publication_semantics_survive_assembled_roles_and_prompt_fitting(publication_case):
@@ -253,6 +267,7 @@ def test_shared_publication_semantics_survive_assembled_roles_and_prompt_fitting
         ), role
         if role in {"evaluation", "investigation"}:
             assert "captured successful owner request" not in fitted
+            assert "literal-search miss does not contradict a composed client expression" in fitted
         if role == "repair":
             assert "repeat evidence-producing commands" not in fitted
             assert "Producing corrected local artifacts" in fitted
@@ -286,15 +301,17 @@ def test_rejected_unrecorded_publication_repairs_within_original_task(publicatio
             policies.append(policy)
             if len(policies) > 1:
                 assert store.get_acceptance_results("op1", task.task_uid) == []
-                supplied["editor"](path="corrected.json", content=json.dumps(manifest))
-            invoke("recon_output_to_inventory_manifest", {
-                "source_artifact": "original.json" if len(policies) == 1 else "corrected.json",
-                "output_file": "validated-original.json" if len(policies) == 1 else "validated-corrected.json",
-                "source_format": "inventory_manifest",
-            })
-            invoke("record_task_acceptance", {"status": "satisfied", "disposition": "observation",
-                "summary": "Retained source contract", "evidence_refs": [
-                    "artifact:validated-original.json" if len(policies) == 1 else "artifact:validated-corrected.json"]})
+                invoke("submit_publication_repair", {"items": manifest["items"], "unassessed_gaps": [],
+                    "summary": "Retained source contract"})
+            else:
+                invoke("recon_output_to_inventory_manifest", {
+                    "source_artifact": "original.json",
+                    "output_file": "validated-original.json",
+                    "source_format": "inventory_manifest",
+                })
+                invoke("record_task_acceptance", {"status": "satisfied", "disposition": "observation",
+                    "summary": "Retained source contract", "evidence_refs": [
+                        "artifact:validated-original.json"]})
             return workflow.TaskExecutorCycleResult(text="Source-backed publication", outcomes=journal.entries())
 
         run.live_outcomes = journal.entries
@@ -308,9 +325,9 @@ def test_rejected_unrecorded_publication_repairs_within_original_task(publicatio
     assert store.get_tasks("op1")[0].status == "done"
     assert len(policies) == 2
     assert policies[1].terminal_reason == "task_publication_repair_done"
-    assert policies[1].max_tool_calls == 12
+    assert policies[1].max_tool_calls == 2
     assert original.read_bytes() == original_bytes
-    assert "validated-corrected" in store.get_acceptance_results("op1", task.task_uid)[0].evidence_refs[0]
+    assert "publication_repair_" in store.get_acceptance_results("op1", task.task_uid)[0].evidence_refs[0]
 
 
 @pytest.mark.parametrize("resolved", [False, True])

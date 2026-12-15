@@ -4038,7 +4038,8 @@ class MultiAgentWorkflowController:
         try:
             opener = build_opener(_ScopedBaselineRedirectHandler(service))
             with opener.open(request, timeout=15) as response:  # nosec B310 - redirects remain in the validated service
-                body = response.read(262_144).decode("utf-8", errors="replace")
+                raw_body = response.read(262_145)
+                body = raw_body[:262_144].decode("utf-8", errors="replace")
                 return {
                     "outcome": "response",
                     "url": url,
@@ -4046,15 +4047,18 @@ class MultiAgentWorkflowController:
                     "status": int(response.status),
                     "headers": dict(response.headers.items()),
                     "body": body,
+                    "body_complete": len(raw_body) <= 262_144,
                 }
         except HTTPError as error:
+            raw_body = error.read(262_145)
             return {
                 "outcome": "response",
                 "url": url,
                 "method": method,
                 "status": int(error.code),
                 "headers": dict(error.headers.items()) if error.headers else {},
-                "body": error.read(262_144).decode("utf-8", errors="replace"),
+                "body": raw_body[:262_144].decode("utf-8", errors="replace"),
+                "body_complete": len(raw_body) <= 262_144,
             }
         except (OSError, URLError, ValueError) as error:
             return {
@@ -4558,7 +4562,7 @@ class MultiAgentWorkflowController:
                             "url": url,
                             "status": response["status_code"],
                             "headers": response.get("headers", {}),
-                            "body": str(response.get("body") or "")[:262_144],
+                            "body": str(response.get("body") or ""),
                         })
                     except (KeyError, TypeError, ValueError) as error:
                         coverage_gaps.append(
@@ -4595,6 +4599,9 @@ class MultiAgentWorkflowController:
         task = self._record_controller_request_receipts(
             task, manifest, json.loads(output_path.read_text()), evidence_ref,
         )
+        mapping_assessment = self._retain_mapping_assessment(
+            task, [], controller_captures=json.loads(output_path.read_text()), controller_reference=evidence_ref,
+        )
         if self._requires_comparison_assessment(phase, task):
             self.state.patch_task(task.task_uid, recovery_context_updates={
                 "controller_comparison_capture": {
@@ -4610,7 +4617,7 @@ class MultiAgentWorkflowController:
             "completion_review": {"mode": "capture_only", "reason": "No comparison conclusion required",
                                   "operation_id": self.runtime.operation_id},
         })
-        if not responses or coverage_gaps:
+        if not responses or coverage_gaps or (mapping_assessment and not mapping_assessment["execution_complete"]):
             summary = "Controller authenticated coverage was incomplete: " + "; ".join(coverage_gaps)
             updated = self.state.mark_task(task, "partial_failure", summary)
             self._emit_task_done(updated)
@@ -4747,8 +4754,11 @@ class MultiAgentWorkflowController:
         task = self._record_controller_request_receipts(
             task, manifest, json.loads(output_path.read_text()), evidence_ref,
         )
-        if not responses:
-            summary = "Controller baseline produced no HTTP responses: " + "; ".join(coverage_gaps)
+        mapping_assessment = self._retain_mapping_assessment(
+            task, [], controller_captures=json.loads(output_path.read_text()), controller_reference=evidence_ref,
+        )
+        if not responses or coverage_gaps or (mapping_assessment and not mapping_assessment["execution_complete"]):
+            summary = "Controller baseline produced incomplete coverage: " + "; ".join(coverage_gaps)
             updated = self.state.mark_task(task, "partial_failure", summary)
             self._emit_task_done(updated)
             return True
@@ -5588,7 +5598,7 @@ class MultiAgentWorkflowController:
             return
         inventory_feedback = self._task_inventory_route_feedback(plan, task)
         if inventory_feedback:
-            reason = "Task endpoint is absent from its validated inventory snapshot: " + "; ".join(inventory_feedback)
+            reason = "Task structured inventory assignment is invalid: " + "; ".join(inventory_feedback)
             updated_task = self.state.mark_task(task, "partial_failure", reason)
             self._emit_task_done(updated_task)
             return
@@ -5673,6 +5683,7 @@ class MultiAgentWorkflowController:
         publication_repair_attempted = bool(publication_repair_context)
         publication_rejected_digests = set(publication_repair_context.get("rejected_digests", []))
         publication_repair_diagnostics: list[dict[str, Any]] = []
+        publication_submission = None
 
         def validate_worker_publication(current_task: Task, references: list[str]) -> None:
             nonlocal publication_repair_required
@@ -5685,6 +5696,8 @@ class MultiAgentWorkflowController:
                     validate_repair_publication(
                         current_task, references, [*tool_outcomes, *live], publication_rejected_digests,
                         _load_inventory_manifest,
+                        validated_artifacts=(publication_submission.validated_artifacts
+                                             if publication_submission is not None else None),
                     )
             except PublicationValidationError as error:
                 publication_rejected_digests.update(
@@ -5696,6 +5709,8 @@ class MultiAgentWorkflowController:
             publication_repair_required = False
 
         def reconcile_worker_acceptance(current_task: Task, payload: dict[str, Any]) -> dict[str, Any]:
+            if self._is_mapping_assignment(current_task) and payload.get("disposition") == "no_vulnerability":
+                raise ValueError("Mapping acceptance requires observation; authorization remains unassessed")
             live = active_live_outcomes_reader() if active_live_outcomes_reader is not None else []
             return self._registration_acceptance_payload(current_task, [*tool_outcomes, *live]) or payload
 
@@ -5712,6 +5727,8 @@ class MultiAgentWorkflowController:
                 validate_publication(task, references, _load_inventory_manifest)
                 validate_repair_publication(
                     task, references, [*tool_outcomes, *live], publication_rejected_digests, _load_inventory_manifest,
+                    validated_artifacts=(publication_submission.validated_artifacts
+                                         if publication_submission is not None else None),
                 )
             except (OSError, ValueError, TypeError):
                 return None
@@ -5749,7 +5766,7 @@ class MultiAgentWorkflowController:
                     **({"publication_validator": validate_worker_publication}
                        if task.recovery_context.get("inventory_resolution") else {}),
                     **({"acceptance_reconciler": reconcile_worker_acceptance}
-                       if self._is_credential_provisioning_task(task) else {}),
+                       if self._is_credential_provisioning_task(task) or self._is_mapping_assignment(task) else {}),
                 )
                 tools.append(acceptance_tool)
         execution_prompt = str(prompt_spec.get("prompt") or task.objective)
@@ -6034,10 +6051,6 @@ class MultiAgentWorkflowController:
             terminal_message="Evaluator-requested terminal synthesis repair completed",
             recovery_objective=task.objective,
             recovery_next_action=(
-                "Read the rejected publication, edit a corrected copy, validate it with "
-                "recon_output_to_inventory_manifest, then submit record_task_acceptance. "
-                "Use retained evidence only and use only listed tools."
-                if task.recovery_context.get("inventory_resolution") else
                 "Use retained evidence to produce the missing task-specific terminal content. Store an "
                 "observation or knowledge record only if required, then optionally retry acceptance. "
                 "Do not perform new discovery or testing."
@@ -6047,33 +6060,28 @@ class MultiAgentWorkflowController:
                 "store_observation",
                 "store_knowledge",
                 "record_task_acceptance",
-                *({"editor", "file_editor", "search_artifact", "get_inventory_item",
-                   "recon_output_to_inventory_manifest"}
-                  if task.recovery_context.get("inventory_resolution") else set()),
             },
         )
         publication_recovery_policy = replace(
             evaluator_synthesis_recovery_policy,
-            min_tool_calls=1,
-            required_tool_names={"recon_output_to_inventory_manifest", "record_task_acceptance"},
-            terminal_after_required_tools=True,
-            require_successful_required_tools=True,
-            allow_text_final_after_tools=False,
-            max_agent_calls=1,
-            max_model_turns=12,
-            max_tool_calls=12,
-            max_inspection_calls=8,
+            min_tool_calls=1, required_tool_names={"submit_publication_repair"},
+            terminal_after_required_tools=True, require_successful_required_tools=True,
+            allow_text_final_after_tools=False, max_agent_calls=1, max_model_turns=20,
+            max_tool_calls=2, max_inspection_calls=10, stop_after_inspection=False,
             inspection_tool_names={"read_artifact", "search_artifact", "get_inventory_item"},
+            inspection_classifier=lambda call: call.get("name") in {
+                "read_artifact", "search_artifact", "get_inventory_item",
+            },
             terminal_reason="task_publication_repair_done",
             terminal_message="Changed publication validated and acceptance recorded",
             terminal_check=publication_repair_terminal,
+            recovery_next_action=(
+                "Use retained evidence and diagnostics to submit corrected assigned items or justified gaps "
+                "with submit_publication_repair. Python writes, validates and records acceptance. "
+                "Do not call editor, the converter, or record_task_acceptance during repair."
+            ),
             recovery_allowed_tool_names={
-                "read_artifact", "search_artifact", "get_inventory_item", "editor", "file_editor",
-                "recon_output_to_inventory_manifest", "record_task_acceptance",
-                *({"store_observation"} if any(
-                    requirement.kind == "observation" for criterion in task.acceptance.criteria
-                    for requirement in criterion.evidence_requirements
-                ) else set()),
+                "read_artifact", "search_artifact", "get_inventory_item", "submit_publication_repair",
             },
         )
         missing_acceptance_recovery_policy = AgentRunPolicy(
@@ -6381,7 +6389,8 @@ class MultiAgentWorkflowController:
                     from modules.techniques.delivery import execution_guidance_prompt
                     from modules.techniques.integration import recommendation_prompt
 
-                    if policy not in (evaluator_synthesis_recovery_policy, publication_recovery_policy):
+                    if (policy not in (evaluator_synthesis_recovery_policy, publication_recovery_policy)
+                            and (policy is None or policy.terminal_reason != "task_publication_repair_done")):
                         prompt = recommendation_prompt(prompt, tool_override or tools)
                         prompt = execution_guidance_prompt(
                             self.runtime, task, prompt, system_prompt, tool_override or tools,
@@ -6569,7 +6578,9 @@ class MultiAgentWorkflowController:
                     if missing_acceptance_recovery_active
                     else task_policy
                 )
-                if publication_repair_required:
+                if publication_repair_required or (
+                    evaluator_synthesis_repair_active and task.recovery_context.get("inventory_resolution")
+                ):
                     current_policy = publication_recovery_policy
                     publication_repair_attempted = True
                     publication_repair_required = False
@@ -6668,20 +6679,23 @@ class MultiAgentWorkflowController:
                 cycle_tools = tools if closure_tools is None else closure_tools
                 publication_repair_cycle = current_policy is publication_recovery_policy
                 if publication_repair_cycle:
-                    names = self._tool_names(cycle_tools)
-                    missing = sorted({"read_artifact", "recon_output_to_inventory_manifest", "record_task_acceptance"} - names)
-                    if not names.intersection({"editor", "file_editor"}):
-                        missing.append("artifact_editor")
+                    from modules.operation_plugins.web.publication_repair import PublicationRepair
+
+                    if acceptance_tool is None:
+                        decision = WorkflowDecision(status="partial_failure", reason="No acceptance provider for repair")
+                        break
+                    if publication_submission is None:
+                        publication_submission = PublicationRepair(
+                            task, acceptance_tool, _load_inventory_manifest, publication_rejected_digests,
+                        )
+                    cycle_tools = [item for item in cycle_tools if get_tool_name(item) in {
+                        "read_artifact", "search_artifact", "get_inventory_item",
+                    }] + [publication_submission.build_tool()]
                     self._emit_workflow_event({
                         "type": "publication_repair", "task_uid": task.task_uid,
-                        "allowed_tool_names": sorted(names), "diagnostics": publication_repair_diagnostics,
-                        "missing_capabilities": missing,
+                        "allowed_tool_names": sorted(self._tool_names(cycle_tools)),
+                        "diagnostics": publication_repair_diagnostics, "missing_capabilities": [],
                     })
-                    if missing:
-                        decision = WorkflowDecision(status="partial_failure", reason=(
-                            "Publication repair has no supplied provider for: " + ", ".join(missing)
-                        ))
-                        break
 
                 if execution_prerequisite_recovery_active:
                     missing = self._missing_recovery_capabilities(task, cycle_tools)
@@ -6763,26 +6777,26 @@ class MultiAgentWorkflowController:
                         task.task_uid, cycle, hypothesis_production["mode"],
                         hypothesis_production["missing_subject_ids"],
                     )
-                if publication_repair_cycle and not publication_repair_context:
-                    from modules.operation_plugins.web.review_facts import publication_repair_context as repair_excerpt
-
+                if publication_repair_cycle:
                     cycle_prompt_base = (
                         task.objective + "\n" + publication_recovery_policy.recovery_next_action
-                        + "\nRetained evidence: " + json.dumps(sorted(self._durable_references_from_outcomes(tool_outcomes)))
+                        + "\nApply these semantic corrections through the listed submission tool; "
+                        "the current tool contract controls execution:\n"
+                        + str(publication_repair_context.get("instructions") or evaluator_instructions or "")
+                        + "\nLimit: 10 targeted inspection calls, two submissions, 20 model turns. "
+                        "After inspection is exhausted, submit from retained evidence. "
+                        "A failed first submission leaves one correction opportunity.\n"
+                        + publication_submission.template()
+                        + "\nRetained artifact references:\n" + "\n".join(sorted(
+                            self._durable_references_from_outcomes(tool_outcomes),
+                        ))
                         + "\nPublication diagnostics: " + json.dumps(publication_repair_diagnostics)
-                        + "\n" + repair_excerpt(publication_repair_diagnostics, _load_inventory_manifest)
                     )
-                if publication_repair_cycle:
-                    from uuid import uuid4
+                    from modules.operation_plugins.web.review_facts import publication_repair_context as repair_excerpt
 
-                    repair_output = f"artifact:artifacts/publication_repair_{uuid4().hex}.json"
-                    cycle_prompt_base += (
-                        "\nCurrent repair tools: " + ", ".join(sorted(self._tool_names(cycle_tools)))
-                        + "\nWrite the corrected publication to this unused output: " + repair_output
-                        + "\nLimit: 12 total tool calls, at most 8 inspection calls. "
-                        "Use retained excerpts first; leave calls for editing, validation and acceptance. "
-                        "For an unresolved gap, retain the assigned item in non-empty items and add "
-                        "unassessed_gaps with exact item_id, target_id and a non-empty reason."
+                    cycle_prompt_base += "\n" + repair_excerpt(
+                        publication_repair_diagnostics or publication_repair_context.get("rejected_publications", []),
+                        _load_inventory_manifest,
                     )
                 cycle_prompt = (
                     cycle_prompt_base.rstrip()
@@ -6793,8 +6807,10 @@ class MultiAgentWorkflowController:
                         cycle_shell_commands,
                         plan=plan,
                         execution_state=execution_state,
-                        task_policy=self._task_policy_guidance(task, closure_only=synthesis_repair_cycle),
-                        closure_only=synthesis_repair_cycle,
+                        task_policy=self._task_policy_guidance(
+                            task, closure_only=synthesis_repair_cycle or publication_repair_cycle,
+                        ),
+                        closure_only=synthesis_repair_cycle or publication_repair_cycle,
                     )
                     + "\n\n"
                     + ("" if closure_tools is not None else self._tool_selection_policy())
@@ -6807,6 +6823,17 @@ class MultiAgentWorkflowController:
                 )
                 cycle_result = self._executor_cycle_result(worker_result)
                 tool_outcomes.extend(cycle_result.outcomes)
+                if publication_repair_cycle:
+                    self._emit_workflow_event({
+                        "type": "publication_repair", "stage": "submission", "task_uid": task.task_uid,
+                        "termination_reason": cycle_result.reason,
+                        "submission_attempts": publication_submission.attempts,
+                        "schema_valid": publication_submission.schema_valid,
+                        "coverage_valid": publication_submission.coverage_valid,
+                        "acceptance_recorded": publication_submission.acceptance_recorded,
+                        "acceptance_complete": publication_repair_terminal() is not None,
+                        "semantic_review": "pending",
+                    })
                 if publication_repair_cycle and publication_repair_terminal() is None:
                     repair_stop_reason = cycle_result.reason or (
                         "max_tokens_exhausted" if cycle_result.max_tokens_exhausted else "missing_acceptance"
@@ -8550,7 +8577,8 @@ class MultiAgentWorkflowController:
         keys = (
             "hypothesis_ids", "hypothesis_assignments", "hypothesis_assignment_key",
             "hypothesis_source_task_uids", "hypothesis_source_artifact_refs", "hypothesis_index",
-            "authentication_requirement", "coverage_family", "phase_task_contract",
+            "authentication_requirement", "coverage_family", "phase_task_contract", "mapping_sources",
+            "supplemental_inventory", "inventory_resolution", "inventory_assignment", "inventory_assignment_source",
         )
         return {key: deepcopy(task.recovery_context[key]) for key in keys if key in task.recovery_context}
 
@@ -8932,13 +8960,11 @@ Durable evidence ledger:
             f"{criterion.id}: {criterion.description}" for criterion in task.acceptance.criteria
         )
         if source == "evaluator" and task.recovery_context.get("inventory_resolution"):
-            required_tools = {*(required_tools or set()), "recon_output_to_inventory_manifest", "record_task_acceptance"}
+            required_tools = {"submit_publication_repair"}
             evaluator_instructions += (
-                "\nUse the rejected-publication excerpt first; read omitted content only when needed. Use editor or file_editor "
-                "to write a corrected operation-local copy, preserving the original. Validate the new copy "
-                "with recon_output_to_inventory_manifest, then call record_task_acceptance with its returned "
-                "artifact reference. Reuse requires current validation, regardless of the filename. "
-                "Do not search for tools already supplied. After an unavailable-tool error, use a listed tool."
+                "\nUse rejected-publication excerpts and targeted reads. Submit corrected assigned items "
+                "or justified gaps with submit_publication_repair. Python writes, validates and records "
+                "observation acceptance; no editor, converter or manual acceptance call is needed."
             )
             rejected = task.recovery_context.get("publication_repair", {}).get("rejected_publications", [])
             if rejected:
@@ -9051,6 +9077,7 @@ output and replay it itself after this turn. Do not call or attempt to describe 
     ) -> str:
         """Build one provenance-only repair turn without exposing controller-owned acceptance replay."""
 
+        task = next((current for current in self.state.list_tasks() if current.task_uid == task.task_uid), task)
         procedure = task.acceptance.basis.procedure
         methods = ", ".join(procedure.methods) if procedure is not None else "the frozen method"
         evidence_ledger = (
@@ -9087,7 +9114,11 @@ Repair only this assigned workstream; phase instructions do not add authenticati
 Missing request inputs and identities: see the per-requirement execution_bindings below.
 Resolve symbolic inputs from frozen sources or scoped evidence; never invent bindings.
 Issue a corrected request when the frozen inputs can be resolved. Artifact searches alone do not
-repair request execution. If source declarations conflict, preserve both declarations and record
+repair request execution. For body:unexpected, omit the body argument entirely; an absent body is not
+an empty JSON object. For body:literal_value, preserve the frozen literal body.
+Reuse matching captures for completed identities and exercise only missing identities with the corrected
+request. A denial by the first identity does not prevent mapping the other assigned identities.
+If source declarations conflict, preserve both declarations and record
 the contract inconsistency; do not move parameters between locations or guess a request format.
 If prerequisites remain unavailable, retain an evidence-backed coverage gap and leave execution unresolved.
 missing_request_execution for anonymous means no qualifying anonymous request was captured; it does not
@@ -11162,41 +11193,47 @@ Return exactly one decision for each candidate.
     def _task_inventory_route_feedback(self, plan: OperationPlan, task: Task) -> list[str]:
         """Reject concrete same-target web routes that are absent from cited inventory evidence."""
 
-        inventory_routes = set()
-        for reference in task.evidence:
-            try:
-                manifest, _snapshot_hash = self._load_controller_inventory_manifest(plan, str(reference))
-            except (OSError, ValueError, json.JSONDecodeError):
-                continue
-            for item in manifest.get("items", []):
-                if not isinstance(item, dict) or item.get("kind") != "endpoint":
-                    continue
-                value = str(item.get("value") or "").strip()
-                try:
-                    parsed = urlparse(value)
-                    if parsed.scheme in {"http", "https"} and parsed.netloc:
-                        inventory_routes.add((parsed.scheme.lower(), parsed.netloc.lower(), parsed.path.rstrip("/") or "/"))
-                except ValueError:
-                    continue
-        if not inventory_routes:
+        context = task.recovery_context.get("phase_task_contract", {})
+        if (task.acceptance.basis.kind != "snapshot" or context.get("module") != "web"
+                or not self._is_mapping_assignment(task)):
             return []
-
+        assigned = set(task.acceptance.basis.item_ids)
+        found = set()
+        bound_snapshot = False
         feedback = []
-        immutable_text = self._immutable_task_scope_text(task)
-        for literal in sorted(set(re.findall(r"https?://[^\s`'\"<>]+", immutable_text, flags=re.IGNORECASE))):
+        targets = {target.target_id: target for target in plan.targets}
+        for reference in task.acceptance.basis.source_refs:
+            if not reference.startswith(("artifact:", "artifact_id:")):
+                continue
             try:
-                parsed = urlparse(literal.rstrip(".,;:)]}"))
-                route = (parsed.scheme.lower(), parsed.netloc.lower(), parsed.path.rstrip("/") or "/")
-                in_scope = any(
-                    target.type == "network"
-                    and urlparse(target.value).scheme.lower() == route[0]
-                    and urlparse(target.value).netloc.lower() == route[1]
-                    for target in plan.targets
-                )
-                if in_scope and route not in inventory_routes:
-                    feedback.append(f"{literal} is not an endpoint in the referenced inventory manifest")
-            except ValueError:
-                feedback.append(f"{literal} is not an endpoint in the referenced inventory manifest")
+                manifest, digest = self._load_controller_inventory_manifest(plan, reference)
+            except (OSError, ValueError):
+                continue
+            if digest != task.acceptance.basis.snapshot_hash:
+                continue
+            bound_snapshot = True
+            for item in manifest.get("items", []):
+                if item.get("id") not in assigned:
+                    continue
+                found.add(item["id"])
+                target_id = item.get("target_id")
+                if task.target_scope == "subset" and target_id not in task.target_ids:
+                    feedback.append(f"Assigned item {item['id']} is outside selected targets")
+                    continue
+                if item.get("kind") != "endpoint":
+                    continue
+                target = targets.get(target_id)
+                parsed = urlparse(str(item.get("value", "")))
+                if target is None or target.type != "network":
+                    feedback.append(f"Assigned endpoint {item['id']} has no network target")
+                else:
+                    boundary = urlparse(target.value)
+                    if (parsed.scheme, parsed.netloc) != (boundary.scheme, boundary.netloc):
+                        feedback.append(f"Assigned endpoint {item['id']} is outside its target service")
+        if not bound_snapshot:
+            return ["Assigned inventory snapshot is unavailable or its digest changed"]
+        feedback.extend(f"Assigned item {identifier} is absent from its inventory snapshot"
+                        for identifier in sorted(assigned - found))
         return feedback
 
     @staticmethod
@@ -11492,6 +11529,14 @@ Return JSON exactly: {response_schema}.
                         "only when intended behavior or an independent access policy is established; "
                         "otherwise retain an inconclusive authorization result."
                     )
+                    if self._is_mapping_assignment(task):
+                        description = (
+                            f"{label}. Exercise every assigned request and identity using the frozen "
+                            "method and inputs. Retain captures and describe similarities and differences. "
+                            "Identical responses, denials and unknown policy are valid mapping observations. "
+                            "A successful owner baseline is not required. Missing execution remains incomplete. "
+                            "Do not conclude authorization enforcement or no_vulnerability from mapping."
+                        )
                     if task.recovery_context.get("http_execution_kind") == "navigation":
                         description = task.objective
                     context = {key: deepcopy(value) for key, value in task.recovery_context.items() if key not in {
@@ -14021,6 +14066,14 @@ expose session material or secret values in text, artifacts, observations, or ta
              "hypotheses; do not treat those observations as findings. Do not test controls unless the assigned "
              "task explicitly authorizes testing or validation."),
         ]
+        if self._is_mapping_assignment(task):
+            lines.append(
+                "This is a mapping assignment. Exercise every assigned request and identity independently, "
+                "even after a denial or generic application error. A successful owner baseline and known policy "
+                "are not prerequisites. Describe similarities and differences as observations only. "
+                "Missing execution remains partial_failure; unsafe writes must remain unexecuted gaps. "
+                "Do not record no_vulnerability or claim correct enforcement from mapping observations."
+            )
         procedure = task.acceptance.basis.procedure
         if procedure is not None:
             lines.append("Required procedure capabilities: " + ", ".join(procedure.methods) + ".")
@@ -14042,7 +14095,7 @@ expose session material or secret values in text, artifacts, observations, or ta
             if task.recovery_context.get("inventory_resolution"):
                 repair_path = policy_path.with_name("repair_policy.md")
                 if repair_path.is_file():
-                    lines.append(repair_path.read_text(encoding="utf-8").strip())
+                    lines.append(repair_path.read_text(encoding="utf-8").partition("## Repair submission only")[0].strip())
         bundle_guidance = self._client_bundle_execution_guidance_for_task(task)
         if bundle_guidance:
             lines.append(bundle_guidance)
@@ -14359,6 +14412,7 @@ applicability or a finding, and published proof of concepts must not be executed
             + HYPOTHESIS_GROUNDING_GUIDANCE
             + HYPOTHESIS_AUTHORIZATION_GUIDANCE
             + self._hypothesis_identity_context(task)
+            + self._mapping_hypothesis_context(task)
             + frozen_input_context(task, _operation_output_root())
             + inspection_context(task, _operation_output_root())
         )
@@ -14382,6 +14436,7 @@ applicability or a finding, and published proof of concepts must not be executed
             HYPOTHESIS_GROUNDING_GUIDANCE
             + HYPOTHESIS_AUTHORIZATION_GUIDANCE
             + self._hypothesis_identity_context(task)
+            + self._mapping_hypothesis_context(task)
             + frozen_input_context(task, _operation_output_root())
             + inspection_context(task, _operation_output_root())
         )
@@ -14450,8 +14505,123 @@ applicability or a finding, and published proof of concepts must not be executed
                 seen.add(normalized)
         return selected
 
+    @staticmethod
+    def _is_mapping_assignment(task: Task) -> bool:
+        """Resolve mapping intent from controller-owned assignment metadata."""
+        return task.recovery_context.get("phase_task_contract", {}).get("task_role") == "mapping"
+
+    def _retain_mapping_assessment(
+        self, task: Task, outcomes: list[ToolOutcome], *, controller_captures: dict | None = None,
+        controller_reference: str = "",
+    ) -> dict | None:
+        """Persist web mapping facts from current-task execution provenance."""
+        context = task.recovery_context.get("phase_task_contract", {})
+        if (not self._is_mapping_assignment(task) or context.get("module") != "web"
+                or task.acceptance.basis.kind != "snapshot"):
+            return None
+        from modules.operation_plugins.web.mapping import assess_mapping
+        from modules.operation_plugins.web.usage_evidence import read_capture_document
+
+        items = []
+        bound_snapshot = False
+        for reference in task.acceptance.basis.source_refs:
+            if not reference.startswith(("artifact:", "artifact_id:")):
+                continue
+            try:
+                manifest, digest = _load_inventory_manifest(reference)
+            except (OSError, TypeError, ValueError):
+                continue
+            if digest != task.acceptance.basis.snapshot_hash:
+                continue
+            bound_snapshot = True
+            items.extend(manifest["items"])
+        if not bound_snapshot:
+            raise ValueError("Mapping snapshot is unavailable or its digest changed")
+        identities = list(task.auth_context.get("credential_ids", []))
+        if not identities or self._comparison_includes_anonymous(task):
+            identities.append("anonymous")
+        captures = []
+        for outcome in outcomes:
+            if not outcome.success or "request" not in self._outcome_execution_capabilities(outcome):
+                continue
+            for reference in sorted(self._execution_output_refs(outcome)):
+                try:
+                    capture = read_capture_document(reference)
+                except (OSError, TypeError, ValueError):
+                    continue
+                if isinstance(capture, dict) and (
+                    not capture.get("tool_use_id") or capture["tool_use_id"] == outcome.tool_use_id
+                ):
+                    captures.append((reference, capture))
+        if controller_captures is not None:
+            for response in [*controller_captures.get("responses", []), *(
+                {**row, "credential_id": "anonymous"}
+                for row in controller_captures.get("unauthenticated_responses", [])
+            )]:
+                identity = response.get("credential_id", "anonymous")
+                captures.append((controller_reference, {
+                    "task_uid": task.task_uid,
+                    "request": {"method": response["method"], "url": response["url"]},
+                    "response": {"status_code": response.get("status"), "headers": response.get("headers", {}),
+                                 "body": response.get("body", ""),
+                                 "body_complete": response.get("body_complete", True)},
+                    "authentication_context": {"mode": "anonymous" if identity == "anonymous" else "authenticated",
+                                               "credential_id": "" if identity == "anonymous" else identity},
+                }))
+        assessment = assess_mapping(task, items, identities, captures).to_dict()
+        for gap in (controller_captures or {}).get("coverage_gaps", []):
+            assessment["coverage_gaps"].append(gap)
+            assessment["execution_complete"] = False
+        path = Path(_operation_output_root()) / "artifacts" / "mapping_assessments"
+        path.mkdir(parents=True, exist_ok=True)
+        document = json.dumps(assessment, indent=2, sort_keys=True)
+        output = path / f"{hashlib.sha256(document.encode()).hexdigest()}.json"
+        output.write_text(document, encoding="utf-8")
+        reference = canonical_artifact_reference(str(output))
+        self.state.patch_task(task.task_uid, evidence_additions=[reference], recovery_context_updates={
+            "mapping_assessment": {**assessment, "artifact_ref": reference},
+        })
+        self._emit_workflow_event({
+            "type": "mapping_assessment", "task_uid": task.task_uid,
+            "execution_complete": assessment["execution_complete"], "artifact_ref": reference,
+            "observation_count": len(assessment["observations"]), "gap_count": len(assessment["coverage_gaps"]),
+            "authorization": "unassessed",
+        })
+        return assessment
+
+    def _mapping_sources_for_task(self, task: Task) -> list[dict]:
+        """Freeze relevant mapping provenance when compiling a new hypothesis assignment."""
+        rows = []
+        assigned = set(task.acceptance.basis.item_ids)
+        for source in self.state.list_tasks():
+            assessment = source.recovery_context.get("mapping_assessment")
+            if not assessment or not assigned.intersection(assessment["assigned_item_ids"]):
+                continue
+            if task.target_ids and source.target_ids and not set(task.target_ids).intersection(source.target_ids):
+                continue
+            rows.append({"task_uid": source.task_uid, "status": source.status,
+                         "execution_complete": assessment["execution_complete"],
+                         "artifact_ref": assessment["artifact_ref"],
+                         "evidence_refs": sorted({row["evidence_ref"] for row in assessment["observations"]})})
+        return rows
+
+    @staticmethod
+    def _mapping_hypothesis_context(task: Task) -> str:
+        """Render frozen mapping provenance, including incomplete coverage."""
+        rows = task.recovery_context.get("mapping_sources", [])
+        return (
+            "\nMapping observations (authorization remains unassessed; inspect cited artifacts for differences "
+            "and gaps before designing conditional tests):\n"
+            f"mapping_sources[{len(rows)}]{{task_uid,status,execution_complete,artifact_ref}}:\n"
+            + "\n".join("  " + ",".join(sanitize_toon_value(row[key]) for key in (
+                "task_uid", "status", "execution_complete", "artifact_ref",
+            )) for row in rows) + "\n"
+        ) if rows else ""
+
     def _requires_comparison_assessment(self, phase: PlanPhase, task: Task) -> bool:
         """Use declared comparison metadata, including unauthenticated-versus-role matrices."""
+        if self._is_mapping_assignment(task):
+            return False
         if task.recovery_context.get("http_execution_kind") == "navigation":
             return False
         requirement = task.recovery_context.get("authentication_requirement", {})
@@ -14599,6 +14769,11 @@ applicability or a finding, and published proof of concepts must not be executed
                 self._short(binding_failure),
             )
             return WorkflowDecision(status="partial_failure", reason=binding_failure)
+        try:
+            mapping_assessment = self._retain_mapping_assessment(task, tool_outcomes or [])
+        except (OSError, TypeError, ValueError) as error:
+            return WorkflowDecision(status="partial_failure", repair_kind="none",
+                                    reason=f"Mapping evidence unavailable: {error}")
         execution_gate_satisfied, execution_requirement_ids = (
             self._controller_execution_gate_status(task, resolved_acceptance_results)
         )
@@ -14610,6 +14785,14 @@ applicability or a finding, and published proof of concepts must not be executed
                 len(decision.unresolved_evidence_gaps),
             )
             return decision
+        if mapping_assessment is not None and not mapping_assessment["execution_complete"]:
+            return WorkflowDecision(
+                status="partial_failure", repair_kind="execution",
+                reason="Mapping execution is incomplete; assigned identities require matching response captures.",
+                instructions=self._execution_prerequisite_recovery_prompt(
+                    plan, task, [], next_cycle=1, tool_outcomes=tool_outcomes,
+                ), unresolved_evidence_gaps=tuple(mapping_assessment["coverage_gaps"]),
+            )
         comparison_required = self._requires_comparison_assessment(phase, task)
         comparison_refs = []
         policy_sources = self._comparison_policy_source_refs(task, tool_outcomes or []) if comparison_required else []
@@ -17187,6 +17370,9 @@ evidence, or restate the plan. Return only the structured payload.{finding_conte
             self._task_creator_submitter(phase, batch, task_sink=staged.extend)([proposal])
         # A later batch's validation failure must not persist earlier assignments.
         for task in staged:
+            task = replace(task, recovery_context={
+                **task.recovery_context, "mapping_sources": self._mapping_sources_for_task(task),
+            })
             self.state.store_task(task)
         self._emit_workflow_event({
             "type": "hypothesis_task_creation",
@@ -20566,7 +20752,8 @@ Return JSON only: {{"status":"done|partial_failure|blocked","reason": string,"in
 - If a current-task finding is already listed below, do not recommend another one merely because acceptance remains an
   immutable observation.
 - Use done only when every material part of the task objective is supported by durable evidence.
-- For comparisons, require evidence that the intended operation and subject were exercised with the required
+- For authorization verification comparisons, require evidence that the intended operation and subject were
+  exercised with the required
   inputs. Matching generic errors alone do not establish a meaningful comparison. An evidenced negative access
   result can qualify when it supports the frozen objective; tool execution alone cannot establish semantic support.
 - Review frozen criteria against recorded results and task evidence. Controller captures may await acceptance;
@@ -20937,9 +21124,12 @@ support. Do not infer unshown content or turn missing detail into a supported co
                 f"Available tools this cycle: {', '.join(sorted(tool_names))}.\n"
                 "Only these tools may be called. Do not assume preceding-cycle tools remain available. "
                 "Use retained evidence only; do not perform discovery, authentication, or target testing. "
-                "Correct the requested publication and call record_task_acceptance with terminal status, "
-                "disposition, concrete summary, and durable evidence_refs when publication changes. "
-                "Use artifact:, artifact_id:, memory:, or finding: references; never raw commands or URLs. "
+                + ("Submit corrected items, unassessed_gaps and a concrete summary with submit_publication_repair. "
+                 "Python persists and validates the publication and records observation acceptance. "
+                 if "submit_publication_repair" in tool_names else
+                 "Correct the requested publication and call record_task_acceptance with terminal status, "
+                 "disposition, concrete summary, and durable evidence_refs when publication changes. ")
+                + "Use artifact:, artifact_id:, memory:, or finding: references; never raw commands or URLs. "
                 "Acceptance is bookkeeping, not semantic proof. Leave unsupported work incomplete.\n"
                 + task_policy
             )
@@ -22475,6 +22665,10 @@ tools and durable evidence before relying on it."""
             "execution_coverage_gaps": {"missing_identities": gaps, "unmatched_requests": mismatches},
         })
         self._emit_controller_execution_evidence(task, criterion, resolved, details, expected_capabilities, diagnostics)
+        try:
+            self._retain_mapping_assessment(current_task, tool_outcomes)
+        except (OSError, TypeError, ValueError):
+            logger.debug("Mapping assessment unavailable; execution diagnostics retained", exc_info=True)
         return resolved
 
     def _all_execution_requirements_resolved(

@@ -1436,3 +1436,20 @@ def test_outcome_journal_records_invoked_http_subject_only(tool_name, url, succe
     assert receipt.subjects == (url,)
     assert receipt.request_count == 1
     assert receipt.collection is False
+
+
+@pytest.mark.parametrize("payload,expected", [
+    ({"artifact_ref": "artifact:result", "sha256": "a" * 64}, ("artifact:result", "a" * 64)),
+    ({"artifact_ref": "artifact:result"}, None),
+    ({"artifact_ref": 42, "sha256": "digest"}, None),
+    ({"artifact_ref": "artifact:result", "sha256": ""}, None),
+    ([], None),
+    ("not json", None),
+])
+def test_journal_retains_only_artifact_digest_metadata(payload, expected):
+    text = json.dumps(payload) if not isinstance(payload, str) else payload
+    outcome = ToolOutcomeJournal().append(
+        tool_use_id="result", tool_name="generic_tool", success=True, correctable=False,
+        tool_input={}, output="display summary", raw_output=text,
+    )
+    assert outcome.artifact_digest == expected

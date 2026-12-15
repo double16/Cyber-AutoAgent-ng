@@ -437,6 +437,9 @@ def test_inspection_limit_preserves_publication_calls(status):
     blocked = _event("read_artifact", "{}")
     hook._before_tool(blocked)
     assert "Inspection limit" in blocked.cancel_tool
+    hook._after_tool(blocked)
+    assert hook.tool_count == 1
+    assert hook.inspection_count == 1
     publication = _event("editor", "{}")
     hook._before_tool(publication)
     assert not hasattr(publication, "cancel_tool")
@@ -444,3 +447,48 @@ def test_inspection_limit_preserves_publication_calls(status):
     fresh = _event("read_artifact", "{}")
     hook._before_tool(fresh)
     assert not hasattr(fresh, "cancel_tool")
+
+
+def test_inspection_checkpoint_returns_control_for_publication_only_pass():
+    hook = TerminalToolHook("task_executor")
+    hook.configure(AgentRunPolicy(max_inspection_calls=1, inspection_tool_names={"read_artifact"},
+                                 stop_after_inspection=True, max_tool_calls=12))
+    event = _event("read_artifact", "retained")
+    hook._after_tool(event)
+    assert event.invocation_state["request_state"][POLICY_TERMINAL_STATE_KEY]["reason"] == "inspection_limit_reached"
+    hook.configure(AgentRunPolicy(max_tool_calls=4))
+    for name in ["editor", "recon_output_to_inventory_manifest", "record_task_acceptance"]:
+        event = _event(name, "{}")
+        hook._after_tool(event)
+    assert hook.tool_count == 3
+
+
+def test_closure_inspection_preserves_publication_calls_and_blocks_shell():
+    hook = TerminalToolHook("task_executor")
+    hook.configure(AgentRunPolicy(
+        max_tool_calls=4, max_inspection_calls=2,
+        recovery_allowed_tool_names={"editor", "read_artifact", "record_task_acceptance"},
+        inspection_classifier=lambda call: call["name"] == "read_artifact" or (
+            call["name"] == "editor" and call.get("input", {}).get("command") == "view"
+        ),
+    ))
+    for name in ["read_artifact", "editor"]:
+        event = _event(name, "{}")
+        event.tool_use["input"] = {"command": "view"}
+        hook._after_tool(event)
+    assert hook.inspection_count == 2
+    assert hook.tool_count == 0
+    blocked = _event("read_artifact", "{}")
+    hook._before_tool(blocked)
+    assert blocked.cancel_tool
+    shell = _event("shell", "{}")
+    hook._before_tool(shell)
+    assert shell.cancel_tool
+    hook._after_tool(shell)
+    assert hook.tool_count == 0
+    edit = _event("editor", "{}")
+    edit.tool_use["input"] = {"command": "str_replace"}
+    hook._before_tool(edit)
+    assert not hasattr(edit, "cancel_tool")
+    hook._after_tool(edit)
+    assert hook.tool_count == 1

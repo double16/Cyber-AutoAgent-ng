@@ -299,6 +299,7 @@ def test_current_baseline_reuse_requires_matching_scope_and_method(matrix_case, 
 @pytest.mark.parametrize("anonymous_success", [True, False])
 def test_generated_single_role_coverage_records_both_sides(matrix_case, monkeypatch, tmp_path, anonymous_success):
     from modules.agents import multi_agent_workflow as workflow
+    from modules.tools.http_request_usages import request_usage
     from modules.tools.memory import AcceptanceBasis, AcceptanceContract, AcceptanceCriterion, EvidenceRequirement
 
     controller, task, _store, plan, phase, target, _observed = matrix_case
@@ -319,10 +320,12 @@ def test_generated_single_role_coverage_records_both_sides(matrix_case, monkeypa
     ))
     monkeypatch.setattr(workflow, "_load_inventory_manifest", lambda *_args: ({"items": [{
         "id": "endpoint", "kind": "endpoint", "target_id": "target", "value": target + "/private",
-        "attributes": {"interaction": {"operations": ["GET"]}},
+        "attributes": {"interaction": {"operations": ["GET"]},
+                       "request_usage": request_usage("GET", target + "/private")},
     }]}, "frozen"))
     monkeypatch.setattr(controller, "_current_unauthenticated_response", lambda *_args: {
         "outcome": "response" if anonymous_success else "error", "status": 403, "body": "anonymous", "method": "GET",
+        "url": target + "/private",
     })
     monkeypatch.setattr(workflow, "authenticated_http_request", lambda *_args, **_kwargs: json.dumps({
         "status_code": 200, "body": "authenticated",

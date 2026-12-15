@@ -2195,3 +2195,44 @@ before the missing-criteria decision. Rejected unchanged inputs are suppressed w
 artifact content, contract, or execution-receipt changes permit reconsideration. Explicit semantic
 submissions and specialized acceptance owners retain precedence. Replay events identify cycle and
 criterion; successful recording does not independently establish semantic completion.
+
+### Mapping observations and authorization verification
+
+Mapping exercises each assigned request and identity independently. Identical responses, denials,
+and application errors are valid observations when method, inputs and identity match the frozen
+assignment. Missing identities, transport failures and unsafe unexecuted requests leave mapping
+partially failed. Knowing intended access policy is not a prerequisite for observing responses.
+
+Python retains mapping assessments with capture references, response status and content type,
+body hashes, differences and explicit coverage gaps. Body equality is unknown when a controller
+capture is truncated. Assessments do not establish authorization enforcement or a vulnerability.
+Hypothesis generation freezes relevant assessments and their capture references as investigation
+inputs, including observations from incomplete tasks, and may propose conditional future tests.
+Authorization verification still requires appropriate baselines and evidence of the access boundary.
+
+Publication repair exposes one task-bound `submit_publication_repair(items, unassessed_gaps, summary)`
+tool plus targeted inspection tools. Python chooses unique candidate and validated artifact paths,
+retains rejected submissions, validates schema, assigned coverage, reference availability and freshness,
+then records observation acceptance through the existing acceptance service. Validation metadata stays
+in the controller; the model does not manage filenames, digests or separate validation receipts.
+Independent semantic review still determines whether the evidence supports the publication.
+
+Each repair permits ten inspection calls, two submissions and twenty model turns. Exhausting inspection
+blocks further reads while preserving unused submissions. A rejected first submission returns stage,
+subject/field diagnostics and the submitted entries for one correction attempt. Unsupported content
+remains incomplete. Templates contain only assigned source entries and frozen identifiers; Python does
+not invent request inputs, evidence or gap reasons. Existing tool response limits continue to apply.
+
+Repair events distinguish schema validity, assignment coverage, recorded acceptance and pending semantic
+review. Completion checks include all recorded outcomes. Task journals still retain artifact references
+and digests separately from bounded summaries for other converter-based workflows.
+
+Request repair preserves matching captures, corrects diagnosed method/input/body mismatches, and exercises
+missing identities. Mapping scope comes from assigned inventory IDs and targets. Historical evidence and
+acceptance remain unchanged; a fresh operation or explicitly requested phase reset can regenerate
+contracts. A literal-search miss alone does not contradict a composed source expression; reviewers inspect
+bound expressions and preserve unresolved bindings as justified gaps where the criterion permits them.
+
+Gap-only repair submissions retain the exact assigned entries from the frozen snapshot in the new
+publication. Missing frozen entries remain errors. Repair submission instructions are supplied only
+to the repair cycle; normal task prompts retain their existing publication tools.

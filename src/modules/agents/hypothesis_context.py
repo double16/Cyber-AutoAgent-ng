@@ -218,6 +218,9 @@ def _resolved_input_sources(
     """Resolve assigned provenance and one hop of explicit links from bounded JSON summaries."""
 
     references = {source: source for source in sorted(source_refs)}
+    for mapping in task.recovery_context.get("mapping_sources", []):
+        for reference in [mapping["artifact_ref"], *mapping.get("evidence_refs", [])]:
+            references.setdefault(reference, f"frozen mapping task {mapping['task_uid']}")
     if items is None:
         items = []
         for source in sorted(source_refs):

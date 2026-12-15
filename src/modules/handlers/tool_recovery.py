@@ -422,6 +422,7 @@ class ToolOutcome:
     execution_receipts: tuple[ExecutionReceipt, ...] = ()
     inspected_source_ranges: tuple[dict[str, Any], ...] = ()
     inspection_result_ref: str = ""
+    artifact_digest: tuple[str, str] | None = None
 
 
 class ToolOutcomeJournal:
@@ -459,6 +460,16 @@ class ToolOutcomeJournal:
         else:
             input_summary = str(internal_input)
         artifact_refs = _artifact_references(output, raw_output)
+        # Preserve controller correlation fields before display summaries are truncated.
+        artifact_digest = None
+        try:
+            result = json.loads(raw_output if raw_output is not None else output)
+        except (TypeError, ValueError):
+            result = None
+        if isinstance(result, dict):
+            reference, digest = result.get("artifact_ref"), result.get("sha256")
+            if isinstance(reference, str) and reference and isinstance(digest, str) and digest:
+                artifact_digest = (reference, digest)
         execution_receipts = _execution_receipts(tool_name, internal_input, output)
         inspected_source_ranges = ()
         inspection_result_ref = ""
@@ -486,6 +497,7 @@ class ToolOutcomeJournal:
             output_fingerprint=_value_fingerprint(output),
             raw_output_summary=_bounded_text(raw_output if raw_output is not None else output),
             artifact_refs=artifact_refs,
+            artifact_digest=artifact_digest,
             structured_input=(
                 internal_input
                 if isinstance(internal_input, dict)

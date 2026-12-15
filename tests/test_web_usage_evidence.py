@@ -566,8 +566,8 @@ def test_request_input_diagnostics_do_not_relax_matching(actual_request, expecte
 
 
 @pytest.mark.parametrize("body,actual,expected", [
-    ({"state": "absent"}, "unexpected", ["input_shape_or_value"]),
-    ({"state": "literal", "value": "expected"}, "wrong", ["input_shape_or_value"]),
+    ({"state": "absent"}, "unexpected", ["body:unexpected"]),
+    ({"state": "literal", "value": "expected"}, "wrong", ["body:literal_value"]),
     ({"state": "symbolic"}, None, ["body"]),
 ])
 def test_request_body_diagnostics_preserve_uncertain_mismatch(body, actual, expected):
@@ -688,3 +688,17 @@ def test_schema_mismatch_diagnostics_are_specific_without_values(media, body, he
     request = {"method": "POST", "url": BASE + "/object", "headers": headers, "body": body}
     assert request_bindings(usage, request) is None
     assert missing_request_inputs(usage, request) == [expected]
+
+
+@pytest.mark.parametrize("body,actual,field", [
+    ({"state": "absent"}, "{}", "body:unexpected"),
+    ({"state": "literal", "value": "expected"}, "other", "body:literal_value"),
+])
+def test_request_body_repair_diagnostics_identify_precise_mismatch(body, actual, field):
+    from modules.operation_plugins.web.usage_evidence import missing_request_inputs
+
+    usage = request_usage("GET", BASE + "/read")
+    usage["body"] = body
+    request = {"url": BASE + "/read", "method": "GET", "body": actual}
+    assert request_bindings(usage, request) is None
+    assert missing_request_inputs(usage, request) == [field]

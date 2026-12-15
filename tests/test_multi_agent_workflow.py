@@ -41,6 +41,7 @@ from modules.tools.memory import (
     AcceptanceCriterion,
     AcceptanceResult,
     CoverageResult,
+    DiscoveryProcedure,
     EvidenceRequirement,
     ExecutionRequirement,
     OperationPlan,
@@ -7701,6 +7702,7 @@ def test_controller_baseline_request_installs_scoped_redirect_handler(monkeypatc
         "status": 200,
         "headers": {},
         "body": "baseline",
+        "body_complete": True,
     }
     assert len(handlers) == 1
     assert handlers[0].service == "https://target.test"
@@ -7861,7 +7863,9 @@ def test_web_workflow_baseline_runs_in_controller_without_prompt_or_executor(mon
         "kind": "workflow",
         "target_id": "target-1",
         "value": "Authentication route: https://target.test/login",
-        "attributes": {"client_route": {"url": "https://target.test/login"}},
+        "attributes": {"client_route": {"url": "https://target.test/login"}, "request_usage": {
+            "id": "login", "method": "GET", "url": "https://target.test/login", "parameters": [],
+            "headers": [], "body": {"state": "absent"}}},
     }]}
 
     monkeypatch.setattr(workflow_mod, "_load_inventory_manifest", lambda *_args: (manifest, "inventory-hash"))
@@ -7960,7 +7964,9 @@ def test_controller_authenticated_coverage_reuses_validated_context_without_exec
     monkeypatch.setattr(workflow_mod, "_load_inventory_manifest", lambda *_args: ({"items": [{
         "id": "endpoint-private", "kind": "endpoint", "target_id": "target-1",
         "value": "https://target.test/private",
-        "attributes": {"interaction": {"operations": ["GET"]}},
+        "attributes": {"interaction": {"operations": ["GET"]}, "request_usage": {
+            "id": "private", "method": "GET", "url": "https://target.test/private", "parameters": [],
+            "headers": [], "body": {"state": "absent"}}},
     }]}, "inventory-hash"))
     monkeypatch.setattr(workflow_mod, "_operation_output_root", lambda: str(tmp_path))
     monkeypatch.setattr(memory_mod, "_operation_output_root", lambda: str(tmp_path))
@@ -26284,11 +26290,11 @@ def test_publication_repair_prompt_obligations(mapping):
     prompt = controller._evaluator_synthesis_recovery_prompt(
         _plan(), task, [], "Correct the rejected artifact", next_cycle=2,
     )
-    assert ("preserving the original" in prompt) is mapping
+    assert ("submit_publication_repair" in prompt) is mapping
     assert ("Required terminal tool(s): none" in prompt) is not mapping
     if mapping:
-        assert "recon_output_to_inventory_manifest, record_task_acceptance" in prompt
-        assert "Reuse requires current validation" in prompt
+        assert "Required terminal tool(s): submit_publication_repair" in prompt
+        assert "Python writes, validates and records" in prompt
 
 
 @pytest.mark.parametrize("module", ["web", "missing_module", "../web", ""])
@@ -26365,7 +26371,10 @@ def test_mapping_initial_and_repair_share_canonical_policy(worker_flow_case):
     controller.runtime.config.module = "web"
     task.recovery_context["inventory_resolution"] = True
     short = controller._task_policy_guidance(task, closure_only=True)
-    assert short in controller._task_policy_guidance(task)
+    initial = controller._task_policy_guidance(task)
+    assert short.partition("## Repair submission only")[0].strip() in initial
+    assert "submit_publication_repair" not in initial
+    assert "submit_publication_repair" in short
     assert '"state":"symbolic"' in short
 
 
@@ -26428,20 +26437,12 @@ def test_rejected_publication_selects_artifact_repair_tools(monkeypatch, has_edi
     events = [event for event in runtime.callback_handler.events if event["type"] == "publication_repair"]
     assert events
     assert events[0]["diagnostics"]
-    if has_editor:
-        assert len(prompts) >= 2
-        assert {"editor", "recon_output_to_inventory_manifest", "record_task_acceptance"} <= names[1]
-        assert "shell" not in names[1]
-        assert "edit a corrected copy" in prompts[1]
-        assert "Current repair tools:" in prompts[1]
-        assert "at most 8 inspection calls" in prompts[1]
-        assert "publication_repair_" in prompts[1]
-        assert "non-empty items" in prompts[1]
-        assert "Tool Selection Policy" not in prompts[1]
-        assert "at most one" not in prompts[1]
-    else:
-        assert len(prompts) == 1
-        assert "artifact_editor" in events[0]["missing_capabilities"]
+    assert len(prompts) >= 2
+    assert names[1] == {"read_artifact", "search_artifact", "get_inventory_item", "submit_publication_repair"}
+    assert "10 targeted inspection calls, two submissions, 20 model turns" in prompts[1]
+    assert "Assigned repair templates" in prompts[1]
+    assert "Tool Selection Policy" not in prompts[1]
+    assert events[0]["missing_capabilities"] == []
 
 
 def test_filtered_inventory_publication_freezes_a_separate_normalized_copy(worker_flow_case, monkeypatch):
@@ -26767,3 +26768,158 @@ def test_planning_trace_is_independent_and_parents_model_calls(monkeypatch):
     assert spans["initial_planning"].parent is None
     assert spans["initial_planning"].context.trace_id != spans["operation"].context.trace_id
     provider.shutdown()
+
+
+@pytest.mark.parametrize("role,required", [("mapping", False), ("verification", True)])
+def test_mapping_comparison_does_not_require_authorization_conclusion(worker_flow_case, role, required):
+    controller, task, *_ = worker_flow_case
+    task = replace(task, recovery_context={
+        "phase_task_contract": {"task_role": role},
+        "authentication_requirement": {"comparison": "account", "roles": ["user"]},
+    })
+    assert controller._requires_comparison_assessment(_plan().phases[0], task) is required
+
+
+@pytest.fixture
+def mapping_capture_case(worker_flow_case, monkeypatch, tmp_path):
+    from modules.tools.http_request_usages import request_usage
+
+    controller, task, *_ = worker_flow_case
+    task = replace(task, auth_context={"credential_ids": ["first", "second"]}, target_scope="subset",
+                   target_ids=["target-1"], acceptance=AcceptanceContract(
+                       mode="coverage", basis=AcceptanceBasis(
+                           kind="snapshot", source_refs=["artifact:frozen.json"], snapshot_hash="frozen",
+                           item_ids=["request"], description="Frozen request"), criteria=task.acceptance.criteria,
+                   ), recovery_context={"phase_task_contract": {
+                       "module": "web", "task_role": "mapping", "workstream": "authorization_comparison"},
+                       "authentication_requirement": {"comparison": "account", "roles": ["user"]}})
+    controller.state.store_task(task)
+    manifest = {"items": [{"id": "request", "kind": "endpoint", "target_id": "target-1",
+                           "value": "https://target.test/read", "attributes": {
+                               "request_usage": request_usage("GET", "https://target.test/read")}}]}
+    monkeypatch.setattr(workflow_mod, "_load_inventory_manifest", lambda _: (manifest, "frozen"))
+    monkeypatch.setattr(controller, "_load_controller_inventory_manifest", lambda *_: (manifest, "frozen"))
+    captures = []
+    for index, identity in enumerate(["first", "second"]):
+        document = {"task_uid": task.task_uid, "tool_use_id": f"call-{index}",
+                    "authentication_context": {"mode": "authenticated", "credential_id": identity},
+                    "request": {"method": "GET", "url": "https://target.test/read"},
+                    "response": {"status_code": 401, "headers": {}, "body": "denied"}}
+        path = tmp_path / f"response-{index}.json"
+        path.write_text(json.dumps(document))
+        captures.append(ToolOutcome(
+            sequence=index, tool_use_id=f"call-{index}", tool_name="authenticated_http_request",
+            success=True, correctable=False, input_summary="", output_summary=json.dumps({
+                "capture_ref": f"artifact:{path}"}), artifact_refs=(f"artifact:{path}",),
+        ))
+    return controller, task, manifest, captures
+
+
+def test_mapping_assessment_persists_denials_and_hypothesis_handoff(mapping_capture_case):
+    controller, task, _manifest, captures = mapping_capture_case
+    result = controller._retain_mapping_assessment(task, captures)
+    assert result["execution_complete"]
+    assert result["differences"][0]["body_equal"]
+    stored = controller.state.tasks[0]
+    assert stored.recovery_context["mapping_assessment"]["authorization"] == "unassessed"
+    task = replace(task, recovery_context={**task.recovery_context,
+                                          "mapping_sources": controller._mapping_sources_for_task(task)})
+    context = controller._mapping_hypothesis_context(task)
+    assert "mapping_sources[1]" in context
+    assert "authorization remains unassessed" in context
+    partial = controller._retain_mapping_assessment(task, captures[:1])
+    assert not partial["execution_complete"]
+    assert "mapping_sources[1]" in controller._mapping_hypothesis_context(task)
+    unrelated = replace(task, acceptance=replace(task.acceptance, manifest_hash="", basis=replace(
+        task.acceptance.basis, item_ids=["other"])))
+    assert controller._mapping_sources_for_task(unrelated) == []
+
+
+def test_controller_mapping_uses_same_assessment(mapping_capture_case):
+    controller, task, _manifest, _captures = mapping_capture_case
+    responses = [{"credential_id": identity, "method": "GET", "url": "https://target.test/read",
+                  "status": 403, "body": "denied"} for identity in ["first", "second"]]
+    assessment = controller._retain_mapping_assessment(
+        task, [], controller_captures={"responses": responses}, controller_reference="artifact:controller.json",
+    )
+    assert assessment["execution_complete"]
+    assessment = controller._retain_mapping_assessment(
+        task, [], controller_captures={"responses": responses, "coverage_gaps": ["Missing role context"]},
+        controller_reference="artifact:controller.json",
+    )
+    assert not assessment["execution_complete"]
+
+
+@pytest.mark.parametrize("fault", ["missing", "digest", "target", "service", "procedure", "prose"])
+def test_mapping_scope_uses_structured_subjects(mapping_capture_case, fault):
+    controller, task, manifest, _captures = mapping_capture_case
+    plan = replace(_plan(), targets=[OperationTarget("target-1", "https://target.test", "network")])
+    if fault == "missing":
+        manifest["items"] = []
+    elif fault == "digest":
+        task = replace(task, acceptance=replace(task.acceptance, manifest_hash="", basis=replace(
+            task.acceptance.basis, snapshot_hash="changed")))
+    elif fault == "target":
+        task = replace(task, target_ids=["target-2"])
+    elif fault == "service":
+        manifest["items"][0]["value"] = "https://other.test/read"
+    elif fault == "procedure":
+        task = replace(task, acceptance=AcceptanceContract(mode="outcome", basis=AcceptanceBasis(
+            kind="procedure", description="Map service", source_refs=["target:target-1"],
+            procedure=DiscoveryProcedure(methods=["request"], limits={"max_items": 1},
+                                         stop_condition="first_limit_reached", gap_policy="record_unassessed",
+                                         output_kind="inventory_manifest")),
+            criteria=task.acceptance.criteria))
+    else:
+        task = replace(task, objective="Map target https://target.test and inspect retained https://other.test/docs")
+    assert bool(controller._task_inventory_route_feedback(plan, task)) is (fault not in {"procedure", "prose"})
+
+
+def test_mapping_evaluation_accepts_complete_denials_and_rejects_missing_identity(mapping_capture_case, monkeypatch):
+    controller, task, _manifest, captures = mapping_capture_case
+    monkeypatch.setattr(controller, "_endpoint_evidence_guard", lambda *_: None)
+    monkeypatch.setattr(controller, "_controller_execution_gate_status", lambda *_: (True, []))
+    monkeypatch.setattr(controller, "_task_evaluator_prompt", lambda *_a, **_k: "Review mapping observations")
+    monkeypatch.setattr(controller, "_run_json_text_agent", lambda *_a, **_k: {
+        "status": "done", "reason": "Both identities observed; access policy unknown"})
+    monkeypatch.setattr(controller, "_evaluator_reopens_resolved_execution_gate", lambda *_: False)
+    assert controller._evaluate_task(_plan(), _plan().phases[0], task, tool_outcomes=captures).status == "done"
+    decision = controller._evaluate_task(_plan(), _plan().phases[0], task, tool_outcomes=captures[:1])
+    assert decision.status == "partial_failure"
+    assert decision.repair_kind == "execution"
+
+
+def test_mapping_policy_and_repair_preserve_assigned_identities(mapping_capture_case):
+    controller, task, *_ = mapping_capture_case
+    controller.runtime.config.module = "web"
+    policy = controller._task_policy_guidance(task)
+    review = controller._task_evaluator_policy_guidance(task)
+    assert "A successful owner baseline and known policy" in policy
+    assert "Mapping comparison precedence" in review
+    prompt = controller._execution_prerequisite_recovery_prompt(_plan(), task, [], next_cycle=2)
+    assert "omit the body argument entirely" in prompt
+    assert "exercise only missing identities" in prompt
+
+
+def test_mapping_intent_survives_assembled_roles_and_prompt_fitting(mapping_capture_case):
+    from modules.agents.prompt_context import fit_task_prompt
+
+    controller, task, *_ = mapping_capture_case
+    controller.runtime.config.module = "web"
+    plan, phase = _plan(), _plan().phases[0]
+    policy = controller._task_policy_guidance(task)
+    prompts = {
+        "builder": controller._task_prompt_builder_prompt(plan, phase, task),
+        "critic": controller._task_prompt_critic_prompt(plan, phase, task, {"prompt": "Map", "tools": []}),
+        "executor": controller._task_executor_contract(task, {"authenticated_http_request"}, task_policy=policy),
+        "evaluation": controller._task_evaluator_prompt(plan, phase, task),
+        "investigation": controller._task_evaluator_prompt(plan, phase, task, investigation=True),
+        "repair": controller._execution_prerequisite_recovery_prompt(plan, task, [], next_cycle=2) + policy,
+    }
+    for role, prompt in prompts.items():
+        fitted = fit_task_prompt(prompt, "", [], role, 48000, 8192, lambda _: None,
+                                 estimate_input=lambda text: len(text) // 4)
+        assert "successful owner baseline" in fitted.lower(), role
+        assert "Required comparison assessment" not in fitted, role
+        assert "Mapping comparison precedence" in fitted or "mapping assignment" in fitted, role
+        assert "Missing execution" in fitted or "missing execution" in fitted or "partially failed" in fitted, role

@@ -34,7 +34,7 @@ def capture_case(matrix_case, monkeypatch, tmp_path):
                                       evidence_requirements=[EvidenceRequirement(kind="artifact")])],
     ), recovery_context={
         "phase_task_contract": {"module": "web", "phase_id": 3, "workstream": "authenticated_credential_coverage",
-                                "task_role": "mapping", "execution_owner": "controller"},
+                                "task_role": "verification", "execution_owner": "controller"},
         "authentication_requirement": {"comparison": "none", "roles": ["user"]},
         "authentication_matrix": {"version": 1},
     })
@@ -304,3 +304,25 @@ def test_controller_compares_two_accounts_without_anonymous_or_initial_executor(
     assert capture["unauthenticated_responses"] == []
     assert capture["comparisons"][0]["left_credential_id"] == "first"
     assert capture["comparisons"][0]["right_credential_id"] == "second"
+
+
+def test_mapping_controller_accepts_identical_errors_without_authorization_verdict(capture_case, tmp_path, monkeypatch):
+    from modules.tools.http_request_usages import request_usage
+
+    controller, task, store, plan, phase, calls, manifest = capture_case
+    manifest["items"][0]["attributes"]["request_usage"] = request_usage("GET", manifest["items"][0]["value"])
+    (tmp_path / "inventory.json").write_text(json.dumps(manifest))
+    _, digest = workflow._load_inventory_manifest("artifact:inventory.json")
+    task = replace(task, task_uid="mapping-controller", acceptance=replace(task.acceptance, manifest_hash="", basis=replace(
+        task.acceptance.basis, snapshot_hash=digest)), recovery_context={**task.recovery_context,
+        "phase_task_contract": {**task.recovery_context["phase_task_contract"], "task_role": "mapping"}})
+    store.store_task("OP_AUTH", task)
+    monkeypatch.setattr(controller, "_evaluate_task", lambda *_a, **_k: pytest.fail("Mapping needs no policy verdict"))
+    result = controller._run_controller_web_authenticated_coverage(plan, phase, task)
+    assert result.status == "completed"
+    updated = next(item for item in store.get_tasks("OP_AUTH") if item.task_uid == task.task_uid)
+    assert updated.status == "done", updated.status_reason
+    assert updated.recovery_context["mapping_assessment"]["execution_complete"]
+    assert updated.recovery_context["mapping_assessment"]["authorization"] == "unassessed"
+    assert "comparison_assessment" not in updated.recovery_context
+    assert calls == ["request"]

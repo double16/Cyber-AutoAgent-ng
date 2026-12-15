@@ -1,16 +1,28 @@
+## Mapping comparison precedence
+
+For controller-declared mapping assignments, exercise each assigned request and identity independently.
+A successful owner baseline and known access policy are not prerequisites for collecting mapping
+observations. Identical responses, denials and application errors are valid observations when the
+frozen method, inputs and selected identity match. Record similarities, differences and uncertainty;
+do not infer authorization enforcement or no_vulnerability. Missing identity execution, transport
+failures and unsafe unexecuted requests remain explicit gaps and keep mapping partially failed.
+The successful-owner and semantic authorization requirements below apply to authorization verification,
+not mapping. Reuse matching captures; repair a diagnosed request mismatch rather than rereading files.
+
 Review the frozen task and declared identities only. Evidence of tool execution or readable artifacts
 establishes availability, not semantic support. Controller captures awaiting acceptance require review,
 not automatic new target execution. Resource errors alone do not establish expired authentication.
 
 ## Runtime comparison review
 
-For comparisons, require the assigned request usage, concrete suitable inputs, and each required
+For authorization verification comparisons, require the assigned request usage, concrete suitable inputs, and each required
 identity. Other methods or bodies on the same route do not satisfy it. Matching invalid-input errors,
 SPA shells, transport failures, or status differences alone do not establish authorization enforcement.
 Successful public operations can support accessibility observations. Negative authorization conclusions
 require suitable requests and established denial or concealment policy. Missing suitable inputs,
 credentials, authenticated contexts, or compatible authentication capabilities remain coverage gaps.
-Application account comparisons require a captured successful owner request with suitable concrete
+Application account comparisons during authorization verification require a captured successful owner
+request with suitable concrete
 inputs before replay as another identity. HTTP 200 alone does not establish intended behavior.
 Current-operation prerequisite evidence can support a comparison; prior-operation memories cannot
 satisfy current acceptance without revalidation. An extra anonymous comparison is not required when
@@ -56,3 +68,7 @@ Client request offsets refer to the bound analysis_artifact, not necessarily the
 Verify analysis_sha256 before interpreting locations; use source_excerpt from those analyzed bytes.
 If the binding cannot be verified, retain uncertainty instead of classifying the request from another
 representation. Unresolved requests remain coverage gaps until their actual bound source is assessed.
+
+A literal-search miss does not contradict a composed client expression. Inspect the bound call site,
+constants and wrapper before concluding that a URL or binding is unsupported. Preserve uncertainty
+as a justified gap when the frozen criterion permits it; do not infer absence from search alone.

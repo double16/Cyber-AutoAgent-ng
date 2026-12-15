@@ -15,7 +15,7 @@ def review_policy(task, policy: str, publication_guidance: str) -> str:
         return policy
     before, _, remaining = policy.partition("## Runtime comparison review")
     _, _, after = remaining.partition("## Mapping and shared review")
-    return before + after + "\n\nPublication semantics (review only):\n" + publication_guidance
+    return before + after + "\n\nPublication semantics (review only):\n" + publication_guidance.partition("## Repair submission only")[0]
 
 
 def acquisition_summary(manifest: dict) -> dict:
@@ -130,19 +130,32 @@ def validate_publication(task, references, load_manifest) -> None:
         "No readable publication covers all assigned subjects"]), reviews)
 
 
-def validate_repair_publication(task, references, outcomes, rejected_digests, load_manifest) -> None:
-    """Require a changed publication validated in this repair's own tool journal."""
+def validate_repair_publication(
+    task, references, outcomes, rejected_digests, load_manifest, *, validated_artifacts=None,
+) -> None:
+    """Require current controller validation or a task-local converter receipt."""
     from modules.tools.memory import PublicationValidationError
 
     validated_digests = set()
+    for reference, validated_digest in (validated_artifacts or {}).items():
+        try:
+            _, digest = load_manifest(reference)
+        except (OSError, ValueError, TypeError, KeyError):
+            continue
+        if digest == validated_digest:
+            validated_digests.add(digest)
     for outcome in outcomes:
         if not outcome.success or outcome.tool_name != "recon_output_to_inventory_manifest":
             continue
-        try:
-            payload = json.loads(outcome.raw_output_summary or outcome.output_summary)
-            reference, validated_digest = payload["artifact_ref"], payload["sha256"]
-        except (ValueError, TypeError, KeyError):
-            continue
+        artifact_digest = outcome.artifact_digest
+        if artifact_digest is not None:
+            reference, validated_digest = artifact_digest
+        else:
+            try:
+                payload = json.loads(outcome.raw_output_summary or outcome.output_summary)
+                reference, validated_digest = payload["artifact_ref"], payload["sha256"]
+            except (ValueError, TypeError, KeyError):
+                continue
         try:
             _, digest = load_manifest(reference)
         except (OSError, ValueError, TypeError, KeyError):
@@ -159,7 +172,7 @@ def validate_repair_publication(task, references, outcomes, rejected_digests, lo
         validate_publication(task, fresh_references, load_manifest)
         return
     raise PublicationValidationError(
-        "Publication repair requires a changed copy validated by recon_output_to_inventory_manifest "
+        "Publication repair requires a changed copy validated by the controller "
         "in this repair before acceptance; an old acceptance replay is not a correction.",
         [{"code": "repair_validation_missing", "artifact_refs": references}],
     )
@@ -179,8 +192,12 @@ def publication_repair_context(reviews: list, load_manifest, max_chars: int = 80
             lines.append(f"Publication changed since rejection: {reference}; read its current content.")
             continue
         lines.append(f"Publication: {reference} sha256={digest}")
+        subjects = {row["item_id"] for row in review.get("subjects", [])}
+        subjects.update(row["item_id"] for row in review.get("errors", []) if "item_id" in row)
         for field in ("items", "unassessed_gaps"):
-            rows = manifest.get(field, [])
+            rows = [row for row in manifest.get(field, [])
+                    if row.get("id", row.get("item_id")) in subjects
+                    or subjects.intersection(row.get("attributes", {}).get("source_subject_ids", []))]
             lines.append(f"{field}[{len(rows)}]{{entry}}:")
             lines.extend("  " + sanitize_toon_value(json.dumps(row, sort_keys=True)) for row in rows)
     rendered = "\n".join(lines)

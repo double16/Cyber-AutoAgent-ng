@@ -373,3 +373,8 @@ Planning succeeds with an OK status; exceptions and task creation failure reason
 The `inventory_manifest_scope_filter` diagnostic has ERROR status when entries are rejected
 (and OK when none are rejected). The `generation_failure` diagnostic has ERROR status with
 the exhaustion classification.
+
+Mapping compares observed responses across assigned identities without requiring known access policy
+or a successful owner baseline. Identical responses and HTTP denials are valid observations, not
+proof of authorization enforcement. Missing execution, unavailable identities and unsafe unexecuted
+requests remain partial failures with explicit coverage gaps.
