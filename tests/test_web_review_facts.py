@@ -267,3 +267,17 @@ def test_repair_uses_journal_digest_when_validation_summary_is_truncated(scenari
     else:
         with pytest.raises(PublicationValidationError):
             validate_repair_publication(task, [reference], [outcome], rejected, load)
+
+
+def test_review_facts_bind_accepted_publication_and_unresolved_outcomes():
+    task = SimpleNamespace(acceptance=SimpleNamespace(criteria=[], basis=SimpleNamespace(procedure=None)),
+                           recovery_context={"inventory_resolution": True, "inventory_assignment": [
+                               {"item_id": "subject", "target_id": "target"}]})
+    accepted = SimpleNamespace(status="satisfied", evidence_refs=["artifact:repair.json"])
+    manifest = {"items": [], "unassessed_gaps": [
+        {"item_id": "subject", "target_id": "target", "reason": "Missing source binding"}]}
+    text = review_facts(task, [], lambda reference: (manifest, "digest"), [accepted])
+    assert "artifact:repair.json,digest,true" in text
+    assert "subject_outcomes" in text
+    assert "unresolved" in text
+    assert "unrelated mutable inventory_manifest.json need not contain these subjects" in text

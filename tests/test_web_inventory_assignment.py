@@ -452,3 +452,58 @@ def test_resolved_inputs_require_original_contract_and_binding_provenance(defect
         assert len(executable) == 1
         assert executable[0].acceptance.basis.item_ids == ("resolved",)
         assert executable[0].acceptance.criteria[0].execution_requirements
+
+
+def test_invalid_evidence_metadata_requires_resolution_without_execution():
+    from modules.operation_plugins.web.inventory_assignment import classify_subject, execution_usage, needs_resolution
+
+    item = {"kind": "endpoint", "value": "http://example.test/", "attributes": {
+        "request_usage": {"method": "GET", "url": "http://example.test/"},
+        "input_binding_evidence": ["artifact:source.json", {"evidence": "invalid"}],
+    }}
+    assert classify_subject(item)["reason"] == "invalid_evidence_metadata"
+    assert needs_resolution(item)
+    assert execution_usage(item) is None
+
+
+@pytest.mark.parametrize("completed,gaps", [(False, False), (True, False), (False, True)])
+def test_reset_history_does_not_suppress_fresh_resolution(completed, gaps):
+    from modules.operation_plugins.web.inventory_assignment import discovery_subject_state
+
+    items = [subject("candidate")]
+    original = assign_inventory_tasks([template(items)], [], loader(items))[0]
+    archived = replace(original, status="replanned", recovery_context={
+        **original.recovery_context, "inventory_retry_attempt": 2,
+        "inventory_completion": {
+            "subject_outcomes": [{"item_id": "candidate"}] if completed else [],
+            "unresolved_gaps": [{"item_id": "candidate"}] if gaps else [],
+        },
+    })
+    key = original.recovery_context["inventory_assignment"][0]["subject_key"]
+    assert discovery_subject_state(key, [archived], 3) == "unassigned"
+    fresh = assign_inventory_tasks([template(items)], [archived], loader(items))
+    assert len(fresh) == 1
+    assert fresh[0].task_uid == original.task_uid + ":reset:1"
+    assert fresh[0].replacement_of is None
+
+
+def test_reset_history_does_not_suppress_runnable_partition():
+    items = [subject("usage", request_usage=request_usage("GET", "https://target.test/api"))]
+    original = assign_inventory_tasks([template(items)], [], loader(items))[0]
+    assert assign_inventory_tasks([template(items)], [original], loader(items)) == []
+    fresh = assign_inventory_tasks([template(items)], [replace(original, status="replanned")], loader(items))
+    assert len(fresh) == 1
+    assert fresh[0].task_uid == original.task_uid + ":reset:1"
+
+
+def test_reset_assignment_ids_preserve_multiple_archives_and_current_deduplication():
+    items = [subject("candidate")]
+    original = assign_inventory_tasks([template(items)], [], loader(items))[0]
+    archive = replace(original, status="replanned")
+    first = assign_inventory_tasks([template(items)], [archive], loader(items))[0]
+    assert assign_inventory_tasks([template(items)], [archive, first], loader(items)) == []
+    second = assign_inventory_tasks(
+        [template(items)], [archive, replace(first, status="replanned")], loader(items),
+    )[0]
+    assert second.task_uid == original.task_uid + ":reset:2"
+    assert archive.status == "replanned"

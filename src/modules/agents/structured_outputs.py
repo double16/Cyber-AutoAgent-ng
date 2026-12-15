@@ -454,6 +454,7 @@ class ComparisonCitationRegistry:
                 values = record.get(name, [])
                 if (not isinstance(values, list) or len(values) > len(mapping)
                         or any(not isinstance(value, str) or value not in mapping for value in values)):
-                    raise ValueError("Unknown, stale, foreign, or excessive comparison citation IDs")
+                    raise ValueError("Unknown, stale, foreign, or excessive comparison citation IDs "
+                                     f"in {name}; eligible IDs: {sorted(mapping)}")
                 record[name] = list(dict.fromkeys(mapping[value] for value in values))
         return result

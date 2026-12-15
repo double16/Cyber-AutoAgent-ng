@@ -14,6 +14,7 @@ from modules.tools.memory import (
     AcceptanceCriterion,
     DiscoveryProcedure,
     EvidenceRequirement,
+    current_workflow_tasks,
 )
 
 
@@ -33,6 +34,13 @@ def needs_resolution(item: dict) -> bool:
 def classify_subject(item: dict) -> dict:
     """Classify declarations without inferring request formats or server behavior."""
     attributes = item.get("attributes", {})
+    for reference_field in ("input_binding_evidence", "implementation_refs"):
+        references = attributes.get(reference_field, [])
+        if not isinstance(references, list) or not all(
+            isinstance(reference, str) and reference.startswith(("artifact:", "artifact_id:"))
+            for reference in references
+        ):
+            return {"kind": "discovery_candidate", "reason": "invalid_evidence_metadata"}
     usage = attributes.get("request_usage")
     if usage:
         if request_contract_diagnostics(usage):
@@ -49,6 +57,8 @@ def classify_subject(item: dict) -> dict:
 
 def execution_usage(item: dict, *, navigation: bool = False) -> dict | None:
     """Navigation GETs are explicit accessibility work, never application operations."""
+    if classify_subject(item)["reason"] == "invalid_evidence_metadata":
+        return None
     usage = item.get("attributes", {}).get("request_usage")
     if usage:
         return usage
@@ -72,16 +82,16 @@ def subject_key(item: dict, items: dict) -> str:
     attributes = item.get("attributes", {})
     owner = items.get(attributes.get("endpoint_id"), {})
     identity = [item.get("target_id"), item.get("kind"), item.get("value"), owner.get("value"),
-                sorted(attributes.get("implementation_refs", []))]
+                sorted(attributes.get("implementation_refs", []), key=lambda value: json.dumps(value, sort_keys=True))]
     if attributes.get("request_usage"):
         identity.extend([attributes["request_usage"], attributes.get("usage_evidence", []),
-                         sorted(attributes.get("input_binding_evidence", []))])
+                         sorted(attributes.get("input_binding_evidence", []), key=lambda value: json.dumps(value, sort_keys=True))])
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
 
 def discovery_subject_state(key: str, tasks: list, phase: int) -> str:
     """Classify assignment and completion from controller-owned discovery task state."""
-    related = [task for task in tasks if task.phase == phase
+    related = [task for task in current_workflow_tasks(tasks) if task.phase == phase
                and task.recovery_context.get("inventory_resolution")
                and any(row.get("subject_key") == key
                        for row in task.recovery_context.get("inventory_assignment", []))]
@@ -113,6 +123,17 @@ def assign_inventory_tasks(tasks: list, existing: list, load_manifest) -> list:
     Frozen source snapshots are never changed. Discovery-only subjects produce an artifact
     mapping task once per snapshot/subject set, independent of authentication comparison fan-out.
     """
+    archived_ids = {task.task_uid for task in existing if task.status == "replanned"}
+
+    def fresh_uid(base):
+        candidate = base
+        generation = 0
+        while candidate in archived_ids:
+            generation += 1
+            candidate = f"{base}:reset:{generation}"
+        return candidate
+
+    existing = current_workflow_tasks(existing)
     result = []
     known = {task.task_uid for task in existing}
     for task in tasks:
@@ -168,7 +189,7 @@ def assign_inventory_tasks(tasks: list, existing: list, load_manifest) -> list:
                         task.target_scope, sorted(task.target_ids), context.get("authentication_requirement"),
                         task.auth_context]
             partition_key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:20]
-            task_uid = f"http-{partition}:{partition_key}"
+            task_uid = fresh_uid(f"http-{partition}:{partition_key}")
             equivalent = any(
                 prior.phase == task.phase and prior.acceptance.basis.snapshot_hash == digest
                 and set(prior.acceptance.basis.item_ids) == set(partition_items)
@@ -192,7 +213,7 @@ def assign_inventory_tasks(tasks: list, existing: list, load_manifest) -> list:
             continue
         key = hashlib.sha256(json.dumps([task.phase, digest, sorted(candidates),
                                            sorted(row["subject_key"] for row in rows if row["item_id"] in candidates)]).encode()).hexdigest()[:24]
-        uid = f"inventory-resolution:{key}"
+        uid = fresh_uid(f"inventory-resolution:{key}")
         matching = [item for item in existing if item.task_uid == uid]
         if matching and any(item.status in {"pending", "active"} or (
             item.status == "done" and item.recovery_context.get("inventory_completion", {}).get("subject_outcomes")
@@ -283,6 +304,11 @@ def discovery_review(manifest: dict, assignments: list) -> dict:
             attributes = item.get("attributes", {})
             links = attributes.get("source_subject_ids", [])
             if item.get("target_id") == target and isinstance(links, list) and identifier in links:
+                if classify_subject(item)["reason"] == "invalid_evidence_metadata" and not valid_gaps:
+                    input_errors.append({"item_id": identifier, "target_id": target,
+                                         "code": "missing_binding_evidence", "field": "attributes.evidence",
+                                         "reason": "Evidence metadata requires canonical artifact-reference strings"})
+                    continue
                 diagnostics = request_contract_diagnostics(attributes["request_usage"]) if (
                     "request_usage" in attributes) else []
                 if diagnostics and not valid_gaps:

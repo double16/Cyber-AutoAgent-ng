@@ -2617,6 +2617,8 @@ class MultiAgentWorkflowController:
             creation = self._create_tasks(plan, phase)
             task_word = "task" if creation.created_count == 1 else "tasks"
             creation_summary = f"Phase {phase.id} task creation: created {creation.created_count} {task_word}."
+            if creation.failure_reason:
+                creation_summary += f" Coverage incomplete: {creation.failure_reason}"
             self._log_workflow("%s", creation_summary)
             self._emit_workflow_event({"type": "output", "content": creation_summary})
             if phase.task_creation_mode == "hypothesis_dependent" and creation.batch_count == 0:
@@ -14657,9 +14659,10 @@ applicability or a finding, and published proof of concepts must not be executed
         for field_name in ("operation_evidence_refs", "comparison_evidence_refs"):
             refs = [canonical_artifact_reference(ref) for ref in getattr(assessment, field_name)]
             if not set(refs) <= allowed:
-                raise ValueError(f"comparison_assessment {field_name} contains unauthorized evidence")
+                raise ValueError(f"comparison_assessment {field_name} contains unauthorized evidence: "
+                                 f"{sorted(set(refs) - allowed)}; eligible references: {sorted(allowed)}")
             if assessment.outcome == "supported" and not refs:
-                raise ValueError(f"Supported comparisons require {field_name}")
+                raise ValueError(f"Supported comparisons require {field_name}; eligible references: {sorted(allowed)}")
             setattr(assessment, field_name, list(dict.fromkeys(refs)))
         from modules.operation_plugins.web.comparison import reject_inventory_comparison_evidence
 
@@ -14799,9 +14802,7 @@ applicability or a finding, and published proof of concepts must not be executed
         if comparison_required:
             reviewable, omitted = self._task_evaluator_artifact_review(task, resolved_acceptance_results)
             comparison_refs = [item["artifact_ref"] for item in [*reviewable, *omitted]]
-            comparison_refs.extend(
-                ref for ref in task.acceptance.basis.source_refs if ref.startswith(("artifact:", "artifact_id:"))
-            )
+            comparison_refs = sorted(set(comparison_refs))
         if self._is_hypothesis_producer(task):
             try:
                 publication_review(task, self.runtime.operation_id)
@@ -14874,7 +14875,7 @@ applicability or a finding, and published proof of concepts must not be executed
                 investigation=True,
             ) if not review_binding else None)
             decision_contract = (self._task_evaluator_prompt(
-                plan, phase, task, decision_only=True,
+                plan, phase, task, acceptance_results=resolved_acceptance_results, decision_only=True,
             ) if investigation_prompt is not None else None)
             citation_context = ""
             if comparison_required:
@@ -14896,7 +14897,8 @@ applicability or a finding, and published proof of concepts must not be executed
             evaluator_prompt += citation_context
             if investigation_prompt is not None:
                 evaluator_prompt = StructuredReviewPrompt(
-                    evaluator_prompt, investigation_prompt, decision_contract=decision_contract + citation_context,
+                    evaluator_prompt, investigation_prompt + citation_context,
+                    decision_contract=decision_contract + citation_context,
                 )
         except WorkflowInvariantError as error:
             return WorkflowDecision(
@@ -16061,18 +16063,80 @@ applicability or a finding, and published proof of concepts must not be executed
                 lines.extend(f"- {reference}" for reference in refs)
         return "\n".join(lines)
 
-    @staticmethod
-    def _phase_evaluator_tools() -> list[Any]:
-        """Phase evaluation is based solely on controller-provided durable state."""
+    def _phase_evaluator_tools(self) -> list[Any]:
+        """Expose optional inspection of the current evaluation snapshot only."""
+        refs = self.__dict__.get("_phase_review_refs", [])
+        if not refs:
+            return []
+        return [
+            create_bounded_artifact_reader(
+                max_reads=8, max_reads_per_artifact=4, max_lines_per_read=200,
+                context_window_tokens=self._artifact_context_window_tokens(),
+                allowed_artifact_refs=refs, max_output_chars=self._artifact_router_max_chars(),
+            ),
+            create_bounded_artifact_searcher(
+                max_searches=8, max_searches_per_artifact=4,
+                allowed_artifact_refs=refs, max_output_chars=self._artifact_router_max_chars(),
+            ),
+        ]
 
-        return []
+    def _phase_review_context(self, phase_id: int) -> str:
+        """Freeze detailed records outside the initial prompt; inspection is optional."""
+        tasks = current_workflow_tasks(self.state.list_tasks(phase=phase_id))
+        records = [
+            {"task": task.to_dict(), "acceptance_results": [
+                result.to_dict() for result in self.state.list_task_acceptance_results(task.task_uid)
+            ]}
+            for task in tasks
+        ]
+        counts = json.loads(self._phase_acceptance_ledger(phase_id).splitlines()[0])
+        counts["pending_task_count"] = sum(task.status == "pending" for task in tasks)
+        groups = Counter(
+            (task.status, result.status, result.disposition)
+            for task in tasks
+            for result in self.state.list_task_acceptance_results(task.task_uid)
+        )
+        counts["dispositions"] = [
+            {"task_status": key[0], "acceptance_status": key[1], "disposition": key[2], "count": value}
+            for key, value in sorted(groups.items())
+        ]
+        unresolved = [task for task in tasks if task.status not in {"done", "superseded"}]
+        counts["unresolved_examples"] = [
+            {"task_uid": task.task_uid, "status": task.status,
+             "reason_excerpt": str(task.status_reason or "")[:160]}
+            for task in unresolved[:8]
+        ]
+        counts["unresolved_examples_omitted"] = max(0, len(unresolved) - 8)
+        self._phase_review_refs = []
+        try:
+            relative = Path("artifacts") / "phase_evaluations" / uuid.uuid4().hex
+            directory = Path(_operation_output_root()) / relative
+            directory.mkdir(parents=True, exist_ok=False)
+            for name, content in (
+                ("ledger.json", json.dumps(records, ensure_ascii=False, indent=2)),
+                ("memories.toon", self._memory_summary()),
+            ):
+                (directory / name).write_text(content, encoding="utf-8")
+                self._phase_review_refs.append(f"artifact:{relative.as_posix()}/{name}")
+        except OSError:
+            self._phase_review_refs = []
+        span = otel_trace.get_current_span()
+        span.set_attribute("workflow.phase.evaluation.task_count", len(tasks))
+        span.set_attribute("workflow.phase.evaluation.detail_refs", self._phase_review_refs)
+        span.set_attribute("workflow.phase.evaluation.summary_chars", len(json.dumps(counts)))
+        span.set_attribute("workflow.phase.evaluation.omitted_examples", counts["unresolved_examples_omitted"])
+        return (
+            json.dumps(counts, sort_keys=True)
+            + "\nOptional detail files: " + (", ".join(self._phase_review_refs) or "unavailable")
+            + "\nInspection is optional. Zero reads never prevents done or incurs a penalty. "
+            "Judge actual coverage and contradictions, independently of tool usage."
+        )
 
     def _evaluator_system_prompt(self) -> str:
         return """## Evaluator Role Boundary
 Classify existing work only; Python owns execution and workflow transitions. Task evaluators may use
 read_artifact, search_artifact, read_inspection_result, or get_inventory_item only for supplied task-local
-references within controller limits. Phase evaluators
-have no tools.
+references within controller limits. Phase evaluators may optionally read or search supplied evaluation snapshot files.
 Return only the requested JSON decision, with at most three concrete evidence gaps and no analysis or Markdown."""
 
     def _task_evaluator_system_prompt(self) -> str:
@@ -16178,6 +16242,7 @@ Return only the requested JSON decision, with at most three concrete evidence ga
                     "batch_total": batch.total,
                 }
                 current_response = None
+                submitted_successfully = False
                 failure_fingerprint = None
                 response_fingerprint = None
                 self._emit_workflow_activity(
@@ -16219,6 +16284,7 @@ Return only the requested JSON decision, with at most three concrete evidence ga
                     repair_guard.capture(validated.tasks)
                     try:
                         result = json.loads(submit_tasks(validated.tasks))
+                        submitted_successfully = True
                     finally:
                         rejected_proposals = repair_guard.last_submitted_signature or json.dumps(
                             payload.get("tasks", []), ensure_ascii=False, sort_keys=True
@@ -16280,9 +16346,25 @@ Return only the requested JSON decision, with at most three concrete evidence ga
                 after_batch_actionable = len(
                     self.state.list_tasks(phase=phase.id, status=["active", "pending"])
                 )
-                if after_batch_actionable > before_batch_actionable:
+                assigned = self._task_creation_assigned_item_ids(phase.id, batch.snapshot_ref)
+                missing = sorted(batch.item_ids - assigned)
+                if (not missing and batch.item_ids) or (
+                    after_batch_actionable > before_batch_actionable and not batch.item_ids
+                ):
                     batch_failure_reason = ""
                     break
+                if missing and submitted_successfully:
+                    batch_failure_reason = f"Incomplete task assignment; missing_item_ids={missing}"
+                    correction_history.append(batch_failure_reason)
+                    remaining_batch = replace(batch, groups=tuple(
+                        (target, kind, label, tuple(item for item in ids if item in missing))
+                        for target, kind, label, ids in batch.groups if set(ids) & set(missing)
+                    ))
+                    repair_guard = TaskProposalRepairGuard()
+                    submit_tasks = self._task_creator_submitter(phase, remaining_batch, repair_guard=repair_guard)
+                    prompt = self._task_creator_prompt(plan, phase, remaining_batch)
+                    rejected_proposals = ""
+
                 if not previous_attempt_max_tokens and batch_failure_reason and response_fingerprint is not None:
                     failure_signature = (failure_fingerprint, response_fingerprint)
                     if failure_signature == previous_failure_signature:
@@ -16304,7 +16386,7 @@ Return only the requested JSON decision, with at most three concrete evidence ga
             after_batch_actionable = len(self.state.list_tasks(phase=phase.id, status=["active", "pending"]))
             batch_created = max(0, after_batch_actionable - before_batch_actionable)
             assigned_item_ids = self._task_creation_assigned_item_ids(phase.id, batch.snapshot_ref)
-            batch_complete = batch_created > 0 or bool(batch.item_ids and batch.item_ids <= assigned_item_ids)
+            batch_complete = (batch.item_ids <= assigned_item_ids if batch.item_ids else batch_created > 0)
             missing_item_ids = sorted(batch.item_ids - assigned_item_ids)
             if not batch_complete:
                 failed_batch_count += 1
@@ -16323,6 +16405,15 @@ Return only the requested JSON decision, with at most three concrete evidence ga
                     f"batch {batch.index}/{batch.total}: {batch_failure_reason}; "
                     f"missing_item_ids={','.join(missing_item_ids[:20])}"
                 )
+            self._emit_workflow_event({
+                "type": "task_creation_coverage", "phase_id": phase.id,
+                "batch_index": batch.index, "batch_total": batch.total,
+                "eligible_item_count": len(batch.item_ids),
+                "accounted_item_count": len(batch.item_ids & assigned_item_ids),
+                "missing_item_count": len(missing_item_ids), "missing_item_ids": missing_item_ids,
+                "durable_created_count": batch_created,
+                "outcome": "complete" if batch_complete else "incomplete",
+            })
             self._log_workflow(
                 "task creator batch finished phase=%s batch=%s/%s created_count=%s attempts=%s "
                 "missing_item_count=%s failure=%s",
@@ -16614,26 +16705,7 @@ Return only the requested JSON decision, with at most three concrete evidence ga
         for snapshot_ref in snapshot_refs:
             manifest, snapshot_hash = self._load_controller_inventory_manifest(plan, snapshot_ref)
             snapshot_ref = _publish_inventory_snapshot(snapshot_ref, manifest)
-            assigned_ids = {
-                item_id
-                for task in self.state.list_tasks(phase=phase.id)
-                if task.status in {"active", "pending", "done"}
-                and task.acceptance.basis.snapshot_hash == snapshot_hash
-                for item_id in task.acceptance.basis.item_ids
-            }
-            assigned_ids.update(
-                row["item_id"]
-                for task in self.state.list_tasks(phase=phase.id)
-                if (task.status in {"active", "pending"} or (
-                    task.status == "done" and task.recovery_context.get("inventory_completion", {}).get("subject_outcomes")
-                ))
-                and task.recovery_context.get("inventory_assignment_source", {}).get("sha256") == snapshot_hash
-                for row in task.recovery_context.get("inventory_assignment", [])
-            )
-            if str(getattr(self.runtime.config, "module", "")) == "web":
-                from modules.operation_plugins.web.inventory_assignment import investigated_discovery_ids
-
-                assigned_ids.update(investigated_discovery_ids(manifest, self.state.list_tasks(), phase.id))
+            assigned_ids = self._task_creation_assigned_item_ids(phase.id, snapshot_ref)
             groups = [
                 (target_id, kind, label, tuple(item_ids))
                 for target_id, kind, label, item_ids in _coverage_route_groups(
@@ -16738,7 +16810,15 @@ Return only the requested JSON decision, with at most three concrete evidence ga
         mapping_coverage = []
         route_candidates = []
         for reference in sorted(set(references)):
-            manifest, _snapshot_hash = self._load_controller_inventory_manifest(plan, reference)
+            try:
+                manifest, _snapshot_hash = self._load_controller_inventory_manifest(plan, reference)
+            except (OSError, TypeError, ValueError, KeyError) as error:
+                gaps.append({"artifact_ref": reference, "reason": "Invalid merge source", "diagnostic": str(error)})
+                self._emit_workflow_event({
+                    "type": "inventory_manifest_merge_rejection", "source_phase": source_phase,
+                    "artifact_ref": reference, "reason": str(error),
+                })
+                continue
             loaded.append((reference, manifest))
             for gap in manifest.get("unassessed_gaps", []):
                 if gap not in gaps:
@@ -16934,13 +17014,47 @@ Return only the requested JSON decision, with at most three concrete evidence ga
             _manifest, snapshot_hash = self._load_controller_inventory_manifest(plan, snapshot_ref)
         except ValueError:
             return set()
-        return {
-            item_id
-            for task in self.state.list_tasks(phase=phase_id)
-            if task.status in {"active", "pending", "done"}
-            and task.acceptance.basis.snapshot_hash == snapshot_hash
-            for item_id in task.acceptance.basis.item_ids
-        }
+        tasks = [task for task in current_workflow_tasks(self.state.list_tasks(phase=phase_id))
+                 if task.status in {"active", "pending", "done"}
+                 and (task.acceptance.basis.snapshot_hash == snapshot_hash
+                      or task.recovery_context.get("inventory_assignment_source", {}).get("sha256") == snapshot_hash)]
+
+        def assigned_ids(task):
+            if task.acceptance.basis.snapshot_hash == snapshot_hash:
+                return set(task.acceptance.basis.item_ids)
+            return {row["item_id"] for row in task.recovery_context.get("inventory_assignment", [])}
+
+        assigned = {item_id for task in tasks for item_id in assigned_ids(task)}
+        phase = next(item for item in plan.phases if item.id == phase_id)
+        contract = self._phase_task_contract(phase)
+        if contract is None or not contract.mapping_workstreams:
+            return assigned
+        # Resolution is independent of execution and authentication fan-out.
+        resolved = set()
+        if contract.module == "web":
+            from modules.operation_plugins.web.inventory_assignment import investigated_discovery_ids
+
+            resolved = investigated_discovery_ids(_manifest, self.state.list_tasks(), phase_id)
+        complete = set(resolved)
+        for item_id in assigned - resolved:
+            owners = [task for task in tasks if item_id in assigned_ids(task)]
+            if any(task.recovery_context.get("inventory_resolution") for task in owners):
+                complete.add(item_id)
+                continue
+            required = set(contract.mapping_workstreams)
+            minimum = contract.min_mapping_tasks
+            if owners and all(task.recovery_context.get("http_execution_kind") == "navigation" for task in owners):
+                removed = required & set(contract.authentication_comparison_workstreams)
+                required -= removed
+                minimum = max(0, minimum - len(removed))
+            streams = {self._task_planning_workstream(task) for task in owners}
+            if len(required & streams) < minimum:
+                continue
+            if any(self._expand_authentication_comparisons(plan, phase, [task], tasks) for task in owners
+                   if self._task_planning_workstream(task) in contract.authentication_matrix_workstreams):
+                continue
+            complete.add(item_id)
+        return complete
 
     @staticmethod
     def _task_creation_batch_toon(
@@ -17492,7 +17606,7 @@ evidence, or restate the plan. Return only the structured payload.{finding_conte
             from modules.operation_plugins.web.inventory_assignment import assign_inventory_tasks
 
             refreshed = []
-            for prior in existing:
+            for prior in current_workflow_tasks(existing):
                 if (prior.recovery_context.get("inventory_resolution")
                         and not prior.recovery_context.get("inventory_completion", {}).get("subject_outcomes")):
                     completion = self._inventory_discovery_completion(self.state.get_plan(), prior, prior.status)
@@ -17501,7 +17615,7 @@ evidence, or restate the plan. Return only the structured payload.{finding_conte
                             "inventory_completion": completion,
                         })
                 refreshed.append(prior)
-            existing = refreshed
+            existing = refreshed + [prior for prior in existing if prior.status == "replanned"]
             tasks = assign_inventory_tasks(tasks, existing, _load_inventory_manifest)
             if assignment_transformer is not None:
                 return assignment_transformer(tasks, existing)
@@ -17523,7 +17637,7 @@ evidence, or restate the plan. Return only the structured payload.{finding_conte
             execution_owner_resolver=self._controller_web_baseline_execution_owner,
             task_transformer=transform,
             proposal_preflight_validator=lambda proposals: self._validate_generated_task_proposals(phase, proposals),
-            reject_duplicate_proposals=True,
+            reject_duplicate_proposals=not bool(batch.snapshot_ref),
             repair_guard=repair_guard,
             invocation_observer=observe_preflight,
             task_sink=task_sink,
@@ -20187,6 +20301,10 @@ Resolved context window: {int(getattr(self.runtime, "prompt_token_limit", 48_000
 Create the active phase's work for every listed atomic route group and no work outside this batch.
 {hypothesis_batch_rule}{grouping_rule}
 Python expands every submitted proposal into one route-scoped task for every listed group.
+Python retains current assignments and deduplicates snapshot resubmissions. Correction batches contain only
+subjects still missing applicable workstreams or identity comparisons. Archived reset tasks do not satisfy coverage.
+Creation is complete only when every eligible subject has current assignments or validated resolution outcomes;
+creating some tasks does not establish complete coverage. Resolution outcomes do not establish execution.
 The proposal objective and criterion must describe the active phase's distinct work. Do not use generic "assess
 endpoint" or "assess frozen inventory" wording.
 {self._task_creation_batch_toon(batch.groups)}
@@ -20785,9 +20903,12 @@ Return JSON only: {{"status":"done|partial_failure|blocked","reason": string,"in
   Keep instructions within the same task boundary and omit or return an empty string when no further task work is needed.
 
 """
-        if decision_only:
-            return decision_contract + self._comparison_assessment_prompt(phase, task)
         from modules.operation_plugins.web.review_facts import review_facts
+
+        if decision_only:
+            return (decision_contract + self._comparison_assessment_prompt(phase, task)
+                    + "\nController publication review facts:\n"
+                    + review_facts(task, tool_outcomes or [], _load_inventory_manifest, resolved_acceptance_results))
 
         module_review_facts = ""
         if str(getattr(self.runtime.config, "module", "") or "") == "web":
@@ -20871,7 +20992,7 @@ Return JSON only: {{"status":"done|partial_failure|blocked","reason": string,"in
 terminal classification; `continue` is invalid.\n"""
         return f"""Review existing evidence and classify the active phase; do not perform phase work, execute tasks, pursue
 the operation objective, modify artifacts, or gather new evidence. Apply the module termination policy only as decision
-criteria. No tools are available.
+criteria. Optional read_artifact and search_artifact inspect supplied evaluation files only.
 
 Return JSON only: {{"status":{status_contract},"reason": string}}. Use done only when phase
 criteria are evidence-backed. Use partial_failure when the phase produced useful evidence but should not consume more
@@ -20901,7 +21022,7 @@ Do not return `continue` merely because work is incomplete when the task history
 {plan.constraints_to_toon()}
 
 ## Canonical task acceptance ledger
-{self._phase_acceptance_ledger(phase.id)}
+{self._phase_review_context(phase.id)}
 Summaries marked as excerpts and omitted evidence references remain complete in durable storage. Recorded acceptance
 is authoritative workflow state, not fresh semantic verification. Artifact availability alone does not establish
 support. Do not infer unshown content or turn missing detail into a supported conclusion.
@@ -20910,7 +21031,7 @@ support. Do not infer unshown content or turn missing detail into a supported co
 {self._memory_prompt_guidance()}
 
 ## Eligible Semantic Memories
-{self._memory_summary()}
+Available in the optional evaluation detail files.
 """
 
     def _tool_catalog(self, structure_name: str, tools: list[Any]) -> str:

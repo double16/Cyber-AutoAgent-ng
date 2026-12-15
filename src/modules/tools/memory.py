@@ -8431,6 +8431,18 @@ def _load_inventory_manifest(
                 "must be an object"
             )
             continue
+        for reference_field in ("input_binding_evidence", "implementation_refs"):
+            if reference_field not in attributes:
+                continue
+            references = attributes[reference_field]
+            if not isinstance(references, list) or not all(
+                isinstance(reference, str) and reference.startswith(("artifact:", "artifact_id:"))
+                for reference in references
+            ):
+                diagnostics.append(
+                    f"inventory manifest item {item_id} reference_field attributes.{reference_field} "
+                    "must be a list of artifact-reference strings"
+                )
         try:
             _normalize_inventory_interaction(item_id, attributes)
         except ValueError as error:

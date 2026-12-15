@@ -213,3 +213,21 @@ def test_nested_runtime_schema_advertises_canonical_values(publication_case):
     value = attributes["request_usage"]["properties"]["parameters"]["items"]["properties"]["value"]
     assert "literal" in value["properties"]["state"]["enum"]
     assert value["allOf"][0]["then"]["required"] == ["value"]
+
+
+@pytest.mark.parametrize("reference_field", ["input_binding_evidence", "implementation_refs"])
+def test_manifest_writer_rejects_mixed_reference_metadata(publication_case, reference_field):
+    from modules.tools.recon_inventory_manifest import write_inventory_manifest
+
+    _service, manifest, _recorder = repair_service(publication_case)
+    manifest["items"][0]["attributes"][reference_field] = ["artifact:contract.json", {"evidence": "invalid"}]
+    with pytest.raises(ValueError, match="list of artifact-reference strings"):
+        write_inventory_manifest("artifacts/rejected-metadata.json", manifest)
+
+
+def test_subject_identity_does_not_crash_on_malformed_historical_metadata():
+    from modules.operation_plugins.web.inventory_assignment import subject_key
+
+    item = {"id": "subject", "attributes": {"request_usage": {"method": "GET"},
+            "input_binding_evidence": ["artifact:contract.json", {"evidence": "invalid"}]}}
+    assert subject_key(item, {}) == subject_key(deepcopy(item), {})

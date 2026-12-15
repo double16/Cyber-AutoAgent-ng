@@ -16834,6 +16834,8 @@ def test_snapshot_batch_prompt_requires_separate_coverage_families(monkeypatch):
     assert "Choose one stable non-empty workstream for each independently executable coverage family" in prompt
     assert "Live Tool Context" in prompt
     assert "every submitted proposal into one route-scoped task" in prompt
+    assert "Archived reset tasks do not satisfy coverage" in prompt
+    assert "creating some tasks does not establish complete coverage" in prompt
     assert "distinct non-empty `workstream`" in prompt
 
 
@@ -17684,7 +17686,7 @@ def test_workflow_prompts_serialize_single_tasks_and_phases_as_json():
     assert "## Existing Tasks Across All Phases\ntask_phase_status_counts[1]" in creator_prompt
     assert "task_creation_relevant_tasks[1]" in creator_prompt
     assert '## Canonical task acceptance ledger\n{"acceptance_status_counts"' in phase_evaluator_prompt
-    assert "criteria[1]{task_uid,task_status,criterion_id" in phase_evaluator_prompt
+    assert '"criterion_count": 1' in phase_evaluator_prompt
 
 
 def test_phase_evaluator_uses_accepted_artifact_instead_of_predicted_task_evidence(
@@ -17735,7 +17737,12 @@ def test_phase_evaluator_uses_accepted_artifact_instead_of_predicted_task_eviden
     decision = controller._evaluate_phase(_plan(), _plan().phases[0])
 
     assert decision.status == "done"
-    assert "artifact:artifacts/accepted.json" in captured["prompt"]
+    from pathlib import Path
+
+    from modules.tools.memory import _operation_output_root
+
+    ledger_path = Path(_operation_output_root()) / controller._phase_review_refs[0].removeprefix("artifact:")
+    assert "artifact:artifacts/accepted.json" in ledger_path.read_text()
     assert str(accepted_artifact) not in captured["prompt"]
     assert "read_path" not in captured["prompt"]
     assert "artifact:artifacts/predicted.json" not in captured["prompt"]
@@ -19518,7 +19525,7 @@ def test_phase_evaluator_receives_module_termination_policy():
 
     assert decision.status == "done"
     assert captured["role"] == "phase_evaluator"
-    assert captured["tools"] == []
+    assert len(captured["tools"]) == 2
     assert "## Module Termination Policy" in captured["system_prompt"]
     assert "Require verified exploitability" in captured["system_prompt"]
     assert "Apply the module termination policy" in captured["prompt"]
@@ -23526,7 +23533,8 @@ def test_large_phase_ledger_preserves_all_criteria_and_stored_evidence(monkeypat
     assert [result.to_dict() for results in state.acceptance_results.values() for result in results] == before
     prompt = controller._phase_evaluator_prompt(plan, plan.phases[0])
     fitted = controller._fit_task_prompt_input("phase_evaluator", prompt, "system", [])
-    assert ledger in fitted
+    assert ledger not in fitted
+    assert "Zero reads never prevents done" in fitted
     assert "## Task history" not in prompt
     assert "Long narrative" not in prompt
     assert "Artifact availability alone does not establish" in prompt
@@ -24474,6 +24482,8 @@ def test_task_creation_reports_aggregate_persisted_count_once(monkeypatch, caplo
             controller.run()
     word = "task" if created_count == 1 else "tasks"
     expected = f"Phase 1 task creation: created {created_count} {word}."
+    if not created_count:
+        expected += " Coverage incomplete: Rejected batch"
     outputs = [event["content"] for event in controller.runtime.callback_handler.events
                if event["type"] == "output" and event.get("content", "").startswith("Phase 1 task creation:")]
     assert outputs == [expected]
@@ -26923,3 +26933,146 @@ def test_mapping_intent_survives_assembled_roles_and_prompt_fitting(mapping_capt
         assert "Required comparison assessment" not in fitted, role
         assert "Mapping comparison precedence" in fitted or "mapping assignment" in fitted, role
         assert "Missing execution" in fitted or "missing execution" in fitted or "partially failed" in fitted, role
+
+
+def test_inventory_merge_retains_invalid_source_as_gap(monkeypatch, tmp_path):
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(), budget=BudgetConfig(max_duration_minutes=60), state_store=FakeState(_plan()),
+        text_runner=lambda role, prompt, tools, system_prompt: "{}",
+    )
+    def load(plan, reference):
+        if reference == "artifact:invalid.json":
+            raise ValueError("input_binding_evidence must contain reference strings")
+        return {"items": [{"id": "valid", "kind": "endpoint", "target_id": "target-1",
+                           "value": "http://target.test/", "attributes": {}}]}, "digest"
+    monkeypatch.setattr(controller, "_load_controller_inventory_manifest", load)
+    monkeypatch.setattr(workflow_mod, "_operation_output_root", lambda: str(tmp_path))
+    monkeypatch.setattr(workflow_mod, "canonical_artifact_reference",
+                        lambda path: "artifact:" + str(Path(path).relative_to(tmp_path)))
+    monkeypatch.setattr(workflow_mod, "_load_inventory_manifest", lambda ref: ({}, "digest"))
+    reference = controller._merge_phase_inventory_manifests(_plan(), 3, ["artifact:valid.json", "artifact:invalid.json"])
+    payload = json.loads((tmp_path / reference.removeprefix("artifact:")).read_text())
+    assert len(payload["items"]) == 1
+    assert payload["unassessed_gaps"][0]["artifact_ref"] == "artifact:invalid.json"
+    assert "input_binding_evidence" in payload["unassessed_gaps"][0]["diagnostic"]
+
+
+@pytest.mark.parametrize("kind,value", [
+    ("endpoint", "https://target.test/api"), ("service", "tcp://target.test:443"),
+    ("file", "/workspace/source.py"),
+])
+@pytest.mark.parametrize("missing_stream,missing_identity", [(False, False), (True, False), (False, True)])
+def test_creation_accounting_requires_workstreams_and_identities(kind, value, missing_stream, missing_identity):
+    plan = _plan()
+    def task(uid, stream, status="pending"):
+        return TaskModel(uid, "Coverage", "Assess", phase=1, status=status,
+                         acceptance=AcceptanceContract(mode="coverage", criteria=(AcceptanceCriterion(
+                             id="capture", description="Capture evidence",
+                             evidence_requirements=(EvidenceRequirement(kind="artifact"),),
+                         ),), basis=AcceptanceBasis(
+                             kind="snapshot", description="Frozen", snapshot_hash="digest", item_ids=("item",),
+                             source_refs=("artifact:artifacts/source.json",),
+                         )), recovery_context={"stream": stream})
+    tasks = [task("baseline", "baseline"), task("old", "comparison", "replanned")]
+    if not missing_stream:
+        tasks.append(task("comparison", "comparison"))
+    controller = SimpleNamespace(
+        state=SimpleNamespace(get_plan=lambda: plan, list_tasks=lambda **kwargs: tasks),
+        _load_controller_inventory_manifest=lambda *args: ({"items": [{"id": "item", "kind": kind,
+                                                                        "value": value}]}, "digest"),
+        _phase_task_contract=lambda phase: SimpleNamespace(
+            module="generic", min_mapping_tasks=2, mapping_workstreams={"baseline", "comparison"},
+            authentication_comparison_workstreams={"comparison"},
+            authentication_matrix_workstreams={"comparison": ("account",)},
+        ),
+        _task_planning_workstream=lambda task: task.recovery_context["stream"],
+        _expand_authentication_comparisons=lambda *args: [object()] if missing_identity else [],
+    )
+    result = MultiAgentWorkflowController._task_creation_assigned_item_ids(
+        controller, 1, "artifact:artifacts/source.json",
+    )
+    assert result == (set() if missing_stream or missing_identity else {"item"})
+    # Discovery assignments use procedure acceptance and carry their frozen source separately.
+    tasks[:] = [Task("resolution", "Resolve", "Inspect", phase=1, status="pending", recovery_context={
+        "inventory_resolution": True, "inventory_assignment_source": {"sha256": "digest"},
+        "inventory_assignment": [{"item_id": "item"}],
+    })]
+    assert MultiAgentWorkflowController._task_creation_assigned_item_ids(
+        controller, 1, "artifact:artifacts/source.json",
+    ) == {"item"}
+
+
+
+@pytest.mark.parametrize("recover", [True, False])
+def test_partial_creation_retries_remaining_subjects_and_reports_coverage(monkeypatch, recover):
+    plan = _plan()
+    state = FakeState(plan)
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(env_ints={"CYBER_TASK_CREATOR_MAX_CORRECTIONS": 1}),
+        budget=BudgetConfig(max_duration_minutes=60), state_store=state,
+        structured_runner=lambda *args: _structured_task_payload(),
+    )
+    batch = TaskCreationBatch(1, 1, "artifact:artifacts/source.json", (
+        ("target-1", "endpoint", "one", ("one",)),
+        ("target-1", "endpoint", "two", ("two",)),
+    ), 100)
+    assigned = set()
+    submitted = []
+    events = []
+
+    def submitter(phase, current_batch, **kwargs):
+        def submit(proposals):
+            submitted.append(current_batch.item_ids)
+            if not assigned or recover:
+                item = sorted(current_batch.item_ids - assigned)[0]
+                assigned.add(item)
+                state.store_task(Task(item, "Coverage", "Assess", phase=1, status="pending"))
+                return json.dumps({"created_count": 1})
+            return json.dumps({"created_count": 0})
+        return submit
+
+    monkeypatch.setattr(controller, "_task_creation_batches", lambda *args: [batch])
+    monkeypatch.setattr(controller, "_validate_task_creation_feasibility", lambda *args: None)
+    monkeypatch.setattr(controller, "_task_creator_submitter", submitter)
+    monkeypatch.setattr(controller, "_task_creator_prompt", lambda *args: "Create remaining subjects")
+    monkeypatch.setattr(controller, "_task_creation_assigned_item_ids", lambda *args: set(assigned))
+    monkeypatch.setattr(controller, "_emit_workflow_event", events.append)
+    outcome = controller._create_tasks(plan, plan.phases[0])
+    assert submitted == [{"one", "two"}, {"two"}]
+    assert outcome.failed_batch_count == (0 if recover else 1)
+    assert bool(outcome.failure_reason) is not recover
+    coverage = next(event for event in events if event["type"] == "task_creation_coverage")
+    assert coverage["eligible_item_count"] == 2
+    assert coverage["missing_item_ids"] == ([] if recover else ["two"])
+    assert len(state.tasks) == (2 if recover else 1)
+
+
+@pytest.mark.parametrize("write_fails", [False, True])
+def test_phase_review_files_are_optional_and_complete(monkeypatch, tmp_path, write_fails):
+    import modules.agents.multi_agent_workflow as workflow
+
+    plan = _plan()
+    task = Task("review-task", "Review", "Inspect", phase=1, status="done",
+                acceptance=_artifact_acceptance())
+    state = FakeState(plan, tasks=[task])
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(), budget=BudgetConfig(max_duration_minutes=60), state_store=state,
+    )
+    monkeypatch.setattr(workflow, "_operation_output_root", lambda: str(tmp_path))
+    monkeypatch.setattr(controller, "_memory_summary", lambda: "full memory details")
+    if write_fails:
+        def fail(*args, **kwargs):
+            raise OSError("unavailable")
+        monkeypatch.setattr(workflow.Path, "mkdir", fail)
+    prompt = controller._phase_evaluator_prompt(plan, plan.phases[0])
+    assert "Zero reads never prevents done" in prompt
+    assert "full memory details" not in prompt
+    if write_fails:
+        assert "unavailable" in prompt
+        assert controller._phase_evaluator_tools() == []
+    else:
+        refs = controller._phase_review_refs
+        assert len(refs) == 2
+        ledger = tmp_path / refs[0].removeprefix("artifact:")
+        assert json.loads(ledger.read_text())[0]["task"]["task_uid"] == task.task_uid
+        assert (tmp_path / refs[1].removeprefix("artifact:")).read_text() == "full memory details"

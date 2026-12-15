@@ -69,13 +69,16 @@ def review_facts(task, outcomes: list, load_manifest, acceptance_results=()) -> 
     reviews = discovery_reviews(task, references, load_manifest)
     if reviews:
         lines.append("Discovery structure only; semantic support remains for review. "
-                     "Facts apply only to the named artifact and digest, not another copy.")
+                     "Facts apply only to the named accepted publication artifact and digest, not another copy. "
+                     "Frozen source inventories are investigation inputs, not replacement publications. "
+                     "An unrelated mutable inventory_manifest.json need not contain these subjects. "
+                     "An unresolved outcome preserves declarations and does not claim executable bindings.")
         lines.append(f"discovery_artifacts[{len(reviews)}]{{artifact_ref,sha256,validated}}:")
         for review in reviews:
             lines.append("  " + ",".join(sanitize_toon_value(str(review.get(key, "")).lower() if key == "validated"
                                                             else review.get(key, ""))
                                         for key in ("artifact_ref", "sha256", "validated")))
-            for field in ("subjects", "errors"):
+            for field in ("subjects", "subject_outcomes", "errors"):
                 rows = review.get(field, [])
                 if rows:
                     keys = tuple(rows[0])

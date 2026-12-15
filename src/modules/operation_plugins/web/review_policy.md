@@ -72,3 +72,11 @@ representation. Unresolved requests remain coverage gaps until their actual boun
 A literal-search miss does not contradict a composed client expression. Inspect the bound call site,
 constants and wrapper before concluding that a URL or binding is unsupported. Preserve uncertainty
 as a justified gap when the frozen criterion permits it; do not infer absence from search alone.
+
+Review the exact acceptance evidence artifact and digest identified by the controller. A task-specific
+validated publication is the publication under review; an unrelated mutable inventory_manifest.json
+need not contain its subjects unless the frozen criterion explicitly requires that path.
+When a frozen resolution criterion permits gaps, a retained symbolic declaration with an exact,
+evidence-backed unresolved gap is a valid unresolved outcome. It does not claim resolved inputs.
+Do not reject that outcome solely for missing concrete bindings or preserved symbolic source values.
+Review the gap reason against evidence. Resolution gaps never establish request or identity execution.

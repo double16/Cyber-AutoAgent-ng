@@ -2236,3 +2236,29 @@ bound expressions and preserve unresolved bindings as justified gaps where the c
 Gap-only repair submissions retain the exact assigned entries from the frozen snapshot in the new
 publication. Missing frozen entries remain errors. Repair submission instructions are supplied only
 to the repair cycle; normal task prompts retain their existing publication tools.
+
+Inventory merge rejects invalid source manifests with source-specific coverage gaps instead of
+terminating planning. Canonical artifact-reference metadata is validated before publication;
+malformed subjects are not executable. Historical evidence is never rewritten to satisfy validation.
+Task review uses accepted publication references and current digests, distinct from frozen source
+inventories. Explicit unresolved outcomes preserve symbolic declarations without claiming execution.
+Comparison investigation and final decision prompts share the same task-scoped citation registry
+and artifact-reader catalog. Invalid citations remain errors with eligible IDs supplied for correction.
+
+Phase resets archive tasks as `replanned`. Archived tasks do not suppress fresh inventory
+assignments or consume their retry attempts. Task creation checks remaining snapshot subjects
+after submission and retains an incomplete result when bounded correction attempts leave gaps.
+
+Creation accounting also checks required mapping workstreams and applicable identity comparisons.
+Resolution assignments and validated current resolution outcomes account for discovery subjects
+without claiming execution. Correction prompts use the remaining subject batch; snapshot submissions
+are idempotent so retained assignments survive correction. The `task_creation_coverage` event reports
+eligible, accounted, missing, and newly created counts separately.
+
+Fresh reset assignments use distinct task IDs when the original IDs are archived, preserving
+prior task records while keeping assignment deduplication stable within the new workflow.
+
+Phase evaluators receive aggregate acceptance state and optional controller-generated detail files.
+The files freeze task and acceptance records and eligible memories for that evaluation. Bounded
+read_artifact and search_artifact access is optional; zero reads never prevents completion or incurs
+a penalty. Existing coverage and semantic completion rules still apply.
