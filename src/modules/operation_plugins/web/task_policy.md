@@ -109,9 +109,17 @@ inventory snapshot; existing task snapshots remain frozen and completed equivale
 Pass opaque credential IDs to authenticated HTTP/API discovery tools; static parsers receive artifacts
 and discovery provenance only. Authentication headers/cookies/query keys are controller-owned, separate
 from application inputs. Browser discovery requires the selected identity's independently validated
-browser session. External tools require a registered, compatible authentication adapter; use a compatible
-tool or preserve a tool/context gap. Never silently fall back to anonymous requests or copy secrets into
-commands, reports, or logs. Do not refresh authentication solely because a resource returned an error.
+browser session. For runtime shell or MCP discovery tools, call prepare_mapping_authentication.
+Inspect tool help/schema and configure its header/cookie options using the returned private files in a
+local script, or invoke_authenticated_tool with material field bindings for remote tools. Configure
+scope, redirect and proxy options so credentials stay within the permitted target. Local scripts may read
+values into tool options; never put literal secrets in logged commands, reports, or trace exports.
+Keep derived configuration private (mode 0600) in the returned temporary directory for automatic cleanup.
+Do not publish authentication files as artifacts. Registered adapters are optional; do not require one
+for newly available tools. An HTTP material file does not validate a browser session. If a tool cannot
+use the context within the assigned scope, retain a tool/context gap. Never silently fall back to
+anonymous requests. Prepare new files/references after a controller context refresh. Do not refresh
+authentication solely because a resource returned an error.
 
 Comparison evidence must cite actual request/response captures with the selected usage and identities.
 Inventory manifests and API schemas establish contract provenance, not an HTTP comparison.

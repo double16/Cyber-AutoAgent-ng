@@ -3,7 +3,11 @@
 import json
 from copy import copy
 
+from opentelemetry.sdk.trace import Event
 from opentelemetry.sdk.trace.export import SpanExporter
+from opentelemetry.trace import Status
+
+from modules.utils.redaction import redact, redact_text
 
 KINDS = {"chat": "LLM", "invoke_agent": "AGENT", "execute_tool": "TOOL",
          "execute_event_loop_cycle": "CHAIN"}
@@ -82,7 +86,17 @@ def enrich_span(span, *, phoenix=False):
                            ("gen_ai.tool.call.arguments", "tool.parameters")):
         if source in attributes:
             attributes.setdefault(target, attributes[source])
-    result._attributes = attributes
+    result._attributes = {key: redact(value) for key, value in attributes.items()}
+    result._events = tuple(Event(
+        name=redact_text(event.name),
+        attributes={key: redact(value) for key, value in (event.attributes or {}).items()},
+        timestamp=getattr(event, "timestamp", None),
+    ) for event in getattr(span, "events", ()) or ())
+    if getattr(span, "name", None):
+        result._name = redact_text(span.name)
+    status = getattr(span, "status", None)
+    if status is not None and status.description is not None:
+        result._status = Status(status.status_code, redact_text(status.description))
     return result
 
 

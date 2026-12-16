@@ -27076,3 +27076,73 @@ def test_phase_review_files_are_optional_and_complete(monkeypatch, tmp_path, wri
         ledger = tmp_path / refs[0].removeprefix("artifact:")
         assert json.loads(ledger.read_text())[0]["task"]["task_uid"] == task.task_uid
         assert (tmp_path / refs[1].removeprefix("artifact:")).read_text() == "full memory details"
+
+
+@pytest.mark.parametrize("retained", [False, True])
+@pytest.mark.parametrize("failure", [None, RuntimeError, asyncio.CancelledError])
+def test_executor_session_owns_material_lifetime(monkeypatch, retained, failure):
+    from modules.tools import mapping_material
+
+    paths = []
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(), budget=BudgetConfig(max_duration_minutes=60), state_store=FakeState(_plan()),
+    )
+    monkeypatch.setattr(mapping_material, "_authorized", lambda *_args: (
+        ("OP", "task-A"), "credential-A", {"target": "https://target.test", "url": "https://target.test",
+                                         "headers": {}, "header_lines": [], "cookie": "", "expires_at": None,
+                                         "cookies": {}, "params": {}},
+    ))
+
+    def run(*_args):
+        handoff = mapping_material.prepare_mapping_authentication("https://target.test", "credential-A")
+        paths.extend(Path(path) for path in handoff["files"].values())
+        return "ready"
+
+    @contextmanager
+    def factory(*_args):
+        yield run
+
+    controller.executor_session_factory = factory if retained else None
+    monkeypatch.setattr(controller, "_run_worker_agent", run)
+    try:
+        with controller._task_executor_session("task_executor", [], "Task policy") as executor:
+            assert executor("Inspect scoped source", None) == "ready"
+            assert all(path.exists() for path in paths)
+            if failure:
+                raise failure()
+    except (RuntimeError, asyncio.CancelledError):
+        assert failure is not None
+    assert paths and not any(path.exists() for path in paths)
+
+
+@pytest.mark.parametrize("module", ["web", "web_recon"])
+def test_assembled_authenticated_mapping_prompts_support_runtime_tools(module):
+    from modules.tools.mapping_material import invoke_authenticated_tool, prepare_mapping_authentication
+
+    runtime = _runtime()
+    runtime.config.module = module
+    task = replace(_execution_requirement_task(["crawl"], []), auth_context={
+        "mode": "authenticated", "credential_ids": ["A"],
+    }, recovery_context={"phase_task_contract": {"module": module, "task_role": "mapping",
+                                               "workstream": "client_side_api"}})
+    controller = MultiAgentWorkflowController(
+        runtime=runtime, budget=BudgetConfig(max_duration_minutes=60), state_store=FakeState(_plan(), tasks=[task]),
+    )
+    tools = [prepare_mapping_authentication, invoke_authenticated_tool]
+    names = {"prepare_mapping_authentication", "invoke_authenticated_tool", "authenticated_http_request"}
+    runtime.optional_tools_list = [*tools, _tool("authenticated_http_request")]
+    assert names.issubset(controller._required_optional_tool_names(task))
+    policy = controller._task_policy_guidance(task)
+    prompts = [
+        controller._task_prompt_builder_prompt(_plan(), _plan().phases[0], task),
+        controller._task_prompt_critic_prompt(_plan(), _plan().phases[0], task, {"prompt": "Map", "tools": []}),
+        controller._task_executor_contract(task, names, task_policy=policy),
+    ]
+    for prompt in prompts:
+        assert "prepare_mapping_authentication" in prompt
+        assert "invoke_authenticated_tool" in prompt
+        assert "External tools require a registered" not in prompt
+        assert "temporary directory for automatic cleanup" in prompt
+    # Prompt fitting must retain the policy, not replace it with an adapter-only instruction.
+    fitted = controller._fit_task_prompt_input("task_prompt_builder", prompts[0], "Build the assigned prompt", tools)
+    assert "invoke_authenticated_tool" in fitted

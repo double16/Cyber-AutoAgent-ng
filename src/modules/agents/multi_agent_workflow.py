@@ -5779,7 +5779,7 @@ class MultiAgentWorkflowController:
         if "refresh_authenticated_context" in {get_tool_name(item) for item in tools}:
             execution_prompt += (
                 "\n\n## Authenticated Context Recovery (Controller-owned)\n"
-                "If authenticated_http_request reports AUTH_CONTEXT_REFRESH_REQUIRED, call "
+                "If an authenticated tool reports AUTH_CONTEXT_REFRESH_REQUIRED, call "
                 "refresh_authenticated_context for that credential ID. Retry the original request once only if "
                 "the result is ready. Record a credential-specific coverage gap if refresh or retry fails. "
                 "AUTH_CONTEXT_UNAVAILABLE means the credential is not authorized for this task."
@@ -17403,6 +17403,15 @@ evidence, or restate the plan. Return only the structured payload.{finding_conte
 
     @contextmanager
     def _task_executor_session(
+        self, role: str, tools: list[Any], system_prompt: str,
+    ) -> Iterator[AgentExecutorSession]:
+        from modules.utils.task_resources import task_resource_scope
+
+        with task_resource_scope(), self._task_executor_session_inner(role, tools, system_prompt) as executor:
+            yield executor
+
+    @contextmanager
+    def _task_executor_session_inner(
         self,
         role: str,
         tools: list[Any],
@@ -19637,7 +19646,7 @@ while planning.
             )
         if any(authentication_tool_access_mode(name) == "context" for name in authorized):
             lines.append(
-                "- If `authenticated_http_request` reports AUTH_CONTEXT_REFRESH_REQUIRED, call "
+                "- If an authenticated tool reports AUTH_CONTEXT_REFRESH_REQUIRED, call "
                 "`refresh_authenticated_context` for that credential ID. Retry the original request once only when "
                 "the controller reports ready; otherwise record its coverage gap. If it reports "
                 "AUTH_CONTEXT_UNAVAILABLE, stop attempts for that credential and record the gap."

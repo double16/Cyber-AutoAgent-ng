@@ -136,6 +136,7 @@ from modules.tools.http_request import http_request
 from modules.tools.idor_specialist import idor_specialist
 from modules.tools.inventory_item import create_inventory_item_reader
 from modules.tools.mapping_authentication import authenticated_mapping_tool
+from modules.tools.mapping_material import invoke_authenticated_tool, prepare_mapping_authentication
 from modules.tools.mcp import (
     discover_mcp_tools,
 )
@@ -584,6 +585,8 @@ For all tools that make HTTP requests, include these bug bounty traffic HTTP hea
         api_manifest_inventory,
         mapping_fetch_artifact,
         authenticated_mapping_tool,
+        prepare_mapping_authentication,
+        invoke_authenticated_tool,
     ]
 
     web_search_instructions = """

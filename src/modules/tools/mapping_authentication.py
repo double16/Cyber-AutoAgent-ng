@@ -57,15 +57,17 @@ def _request_material(credential_id: str, url: str) -> dict:
         raise ValueError("Mapping URL is outside the credential target boundary")
     context = auth._CONTEXTS.get(auth._context_key(auth._operation_id(), target, credential_id))
     if context is None or not auth._validate(context) or not auth._prove_authenticated_context(context):
-        raise ValueError("Authenticated mapping context requires refresh")
+        raise ValueError(auth.AUTH_CONTEXT_REFRESH_REQUIRED_ERROR)
     if auth._expiring_authentication_material(context, time.time(), expired_only=False):
-        raise ValueError("Authenticated mapping context is expiring")
+        raise ValueError(f"{auth.AUTH_CONTEXT_REFRESH_REQUIRED_ERROR}; authentication material is expiring")
     owned_params = {name.lower() for name in context.params}
     if any(name.lower() in owned_params for name, _ in parse_qsl(urlsplit(url).query, keep_blank_values=True)):
         raise ValueError("Mapping URL cannot override authentication query parameters")
     prepared = context.session.prepare_request(
         requests.Request("GET", url, headers=context.headers, params=context.params)
     )
+    if not context.headers and not context.params and not prepared.headers.get("Cookie"):
+        raise ValueError("Selected authentication context does not apply to the mapping URL")
     return {"url": prepared.url, "headers": dict(prepared.headers)}
 
 

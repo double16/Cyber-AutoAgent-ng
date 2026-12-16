@@ -1875,12 +1875,24 @@ can also be converted with `recon_output_to_inventory_manifest` using `html` and
 
 Authenticated tools accept opaque credential IDs bound to their task. HTTP tools inject controller-owned
 cookies, headers and authentication query parameters; source parsers need only artifacts. Runtime
-external/browser integration uses `register_mapping_authentication_adapter` and
-`authenticated_mapping_tool`. Trusted external adapters receive a mode-0600 temporary material file,
-not secret command arguments. Browser adapters must independently validate the selected browser
-session. Adapter implementations must enforce the supplied target boundary, honor configured proxies,
-and avoid secret-bearing command logging or cross-scope redirects. Unregistered adapters produce a
-coverage gap and never launch anonymously.
+discovery can use `prepare_mapping_authentication` to obtain private task-scoped JSON, header and
+cookie files. Agents configure newly available shell tools from their help using scripts that read
+these files. Derived configuration belongs in the same private directory, with mode 0600. Task exit
+(including failure/cancellation) cleans up that directory; context replacement invalidates old files.
+For tools without shared filesystem access, `invoke_authenticated_tool` resolves explicit JSON-pointer
+bindings into a tool selected from the agent's current registry, validates its runtime schema, and
+returns redacted results. For example, use inputs `{"url": null, "headers": null}` and bindings
+`{"/url": "/url", "/headers": "/headers"}`. Available source fields are `url`, `headers`, `header_lines`,
+`cookie`, `cookies` (a name/value object), and `params`. Secret-free header, cookie and query parameter
+names are returned to help construct bindings. Tool-specific configuration remains the agent's
+responsibility; no per-tool adapter is required. The agent must configure scope, redirects and proxy options appropriately:
+generic dispatch cannot enforce arbitrary external-tool network behavior. Local paths are not assumed
+to be readable by remote MCP servers. Credentials are resolved only for the task-authorized identity;
+material export does not prove execution or coverage. Private material files are not evidence.
+
+The existing `register_mapping_authentication_adapter` / `authenticated_mapping_tool` path remains
+optional. Browser adapters must independently validate the selected browser session: HTTP material
+export does not establish browser authentication. Missing contexts never fall back to anonymous access.
 
 Missing role credentials, authentication failures, and incompatible tool contexts leave coverage unknown.
 A newly validated role schedules supplemental mapping, publishing an additional inventory snapshot;

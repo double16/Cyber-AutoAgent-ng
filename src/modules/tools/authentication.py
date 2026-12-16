@@ -786,6 +786,9 @@ def _store_context(
             json.dumps({key: redact(value) for key, value in proof.items()}, sort_keys=True), encoding="utf-8",
         )
         context.validation_evidence_ref = f"artifact:{proof_path}"
+    from modules.tools.mapping_material import invalidate_mapping_material
+
+    invalidate_mapping_material(credential_id)
     _CONTEXTS[_context_key(operation_id, target, credential_id)] = context
     _get_database_store().record_credential_usage(
         operation_id, credential_id, task_uid=task.task_uid, outcome="succeeded"

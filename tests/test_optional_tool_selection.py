@@ -301,3 +301,17 @@ def test_authenticated_mapping_receives_opaque_tool_adapter_without_checkout():
     assert "mapping_fetch_artifact" in names
     assert "api_manifest_inventory" in names
     assert "checkout_credential" not in names
+
+
+def test_runtime_authentication_tools_follow_mapping_metadata():
+    from types import SimpleNamespace
+
+    tools = {"prepare_mapping_authentication", "invoke_authenticated_tool"}
+    for workstream in ("client_side_api", "bounded_crawl", "user_supplied_discovery"):
+        task = SimpleNamespace(kind="standard", auth_context={"mode": "authenticated"}, recovery_context={
+            "phase_task_contract": {"task_role": "mapping", "workstream": workstream},
+        })
+        assert tools.issubset(selection.required_optional_tool_names(task))
+        assert "checkout_credential" not in selection.required_optional_tool_names(task)
+    task.auth_context = {"mode": "anonymous"}
+    assert not tools.intersection(selection.required_optional_tool_names(task))

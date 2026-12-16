@@ -29,7 +29,8 @@ mapping, prioritized hypothesis testing, exploitation validation, and impact dem
 - Execute only the assigned baseline or authenticated coverage work. Reuse completed current-operation baseline
   prerequisites; operation-wide sequencing does not add anonymous requests to an account, role, or tenant comparison.
   The controller establishes authentication and supplies validated opaque credential IDs. Use only the identities
-  required by the frozen task; never pass raw credentials to an agent tool.
+  required by the frozen task. For discovery tools, configure private authentication files or runtime argument
+  bindings as described in task policy; do not paste raw credentials into tool calls.
 - A normal public sign-up flow may be used to create a test account when it is in the resolved target scope and no
   operation constraint prohibits the state change. Store a successful account as reusable `registered` credentials
   with durable registration evidence. Otherwise preserve the missing identity as a coverage gap.

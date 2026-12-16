@@ -132,3 +132,31 @@ def test_tool_classification_is_protocol_neutral():
         assert result["openinference.span.kind"] == "TOOL"
         assert result["tool.name"] == tool
         assert result["tool.parameters"] == arguments
+
+
+def test_both_exporters_redact_material_without_mutating_evidence():
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+    from opentelemetry.trace import Status, StatusCode
+
+    from modules.utils.redaction import register_runtime_secret
+
+    secret = register_runtime_secret("runtime-auth-export-secret")
+    provider = TracerProvider()
+    sinks = [InMemorySpanExporter(), InMemorySpanExporter()]
+    for phoenix, sink in zip((False, True), sinks, strict=True):
+        provider.add_span_processor(SimpleSpanProcessor(OpenInferenceExporter(sink, phoenix=phoenix)))
+    with provider.get_tracer(__name__).start_as_current_span(f"crawl {secret}") as span:
+        span.set_attribute("gen_ai.operation.name", "chat")
+        span.set_attribute("gen_ai.usage.input_tokens", 10)
+        span.set_attribute("gen_ai.tool.call.arguments", '{"headers":{"X-Session":"' + secret + '"}}')
+        span.add_event("exception", {"exception.message": secret})
+        span.set_status(Status(StatusCode.ERROR, secret))
+    assert secret in span.attributes["gen_ai.tool.call.arguments"]
+    for sink in sinks:
+        exported = sink.get_finished_spans()[0]
+        assert secret not in exported.to_json()
+        assert exported.attributes["llm.token_count.prompt"] == 10
+        assert exported.status.status_code == StatusCode.ERROR
+    provider.shutdown()

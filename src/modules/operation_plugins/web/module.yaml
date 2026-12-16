@@ -27,6 +27,8 @@ tools:
   - api_manifest_inventory
   - mapping_fetch_artifact
   - authenticated_mapping_tool
+  - prepare_mapping_authentication
+  - invoke_authenticated_tool
 module_interface:
   accepts_from: []
   provides_to: []

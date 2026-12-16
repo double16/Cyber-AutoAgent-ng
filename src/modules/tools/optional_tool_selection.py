@@ -39,6 +39,8 @@ _AUTHENTICATION_TOOL_ACCESS_MODES: dict[str, CredentialToolAccessMode] = {
     "api_manifest_inventory": "context",
     "mapping_fetch_artifact": "context",
     "authenticated_mapping_tool": "context",
+    "prepare_mapping_authentication": "context",
+    "invoke_authenticated_tool": "context",
     "capture_browser_authenticated_context": "checkout",
     "establish_credential_authenticated_context": "checkout",
     "record_authentication_flow": "checkout",
@@ -190,9 +192,11 @@ def credential_optional_tool_names(task: Any) -> list[str]:
     if workstream == "authorization_comparison":
         return ["authenticated_http_request", *granted_names]
     if workstream == "authenticated_credential_coverage" or auth_context.get("mode") == "authenticated":
-        mapping_tools = (["authenticated_mapping_tool"] if workstream in {
-            "client_side_api", "service_entrypoints", "workflow_high_value_areas",
-        } else [])
+        mapping = workstream in {"client_side_api", "service_entrypoints", "workflow_high_value_areas"} or (
+            contract.get("task_role") == "mapping"
+        )
+        mapping_tools = (["authenticated_mapping_tool", "prepare_mapping_authentication", "invoke_authenticated_tool"]
+                         if mapping else [])
         return ["authenticated_http_request", *mapping_tools, *granted_names]
     return granted_names
 
@@ -200,8 +204,8 @@ def credential_optional_tool_names(task: Any) -> list[str]:
 def authentication_agent_optional_tool_names(task: Any) -> list[str]:
     """Return the privileged, short-lived authentication-worker tool bundle.
 
-    Task executors deliberately receive only ``authenticated_http_request``.  This separate bundle contains checkout,
-    MFA, browser-login, and opaque-context capture capabilities for the controller-invoked authentication agent.
+    Executors receive validated-context consumers, including file/binding handoff for mapping.
+    This separate bundle contains checkout, MFA, browser-login and context capture for authentication workers.
     """
 
     context = getattr(task, "recovery_context", {}) or {}
