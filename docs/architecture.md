@@ -1531,7 +1531,6 @@ any operation is unknown. For example:
 
 HTTP comparison assertions require observed provenance for their own method. Hypothesis contexts
 render the individual provenance values so an observed GET cannot upgrade a source-declared DELETE.
-Existing frozen source manifests and snapshot digests are preserved.
 
 Authentication proof follows anonymous redirects only within the credential target boundary. If the
 next destination leaves that boundary, Python retains the redirect response for the existing
@@ -1687,7 +1686,6 @@ Correction feedback names the exact deficient references and available content r
 corrections reuse retained results with tools closed. If necessary content is missing, the reviewer
 returns an explicit frozen-source prerequisite gap, which uses the existing inspection-recovery path.
 Evidence or decision contract failures are reported separately from output schema failures.
-Existing operation results are unchanged until their tasks are explicitly rerun.
 
 Incomplete publications resume with a publication-only pass for missing subjects. Python packages their
 frozen records, same-target parent records, and related retained inspections, leaving complete records in a
@@ -2262,3 +2260,9 @@ Phase evaluators receive aggregate acceptance state and optional controller-gene
 The files freeze task and acceptance records and eligible memories for that evaluation. Bounded
 read_artifact and search_artifact access is optional; zero reads never prevents completion or incurs
 a penalty. Existing coverage and semantic completion rules still apply.
+
+Mapping uses separate anonymous coverage and one authenticated account per declared role for each
+inventory partition. Matching responses are valid observations. Missing executions remain coverage
+gaps. Hypothesis-driven tests retain anonymous-versus-role, same-role account, and different-role
+comparisons and their identity requirements through execution and validation. Two-account provisioning
+remains available for those tests.

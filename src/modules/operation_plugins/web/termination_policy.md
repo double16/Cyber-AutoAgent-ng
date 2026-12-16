@@ -21,11 +21,11 @@ Create separate artifact-producing tasks for at least three applicable workstrea
 bounded crawl and route discovery, client-side/API extraction, and authentication/workflow mapping. Create one final
 inventory-synthesis task only after those mapping tasks are queued; it is the sole task that produces the canonical
 inventory manifest.
-2. **Authentication Coverage and Authorization Controls** — Preserve an unauthenticated baseline for each applicable
+2. **Authentication Coverage** — Preserve an unauthenticated baseline for each applicable
    mapped authentication workflow, then use eligible target-scoped credentials through the credential store for each
-   applicable account and role. Authenticate with the observed login, API-key, OAuth2, or MFA flow, bind the task
-   authentication context, and document durable evidence for each result. Use credential-ID-backed account, role, or
-   tenant comparisons for authorized access-control testing; when an identity, MFA factor, or comparison pair is
+   declared role using one account per role. Authenticate with the observed login, API-key, OAuth2, or MFA flow, bind the task
+   authentication context, and document durable evidence for each result. Keep anonymous coverage separate.
+   Reserve account, role and tenant comparisons for hypothesis-driven testing. When an identity or MFA factor is
    unavailable, record the specific coverage gap. A normal public sign-up flow may create a reusable registered test
    identity unless an operation constraint prohibits that state change.
 
@@ -35,8 +35,8 @@ or non-static responses remain in scope.
 
 ### Phase-2 task fan-out
 
-Create separate artifact-producing tasks for unauthenticated baseline, authenticated credential coverage, and
-authorization comparison. Each task must document a bounded result or an evidence-backed inapplicability/coverage gap;
+Create separate artifact-producing tasks for unauthenticated baseline and authenticated credential coverage
+using one account per declared role for each inventory partition. Each task must document a bounded result or an evidence-backed inapplicability/coverage gap;
 do not use raw credential values in task descriptions, artifacts, or IDOR specialist calls.
 
 3. **Generate Attack Hypotheses from the Mapped Attack Surface** — Derive detailed, testable attack paths from

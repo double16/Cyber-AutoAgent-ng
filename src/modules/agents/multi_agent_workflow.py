@@ -4338,6 +4338,7 @@ class MultiAgentWorkflowController:
         requirement = task.recovery_context.get("authentication_requirement", {})
         return (
             bool(task.recovery_context.get("authentication_matrix"))
+            and task.recovery_context.get("phase_task_contract", {}).get("task_role") != "mapping"
             and requirement.get("comparison", "none") == "none"
         )
 
@@ -11518,7 +11519,8 @@ Return JSON exactly: {response_schema}.
                 roles = catalog.get(canonicalize_credential_target(str(target.value)), {})
                 for requirement in authentication_comparison_matrix(roles, kinds):
                     label = {
-                        "none": "Unauthenticated versus role",
+                        "none": ("Authenticated role coverage" if self._is_mapping_assignment(task)
+                                 else "Unauthenticated versus role"),
                         "account": "Different accounts in role",
                         "role": "Different roles",
                     }[requirement.comparison] + ": " + ", ".join(requirement.roles)
@@ -17781,7 +17783,7 @@ evidence, or restate the plan. Return only the structured payload.{finding_conte
                 for workstream in sorted(contract.authentication_comparison_workstreams)
                 if workstream not in contract.authentication_matrix_workstreams
             ) + "".join(
-                f"\n- Python expands `{workstream}` into {', '.join(kinds)} comparisons over defined roles; "
+                f"\n- Python expands `{workstream}` over defined roles with comparison modes {', '.join(kinds)}; "
                 "submit one scope template. Python assigns roles and comparison requirements."
                 for workstream, kinds in sorted(contract.authentication_matrix_workstreams.items())
             ) + "\n"

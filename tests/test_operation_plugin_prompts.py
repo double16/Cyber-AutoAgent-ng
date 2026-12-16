@@ -109,8 +109,8 @@ def test_web_modules_define_credential_coverage_phases_with_different_state_chan
     recon_prompt = (PLUGIN_ROOT / "web_recon" / "execution_prompt.md").read_text(encoding="utf-8")
     recon_policy = (PLUGIN_ROOT / "web_recon" / "termination_policy.md").read_text(encoding="utf-8")
 
-    assert "Authentication Coverage and Authorization Controls" in web_policy
-    assert web_policy.index("Authentication Coverage and Authorization Controls") < web_policy.index(
+    assert "Authentication Coverage" in web_policy
+    assert web_policy.index("Authentication Coverage") < web_policy.index(
         "Generate Attack Hypotheses"
     )
     assert "controller establishes authentication and supplies validated opaque credential IDs" in web_prompt
@@ -120,7 +120,7 @@ def test_web_modules_define_credential_coverage_phases_with_different_state_chan
     assert "Do not guess credentials or automatically self-register" in recon_prompt
     assert "credential-ID-backed, read-only comparison only when" in recon_prompt
     assert "Use GET requests only" in " ".join(recon_prompt.split())
-    assert "credential-ID-backed IDOR comparison" in recon_policy
+    assert "do not run account, role or tenant" in recon_policy
     assert "Do not automatically self-register, enumerate identifiers, or alter target state" in recon_policy
     assert "controller-owned inventory-synthesis task" in recon_policy
     assert "Phases 2 through 5 use frozen task-local inventory snapshots" in recon_policy
@@ -135,7 +135,7 @@ def test_ctf_access_context_uses_credential_store_without_adding_an_assessment_p
     assert "checked-out, target-scoped credential-store identities" in prompt
     assert "credential-ID-backed comparisons" in prompt
     assert "access-context task must preserve unauthenticated behavior" in policy
-    assert "Authentication Coverage and Authorization Controls" not in policy
+    assert "Authentication Coverage" not in policy
 
 
 @pytest.mark.parametrize("module", ("web", "web_recon"))

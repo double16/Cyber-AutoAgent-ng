@@ -65,20 +65,19 @@ def test_authentication_matrix_declarations_are_strict(matrix):
 
 
 def test_modules_declare_comparison_matrices():
-    for module, phase, single, pairs in [
-        ("web", 3, "authenticated_credential_coverage", "authorization_comparison"),
-        ("web_recon", 2, "authenticated_access_coverage", "read_only_authorization_comparison"),
+    for module, phase, single in [
+        ("web", 3, "authenticated_credential_coverage"),
+        ("web_recon", 2, "authenticated_access_coverage"),
     ]:
         contract = load_phase_task_contract(module, phase)
-        assert contract.authentication_matrix_workstreams == {single: ("none",), pairs: ("account", "role")}
+        assert contract.authentication_matrix_workstreams == {single: ("none",)}
 
 
 @pytest.mark.parametrize("module,phase_id,workstreams", [
     ("web", 1, ["entrypoint_technology", "auth_workflow", "client_side_api"]),
     ("web_recon", 1, ["service_entrypoints", "technology_trust_boundary", "access_context_session",
                       "workflow_high_value_areas", "safe_read_only_verification"]),
-    ("web_recon", 2, ["unauthenticated_posture", "authenticated_access_coverage",
-                      "read_only_authorization_comparison"]),
+    ("web_recon", 2, ["unauthenticated_posture", "authenticated_access_coverage"]),
 ])
 def test_web_workstreams_declare_source_acquisition(module, phase_id, workstreams):
     contract = load_phase_task_contract(module, phase_id)
@@ -135,7 +134,7 @@ def test_web_phase_three_declares_controller_owned_baseline_workstream():
     contract = load_phase_task_contract("web", 3)
 
     assert contract.controller_mapping_workstreams == {
-        "unauthenticated_baseline", "authenticated_credential_coverage", "authorization_comparison",
+        "unauthenticated_baseline", "authenticated_credential_coverage",
     }
     assert contract.exclude_public_static_assets is True
 
@@ -426,11 +425,11 @@ def test_web_recon_contract_accepts_distinct_read_only_mapping_workstreams():
     [
         (
             "web",
-            ("unauthenticated_baseline", "authenticated_credential_coverage", "authorization_comparison"),
+            ("unauthenticated_baseline", "authenticated_credential_coverage"),
         ),
         (
             "web_recon",
-            ("unauthenticated_posture", "authenticated_access_coverage", "read_only_authorization_comparison"),
+            ("unauthenticated_posture", "authenticated_access_coverage"),
         ),
     ],
 )
@@ -447,7 +446,6 @@ def test_web_contract_accepts_case_and_separator_variants_of_declared_workstream
         [
             _proposal("Unauthenticated Baseline"),
             _proposal("authenticated-credential coverage"),
-            _proposal("AUTHORIZATION__COMPARISON"),
         ],
     )
 
@@ -472,7 +470,7 @@ def test_web_contract_normalizes_synthesis_workstream_dependencies():
 @pytest.mark.parametrize("module", ("web", "web_recon"))
 def test_credential_coverage_phase_contracts_reject_missing_or_unknown_workstreams(module):
     contract = load_phase_task_contract(module, 3 if module == "web" else 2)
-    with pytest.raises(ValueError, match="at least 3"):
+    with pytest.raises(ValueError, match="at least 2"):
         validate_phase_task_proposals(contract, [_proposal("unauthenticated_baseline")])
     with pytest.raises(ValueError, match="not declared"):
         validate_phase_task_proposals(
@@ -762,5 +760,15 @@ def test_authentication_comparison_contract_rejects_invalid_workstreams(value):
 
 
 def test_authentication_comparison_contract_is_module_local():
-    assert load_phase_task_contract("web", 3).authentication_comparison_workstreams == {"authorization_comparison"}
+    assert load_phase_task_contract("web", 3).authentication_comparison_workstreams == set()
     assert load_phase_task_contract("web_recon", 2).authentication_comparison_workstreams == set()
+
+
+@pytest.mark.parametrize("module,phase,baseline,removed", [
+    ("web", 3, "unauthenticated_baseline", "authorization_comparison"),
+    ("web_recon", 2, "unauthenticated_posture", "read_only_authorization_comparison"),
+])
+def test_mapping_rejects_comparison_workstreams(module, phase, baseline, removed):
+    with pytest.raises(ValueError, match="not declared"):
+        validate_phase_task_proposals(load_phase_task_contract(module, phase),
+                                     [_proposal(baseline), _proposal(removed)])

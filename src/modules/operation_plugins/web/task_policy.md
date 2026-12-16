@@ -127,3 +127,10 @@ artifact references supporting the bindings), or exact subject/target gaps with 
 Schema examples are candidates, never established credentials or owned resources. Authentication remains
 controller-managed. A validated gap completes resolution; execution and authorization remain unassessed.
 A frozen execution task still requires matching execution proof; documenting a gap does not satisfy it.
+
+Mapping uses separate anonymous coverage and one authenticated account per declared role for each
+assigned inventory partition. Do not replay anonymous controls within authenticated mapping or
+create account/role comparison mapping tasks. Preserve identity-labeled request/response artifacts
+for hypothesis generation. Authorization hypotheses and subsequent verification retain anonymous
+versus role, same-role account, different-role and tenant comparisons when evidence supports them.
+Missing role credentials or unexecuted assigned requests remain explicit coverage gaps.

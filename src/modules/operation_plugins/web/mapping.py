@@ -54,7 +54,7 @@ def assess_mapping(task, items: list[dict], identities: list[str], captures: lis
         identity = context.get("credential_id") or ("anonymous" if context.get("mode") == "anonymous" else None)
         if identity not in identities or not isinstance(request, dict) or not isinstance(response, dict):
             continue
-        status = response.get("status_code")
+        status = response.get("status_code", response.get("status"))
         if isinstance(status, bool) or not isinstance(status, int) or not 100 <= status <= 599:
             continue
         body = response.get("body")

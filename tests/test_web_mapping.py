@@ -100,3 +100,64 @@ def test_incomplete_identity_selection_cannot_complete_mapping(mapping_case, com
     task.recovery_context["authentication_requirement"] = {"comparison": "none", "roles": ["user"]}
     result = assess_mapping(task, items, ["anonymous"], [("artifact:x", capture("anonymous"))])
     assert not result.execution_complete
+
+
+@pytest.mark.parametrize("field", ["status", "status_code"])
+@pytest.mark.parametrize("status", [200, 302, 401, 403, 500])
+def test_mapping_supports_current_producer_status_fields(mapping_case, field, status):
+    task, items, capture = mapping_case
+    document = capture("anonymous", status)
+    document["response"] = {field: status, "body": "observed"}
+    result = assess_mapping(task, items, ["anonymous"], [("artifact:response", document)])
+    assert result.execution_complete
+    assert result.observations[0].status == status
+    assert result.authorization == "unassessed"
+
+
+@pytest.mark.parametrize("field", ["status", "status_code"])
+@pytest.mark.parametrize("status", [None, True, "200", 99, 600])
+def test_mapping_rejects_invalid_status_fields(mapping_case, field, status):
+    task, items, capture = mapping_case
+    document = capture("anonymous")
+    document["response"] = {field: status, "body": "observed"}
+    if field == "status_code":
+        document["response"]["status"] = 200
+    result = assess_mapping(task, items, ["anonymous"], [("artifact:response", document)])
+    assert not result.execution_complete
+    assert not result.observations
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [200, 302, 403, 500])
+async def test_http_request_capture_completes_mapping(mapping_case, monkeypatch, tmp_path, status):
+    import json
+
+    import httpx
+
+    from modules.tools import memory
+    from modules.tools.http_request import http_request
+
+    task, items, _ = mapping_case
+    client_type = httpx.AsyncClient
+    monkeypatch.setattr(
+        "modules.tools.http_request.httpx.AsyncClient",
+        lambda **kwargs: client_type(
+            transport=httpx.MockTransport(lambda request: httpx.Response(status, text="observed")), **kwargs,
+        ),
+    )
+    monkeypatch.setattr(memory, "_get_database_store", lambda: object())
+    monkeypatch.setattr(memory, "active_credential_task", lambda *_: task)
+    monkeypatch.setattr(memory, "_operation_id", lambda: "operation")
+    monkeypatch.setattr(memory, "_operation_output_root", lambda: str(tmp_path))
+    response = await http_request(
+        "GET", "https://target.test/read",
+        tool_context=SimpleNamespace(cancel_signal=None, tool_use={"toolUseId": "call"}),
+    )
+    reference = response["capture_ref"]
+    document = json.loads((tmp_path / reference.removeprefix("artifact:")).read_text())
+    result = assess_mapping(task, items, ["anonymous"], [(reference, document)])
+    assert result.execution_complete
+    assert result.coverage_gaps == []
+    assert result.observations[0].status == status
+    assert result.observations[0].evidence_ref == reference
+    assert result.authorization == "unassessed"

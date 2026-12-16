@@ -82,3 +82,10 @@ Preserve each assigned request_usage independently. Neighboring methods or bodie
 are related context only. Retain concrete bindings for symbolic inputs. Do not substitute GET evidence
 for a write usage; preserve an explicit gap when the assigned operation cannot be safely executed.
 Generic errors and invalid-input responses are observations, not negative authorization conclusions.
+
+Mapping uses separate anonymous coverage and one authenticated account per declared role for each
+assigned inventory partition. Do not replay anonymous controls within authenticated mapping or
+create account/role comparison mapping tasks. Preserve identity-labeled request/response artifacts
+for hypothesis generation. Authorization hypotheses and subsequent verification retain anonymous
+versus role, same-role account, different-role and tenant comparisons when evidence supports them.
+Missing role credentials or unexecuted assigned requests remain explicit coverage gaps.

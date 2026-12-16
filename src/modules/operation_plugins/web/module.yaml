@@ -70,23 +70,19 @@ planning:
     - phase_id: 3
       mode: fanout
       exclude_public_static_assets: true
-      min_mapping_tasks: 3
+      min_mapping_tasks: 2
       mapping_workstreams:
         - unauthenticated_baseline
         - authenticated_credential_coverage
-        - authorization_comparison
       required_methods_by_workstream:
         unauthenticated_baseline: [request]
         authenticated_credential_coverage: [request]
-        authorization_comparison: [request]
-      authentication_comparison_workstreams: [authorization_comparison]
+      authentication_comparison_workstreams: []
       authentication_matrix_workstreams:
         authenticated_credential_coverage: [none]
-        authorization_comparison: [account, role]
       controller_mapping_workstreams:
         - unauthenticated_baseline
         - authenticated_credential_coverage
-        - authorization_comparison
 
 technique_sources:
   mode: append

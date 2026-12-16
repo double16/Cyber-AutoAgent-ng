@@ -90,7 +90,7 @@ def matrix_case(request):
     store.store_plan("OP_AUTH", plan)
     task = replace(task, phase=3, target_scope="subset", target_ids=["target"], recovery_context={
         "phase_task_contract": {"module": "web", "phase_id": 3, "task_role": "mapping",
-                                "workstream": "authorization_comparison", "execution_owner": "executor"},
+                                "workstream": "authenticated_credential_coverage", "execution_owner": "executor"},
         "authentication_requirement": {"comparison": "role", "roles": ["user"]},
     })
     controller.state.tasks = [task]
@@ -104,11 +104,12 @@ def test_expansion_preserves_subjects_and_does_not_infer_roles(matrix_case, targ
     plan = replace(plan, targets=[OperationTarget("target", target, "network")])
     catalog = {target: {"user": ["credential:one"], "admin": ["registration_flow:signup"]}}
     generated = controller._expand_authentication_comparisons(plan, phase, [task], [], catalog)
-    assert len(generated) == 3
+    assert len(generated) == 2
     assert [item.recovery_context["authentication_requirement"] for item in generated] == [
-        {"comparison": "account", "roles": ["admin"]}, {"comparison": "account", "roles": ["user"]},
-        {"comparison": "role", "roles": ["admin", "user"]},
+        {"comparison": "none", "roles": ["admin"]}, {"comparison": "none", "roles": ["user"]},
     ]
+    assert all("Authenticated role coverage" in item.objective for item in generated)
+    assert all(item.recovery_context["authentication_requirement"]["comparison"] == "none" for item in generated)
     assert all(item.acceptance.basis == task.acceptance.basis and item.target_ids == ["target"] for item in generated)
     assert controller._expand_authentication_comparisons(plan, phase, [task], generated, catalog) == []
     assert controller._expand_authentication_comparisons(plan, phase, [task], [], {}) == []
@@ -138,7 +139,7 @@ def test_single_role_continuation_replaces_bad_requirement_once(matrix_case, sta
     assert next(item for item in tasks if item.task_uid == task.task_uid).status == "superseded"
     replacement = next(item for item in tasks if item.task_uid != task.task_uid)
     assert replacement.replacement_of == task.task_uid
-    assert replacement.recovery_context["authentication_requirement"] == {"comparison": "account", "roles": ["user"]}
+    assert replacement.recovery_context["authentication_requirement"] == {"comparison": "none", "roles": ["user"]}
     assert "authentication_setup" not in replacement.recovery_context
     assert replacement.acceptance.basis == task.acceptance.basis
     controller._reconcile_authentication_comparisons(plan, phase)
@@ -191,7 +192,7 @@ def test_continuation_reconciliation_is_durable_and_reload_safe(matrix_case, mon
     assert len(saved) == 2
     assert next(item for item in saved if item.task_uid == task.task_uid).status == "superseded"
     replacement = next(item for item in saved if item.replacement_of == task.task_uid)
-    assert replacement.recovery_context["authentication_requirement"] == {"comparison": "account", "roles": ["user"]}
+    assert replacement.recovery_context["authentication_requirement"] == {"comparison": "none", "roles": ["user"]}
     controller.state = workflow.WorkflowStateStore("OP_AUTH")
     controller._reconcile_authentication_comparisons(plan, phase)
     assert store.get_tasks("OP_AUTH") == saved
@@ -217,7 +218,7 @@ def test_production_task_submitter_expands_and_deduplicates_matrix(matrix_case, 
         "title": workstream, "objective": f"Perform {workstream} within assigned target scope",
         "methods": ["request", "analyze"], "target_ids": ["target-1"], "task_role": "mapping",
         "workstream": workstream, "criteria": [{"description": f"Record evidence for {workstream}"}],
-    } for workstream in ("unauthenticated_baseline", "authenticated_credential_coverage", "authorization_comparison")]
+    } for workstream in ("unauthenticated_baseline", "authenticated_credential_coverage")]
     def transform(tasks, existing):
         return controller._expand_authentication_comparisons(plan, phase, tasks, existing)
 
@@ -226,14 +227,13 @@ def test_production_task_submitter_expands_and_deduplicates_matrix(matrix_case, 
             phase_task_contract=controller._phase_task_contract(phase), task_transformer=transform,
         )(proposals)
 
-    assert json.loads(submit())["created_count"] == 3
+    assert json.loads(submit())["created_count"] == 2
     generated = [item for item in store.get_tasks("OP_AUTH") if item.task_uid != "auth-task"]
-    assert len(generated) == 3
+    assert len(generated) == 2
     assert {json.dumps(item.recovery_context["authentication_requirement"], sort_keys=True)
             for item in generated} == {
         json.dumps({"comparison": "none", "roles": []}, sort_keys=True),
         json.dumps({"comparison": "none", "roles": ["user"]}, sort_keys=True),
-        json.dumps({"comparison": "account", "roles": ["user"]}, sort_keys=True),
     }
     assert json.loads(submit())["created_count"] == 0
 
@@ -247,7 +247,7 @@ def test_undefined_roles_and_unrelated_targets_do_not_generate_tasks(matrix_case
         {target: {"user": []}, "other-target": {"admin": []}},
     )
     assert len(generated) == 2
-    assert all(item.recovery_context["authentication_requirement"]["comparison"] == "account" for item in generated)
+    assert all(item.recovery_context["authentication_requirement"]["comparison"] == "none" for item in generated)
 
 
 def test_missing_identities_fail_before_prompt_building(matrix_case, monkeypatch):
@@ -296,8 +296,7 @@ def test_current_baseline_reuse_requires_matching_scope_and_method(matrix_case, 
     assert len(fallback) == 4
 
 
-@pytest.mark.parametrize("anonymous_success", [True, False])
-def test_generated_single_role_coverage_records_both_sides(matrix_case, monkeypatch, tmp_path, anonymous_success):
+def test_generated_single_role_coverage_requires_only_authenticated_side(matrix_case, monkeypatch, tmp_path):
     from modules.agents import multi_agent_workflow as workflow
     from modules.tools.http_request_usages import request_usage
     from modules.tools.memory import AcceptanceBasis, AcceptanceContract, AcceptanceCriterion, EvidenceRequirement
@@ -323,18 +322,64 @@ def test_generated_single_role_coverage_records_both_sides(matrix_case, monkeypa
         "attributes": {"interaction": {"operations": ["GET"]},
                        "request_usage": request_usage("GET", target + "/private")},
     }]}, "frozen"))
-    monkeypatch.setattr(controller, "_current_unauthenticated_response", lambda *_args: {
-        "outcome": "response" if anonymous_success else "error", "status": 403, "body": "anonymous", "method": "GET",
-        "url": target + "/private",
-    })
+    monkeypatch.setattr(controller, "_current_unauthenticated_response",
+                        lambda *_args: pytest.fail("Authenticated mapping must not replay anonymous requests"))
     monkeypatch.setattr(workflow, "authenticated_http_request", lambda *_args, **_kwargs: json.dumps({
         "status_code": 200, "body": "authenticated",
     }))
     assert controller._run_controller_web_authenticated_coverage(plan, phase, task)
     path = tmp_path / "artifacts" / "controller_authenticated_coverage" / f"{task.task_uid}.json"
     payload = json.loads(path.read_text())
-    assert bool(payload["unauthenticated_responses"]) is anonymous_success
-    assert bool(payload["comparisons"]) is anonymous_success
-    assert bool(payload["coverage_gaps"]) is not anonymous_success
-    if anonymous_success:
-        assert payload["comparisons"][0]["body_equal"] is False
+    assert payload["unauthenticated_responses"] == []
+    assert payload["comparisons"] == []
+    assert payload["coverage_gaps"] == []
+
+
+
+@pytest.mark.parametrize("role,expected", [("mapping", False), ("hypothesis", True), ("verification", True)])
+def test_mapping_does_not_require_duplicate_anonymous_control(role, expected):
+    from modules.agents.multi_agent_workflow import MultiAgentWorkflowController
+
+    task = SimpleNamespace(recovery_context={
+        "authentication_matrix": {"version": 1},
+        "authentication_requirement": {"comparison": "none"},
+        "phase_task_contract": {"task_role": role},
+    })
+    assert MultiAgentWorkflowController._comparison_includes_anonymous(task) is expected
+
+
+@pytest.mark.parametrize("module,phase", [("web", 3), ("web_recon", 2)])
+def test_mapping_contract_has_only_anonymous_and_per_role_coverage(module, phase):
+    from pathlib import Path
+
+    import yaml
+
+    config = yaml.safe_load(Path(f"src/modules/operation_plugins/{module}/module.yaml").read_text())
+    def find(value):
+        if isinstance(value, dict):
+            if value.get("phase_id") == phase and "mapping_workstreams" in value:
+                return value
+            for child in value.values():
+                found = find(child)
+                if found:
+                    return found
+        if isinstance(value, list):
+            for child in value:
+                found = find(child)
+                if found:
+                    return found
+        return None
+
+    contract = find(config)
+    assert len(contract["mapping_workstreams"]) == 2
+    assert contract["min_mapping_tasks"] == 2
+    assert list(contract["authentication_matrix_workstreams"].values()) == [["none"]]
+
+
+def test_mapping_creation_prompt_matches_role_coverage_contract(matrix_case):
+    controller, _task, _store, _plan, phase, _target, _observed = matrix_case
+    prompt = controller._phase_task_contract_prompt(phase)
+    assert 'at least 2 distinct `task_role: "mapping"`' in prompt
+    assert "authenticated_credential_coverage" in prompt
+    assert "authorization_comparison" not in prompt
+    assert "comparison modes none" in prompt
