@@ -5,6 +5,14 @@ Use only supplied test credentials; do not automatically register accounts or ex
 Acquisition is preparation for analysis. Bounded read-only comparisons are permitted only when the
 assigned task explicitly authorizes verification. State-changing actions require explicit authorization.
 
+For controller-declared mapping assignments, exercise each assigned request and identity independently.
+Identical responses, denials, and application errors are valid mapping observations when the frozen
+request and selected identity match. A successful owner baseline or known access policy is not a
+prerequisite for mapping. Do not infer authorization enforcement or no_vulnerability from those observations.
+Missing identity execution, transport failures, and unsafe unexecuted requests remain explicit gaps
+and keep mapping partially failed. The authorization verification criteria below apply only to
+explicitly assigned verification, not routine mapping.
+
 Read-only authorization comparisons require evidence that the intended application operation was exercised
 with its inventory-defined method and required inputs. Matching invalid-input responses or generic errors alone
 are inconclusive. Legitimate denial or resource concealment can support a negative result when evidenced.
@@ -97,3 +105,16 @@ create account/role comparison mapping tasks. Preserve identity-labeled request/
 for hypothesis generation. Authorization hypotheses and subsequent verification retain anonymous
 versus role, same-role account, different-role and tenant comparisons when evidence supports them.
 Missing role credentials or unexecuted assigned requests remain explicit coverage gaps.
+
+## Authenticated discovery coverage
+
+Supplemental role discovery requires a bounded authenticated crawl as well as client/API inspection.
+Use one validated account per role and target, follow in-scope navigation and linked resources, and
+inspect protected pages, lazy assets and their request declarations. Retain crawl seeds, limits,
+visited URLs, discovered paths and evidence of the selected authentication context being used.
+Choose an authentication-capable crawler, browser or runtime tool; no particular tool or adapter is required.
+Known-request replay and anonymous crawl evidence alone do not satisfy authenticated crawl coverage.
+If authenticated crawling is unavailable, retain the gap and leave its criterion incomplete.
+Publish discovered request usages and provenance in a supplemental inventory manifest for subsequent
+mapping and hypothesis work. Existing task snapshots remain frozen. Do not submit forms, execute write
+operations, or perform authorization comparisons during this discovery task.

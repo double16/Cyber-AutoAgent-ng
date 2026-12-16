@@ -96,6 +96,11 @@
   module-specific behavior in typed adapters, operation plugins, or declarative catalogs.
 - Structured metadata is authoritative for workflow control. Do not infer phase dependencies, task kinds, evidence
   kinds, or scope from titles, filenames, generated prose, or incidental tool-output wording.
+- Use logical phase references in prose, including prompts, phase descriptions, completion criteria, and task
+  objectives: for example, "the hypothesis-generation phase" or "verified findings from finding validation".
+  Do not refer to prerequisite work by phase number; controller-inserted phases can change numbering. Retain numeric
+  phase IDs in structured workflow records and diagnostic citations. Dependencies and evidence linkage remain governed
+  by structured metadata, task IDs, artifact references, and frozen snapshot hashes, never by prose references.
 - Keep evidence availability separate from semantic conclusions. Readability, non-empty content, status codes, and
   successful tool execution establish availability only; they do not independently prove support or contradiction.
 - Available tools are not limited to those available at the time of coding. Tools may be added, such as through MCP, during runtime.

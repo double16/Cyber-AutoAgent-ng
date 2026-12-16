@@ -16589,6 +16589,25 @@ def test_web_snapshot_metadata_moves_with_coverage_after_credential_phase_insert
         (3, "snapshot_dependent"),
         (4, "snapshot_dependent"),
     ]
+    assert planned["phases"][2]["technique_contexts"] == ["execution"]
+    assert planned["phases"][3]["technique_contexts"] == ["hypothesis_generation"]
+    assert "vulnerability_verification" not in planned["phases"][3]["technique_contexts"]
+
+
+def test_web_recon_mapping_and_verification_keep_distinct_technique_contexts():
+    runtime = _runtime()
+    runtime.config.module = "web_recon"
+    controller = MultiAgentWorkflowController(
+        runtime=runtime, budget=BudgetConfig(max_duration_minutes=60), state_store=FakeState(None),
+    )
+    normalized = controller._normalize_module_phase_metadata({"phases": [
+        {"id": 2, "technique_contexts": ["vulnerability_verification"]},
+        {"id": 4, "technique_contexts": ["reconnaissance"]},
+    ]})
+    planned = controller._materialize_controller_owned_phases(normalized)
+    assert [(phase["id"], phase["technique_contexts"]) for phase in planned["phases"]] == [
+        (2, ["reconnaissance"]), (4, ["vulnerability_verification"]),
+    ]
 
 
 def test_controller_owned_phase_replaces_explicitly_marked_model_duplicate():
@@ -21393,7 +21412,8 @@ def test_evaluator_synthesis_repair_is_closure_only_and_bounded(repair_resolves,
     controller._run_task(_plan(), _plan().phases[0], task)
 
     if discovery:
-        assert len(actor_prompts) == 1
+        # Existing immutable acceptance is reviewed before another actor can publish over it.
+        assert len(actor_prompts) == 0
         replacement = next(item for item in state.tasks if item.replacement_of == task.task_uid)
         assert replacement.recovery_context["publication_repair"]["attempt"] == 1
         assert next(item for item in state.tasks if item.task_uid == task.task_uid).status == "partial_failure"
@@ -26267,6 +26287,28 @@ def test_corrected_discovery_passes_structure_without_target_execution(worker_fl
     assert decision.reason == "Independent semantic concern"
 
 
+@pytest.mark.parametrize("changed", [False, True])
+def test_discovery_review_binding_is_immutable(worker_flow_case, monkeypatch, changed):
+    controller, task, *_ = worker_flow_case
+    task.recovery_context.update(inventory_resolution=True, inventory_assignment=[
+        {"item_id": "subject", "target_id": "target-1"}])
+    result = SimpleNamespace(status="satisfied", evidence_refs=["artifact:published"])
+    doc = {"unassessed_gaps": [{"item_id": "subject", "target_id": "target-1", "reason": "No binding"}]}
+    monkeypatch.setattr(workflow_mod, "_load_inventory_manifest", lambda _: (doc, "digest"))
+    boundary = Mock(return_value="Semantic review boundary")
+    monkeypatch.setattr(controller, "_endpoint_evidence_guard", boundary)
+    controller._evaluate_task(_plan(), _plan().phases[0], task, acceptance_results=[result])
+    task = next(item for item in controller.state.list_tasks() if item.task_uid == task.task_uid)
+    if changed:
+        monkeypatch.setattr(workflow_mod, "_load_inventory_manifest", lambda _: (doc, "changed"))
+    boundary.reset_mock()
+    decision = controller._evaluate_task(_plan(), _plan().phases[0], task, acceptance_results=[result])
+    assert (decision.repair_kind == "acceptance") is changed
+    assert boundary.call_count == (0 if changed else 1)
+    events = controller.runtime.callback_handler.events
+    assert sum(event["type"] == "accepted_publication_bound" for event in events) == 1
+
+
 def test_discovery_facts_survive_assembled_investigation_and_prompt_fitting(worker_flow_case, monkeypatch):
     from modules.agents.prompt_context import fit_task_prompt
 
@@ -26930,6 +26972,8 @@ def test_mapping_intent_survives_assembled_roles_and_prompt_fitting(mapping_capt
         fitted = fit_task_prompt(prompt, "", [], role, 48000, 8192, lambda _: None,
                                  estimate_input=lambda text: len(text) // 4)
         assert "successful owner baseline" in fitted.lower(), role
+        assert "execution_gaps" in fitted, role
+        assert "not controller approval" in fitted, role
         assert "Required comparison assessment" not in fitted, role
         assert "Mapping comparison precedence" in fitted or "mapping assignment" in fitted, role
         assert "Missing execution" in fitted or "missing execution" in fitted or "partially failed" in fitted, role
@@ -27117,14 +27161,15 @@ def test_executor_session_owns_material_lifetime(monkeypatch, retained, failure)
 
 @pytest.mark.parametrize("module", ["web", "web_recon"])
 def test_assembled_authenticated_mapping_prompts_support_runtime_tools(module):
+    from modules.operation_plugins.web.authenticated_inventory import supplemental_mapping_tasks
     from modules.tools.mapping_material import invoke_authenticated_tool, prepare_mapping_authentication
 
     runtime = _runtime()
     runtime.config.module = module
-    task = replace(_execution_requirement_task(["crawl"], []), auth_context={
-        "mode": "authenticated", "credential_ids": ["A"],
-    }, recovery_context={"phase_task_contract": {"module": module, "task_role": "mapping",
-                                               "workstream": "client_side_api"}})
+    task = supplemental_mapping_tasks(
+        replace(_execution_requirement_task(["crawl"], []), target_ids=["target-1"]),
+        ({"credential_id": "A", "target": "https://target.test", "role": "user"},), ("A",), [], module,
+    )[0]
     controller = MultiAgentWorkflowController(
         runtime=runtime, budget=BudgetConfig(max_duration_minutes=60), state_store=FakeState(_plan(), tasks=[task]),
     )
@@ -27137,12 +27182,190 @@ def test_assembled_authenticated_mapping_prompts_support_runtime_tools(module):
         controller._task_prompt_builder_prompt(_plan(), _plan().phases[0], task),
         controller._task_prompt_critic_prompt(_plan(), _plan().phases[0], task, {"prompt": "Map", "tools": []}),
         controller._task_executor_contract(task, names, task_policy=policy),
+        controller._task_prompt_bounded_repair_prompt(
+            _plan(), _plan().phases[0], task, {"prompt": "Map", "tools": []}, ["Missing crawl evidence"],
+        ),
+        controller._task_evaluator_prompt(_plan(), _plan().phases[0], task),
     ]
-    for prompt in prompts:
+    for prompt in prompts[:-1]:
         assert "prepare_mapping_authentication" in prompt
         assert "invoke_authenticated_tool" in prompt
         assert "External tools require a registered" not in prompt
         assert "temporary directory for automatic cleanup" in prompt
+    for prompt in (prompts[0], prompts[1], *prompts[3:]):
+        assert "authenticated-crawl" in prompt
+        assert "Anonymous crawling or replay alone" in prompt
     # Prompt fitting must retain the policy, not replace it with an adapter-only instruction.
     fitted = controller._fit_task_prompt_input("task_prompt_builder", prompts[0], "Build the assigned prompt", tools)
     assert "invoke_authenticated_tool" in fitted
+    assert "authenticated-crawl" in fitted
+
+
+def test_phase_mapping_review_contract_uses_structured_roles():
+    from types import SimpleNamespace
+
+    from modules.agents.multi_agent_workflow import MultiAgentWorkflowController
+
+    mapping = {"phase_task_contract": {"task_role": "mapping"},
+               "authentication_requirement": {"comparison": "none"}}
+    tasks = [SimpleNamespace(phase=3, status=status, recovery_context=mapping)
+             for status in ("done", "partial_failure", "superseded", "replanned")]
+    tasks.append(SimpleNamespace(phase=4, status="done", recovery_context={}))
+    workflow = SimpleNamespace(state=SimpleNamespace(list_tasks=lambda: tasks))
+    result = MultiAgentWorkflowController._phase_mapping_review_contract(workflow, 3)
+    assert result.count("mapping") == 1
+    assert "comparison" in result and "none" in result
+    assert MultiAgentWorkflowController._phase_mapping_review_contract(workflow, 9) == ""
+
+
+def test_recorded_mapping_gap_skips_execution_on_continuation():
+    from types import SimpleNamespace
+
+    from modules.agents.multi_agent_workflow import MultiAgentWorkflowController
+
+    gap = dict(requirement_id="execute", item_id="item", identity="anonymous", reason="unsafe_to_execute",
+               explanation="Destructive without bounded inputs", evidence_ref="artifact:contract")
+    task = SimpleNamespace(
+        auth_context={}, task_uid="task", recovery_context={
+            "phase_task_contract": {"task_role": "mapping"}, "execution_gaps": [gap],
+        }, acceptance=SimpleNamespace(criteria=[SimpleNamespace(execution_requirements=[
+            SimpleNamespace(id="execute", item_ids=["item"]),
+        ])]),
+    )
+    marked = []
+    workflow = SimpleNamespace(
+        state=SimpleNamespace(mark_task=lambda task, status, reason: marked.append((status, reason))),
+        _emit_task_started=lambda task: None, _emit_task_done=lambda task: None,
+    )
+    MultiAgentWorkflowController._run_task_in_trace(workflow, None, None, task)
+    assert marked[0][0] == "partial_failure"
+    assert "unsafe_to_execute" in marked[0][1]
+
+
+def test_gap_reconciliation_checks_controller_receipts_first():
+    from types import SimpleNamespace
+
+    from modules.agents.multi_agent_workflow import MultiAgentWorkflowController
+
+    gap = dict(requirement_id="execute", item_id="item", identity="anonymous", reason="identity_unavailable",
+               explanation="Assigned context unavailable", evidence_ref="artifact:context")
+    task = SimpleNamespace(
+        auth_context={}, task_uid="task", recovery_context={
+            "phase_task_contract": {"task_role": "mapping"}, "execution_gaps": [gap],
+        }, acceptance=SimpleNamespace(criteria=[SimpleNamespace(execution_requirements=[
+            SimpleNamespace(id="execute", item_ids=["item"]),
+        ])]),
+    )
+    calls = []
+    workflow = SimpleNamespace(
+        state=SimpleNamespace(list_tasks=lambda: [task]),
+        _resolve_controller_execution_evidence=lambda *args: calls.append("resolved"),
+    )
+    decision, ignored = MultiAgentWorkflowController._reconcile_pending_controller_acceptance(
+        workflow, None, task, None, [], [],
+    )
+    assert calls == ["resolved"]
+    assert decision.status == "partial_failure"
+    assert decision.repair_kind == "none"
+    assert ignored == set()
+    task.recovery_context["execution_evidence_receipts"] = {"execute": ["artifact:proof"]}
+    assert MultiAgentWorkflowController._reconcile_pending_controller_acceptance(
+        workflow, None, task, None, [], [],
+    ) == (None, set())
+
+
+@pytest.mark.parametrize("criteria", [
+    "Capture anonymous and per-role mapping observations; retain explicit coverage gaps.",
+    "Compare accounts and roles; retain negative controls and tenant-boundary evidence.",
+])
+def test_phase_evaluator_preserves_phase_requirements_without_expanding_mapping_tasks(criteria):
+    from modules.agents.prompt_context import fit_task_prompt
+
+    task = replace(_execution_requirement_task(["GET"], []), recovery_context={
+        "phase_task_contract": {"task_role": "mapping", "workstream": "authenticated_credential_coverage"},
+        "authentication_requirement": {"comparison": "none", "roles": ["user"]},
+    })
+    plan = _plan()
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(), budget=BudgetConfig(max_duration_minutes=60),
+        state_store=FakeState(plan, tasks=[task]),
+    )
+    phase = replace(plan.phases[0], title="Assigned phase guidance", criteria=criteria)
+    prompt = controller._phase_evaluator_prompt(plan, phase)
+    fitted = fit_task_prompt(prompt, "", [], "phase_evaluator", 48000, 8192, lambda _: None,
+                             estimate_input=lambda text: len(text) // 4)
+    assert criteria in fitted
+    assert "Assigned phase guidance" in fitted
+    assert "Phase criteria remain authoritative for phase completion" in fitted
+    assert "report an uncovered phase" in fitted
+    assert "requirement as a planning gap" in fitted
+    assert "transfer it to unrelated" in fitted
+    assert "Phase titles and prose do not add comparison requirements" not in fitted
+    assert "Apply authorization verification requirements to authorization tasks" in fitted
+    assert "unavailable assigned identities remain incomplete coverage" in fitted
+    assert "role_contracts[1]" in fitted
+
+
+def test_web_mapping_phase_prose_survives_all_planning_paths():
+    policy = Path("src/modules/operation_plugins/web/termination_policy.md").read_text()
+    runtime = _runtime()
+    runtime.termination_policy = policy
+    controller = MultiAgentWorkflowController(
+        runtime=runtime, budget=BudgetConfig(max_duration_minutes=60), state_store=FakeState(None),
+    )
+    proposed = {"objective": "assess", "constraints": [], "current_phase": 1, "phases": [
+        {"id": 1, "title": "Authentication Coverage and Authorization Controls", "status": "pending",
+         "criteria": "Compare accounts and roles", "produces_hypotheses": False},
+    ]}
+    for prompt in (controller._plan_creator_prompt(), controller._plan_critic_prompt(proposed),
+                   controller._plan_revision_prompt(proposed, ["Use mapping-only criteria"])):
+        assert "use the title **Unauthenticated and Per-Role Mapping**" in prompt
+        assert "same-role account, different-role, and tenant comparisons for hypothesis" in prompt
+        assert "keep mapping partially failed" in prompt
+        assert "completion criteria must describe mapping coverage" in prompt
+        assert "Identical responses, denials, and application" in prompt
+
+
+@pytest.mark.parametrize("module, requirements, prohibited", [
+    ("web", (
+        "same-role account, different-role, and tenant comparisons where",
+        "Missing execution credentials or sessions do not invalidate a grounded proposal",
+        "Do not execute proposed tests or log in",
+        "lack of an artifact read alone is not failure",
+        "reasoned no_testable_hypotheses disposition",
+        "Do not invent hypotheses or impose a minimum count",
+    ), "Require two accounts for every hypothesis"),
+    ("web_recon", (
+        "Exercise assigned requests anonymously and separately",
+        "never silently fall back to anonymous access",
+        "partially failed",
+        "Discovery does not authorize executing state-changing workflows",
+        "actual GET request/response captures",
+        "Generic errors, invalid inputs, and SPA shells alone do not establish",
+    ), "then compare applicable supplied credentials"),
+])
+def test_web_phase_guidance_reaches_planning_and_fitted_evaluation(module, requirements, prohibited):
+    from modules.agents.prompt_context import fit_task_prompt
+
+    policy = Path(f"src/modules/operation_plugins/{module}/termination_policy.md").read_text()
+    runtime = _runtime()
+    runtime.termination_policy = policy
+    plan = _plan()
+    controller = MultiAgentWorkflowController(
+        runtime=runtime, budget=BudgetConfig(max_duration_minutes=60), state_store=FakeState(plan),
+    )
+    proposed = plan.to_dict()
+    system = controller._phase_evaluator_system_prompt()
+    evaluation = fit_task_prompt(
+        controller._phase_evaluator_prompt(plan, plan.phases[0]), system, [], "phase_evaluator",
+        48000, 8192, lambda _: None, estimate_input=lambda text: len(text) // 4,
+    )
+    for prompt in (
+        controller._plan_creator_prompt(), controller._plan_critic_prompt(proposed),
+        controller._plan_revision_prompt(proposed, ["Preserve module boundaries"]), system + evaluation,
+    ):
+        for requirement in requirements:
+            assert requirement in prompt
+        assert prohibited not in prompt
+        assert "not by phase number" in prompt
+        assert "structured metadata, task IDs, and artifact references remain authoritative" in prompt

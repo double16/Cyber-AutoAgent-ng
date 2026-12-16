@@ -51,6 +51,14 @@ def discovery_reviews(task, references, load_manifest) -> list[dict]:
             reviews.append({"artifact_ref": reference, "validated": False, "error": "manifest_unavailable"})
             continue
         reviews.append({"artifact_ref": reference, "sha256": digest, **review})
+    valid = [review for review in reviews if review["validated"]]
+    digests = {review["sha256"] for review in valid}
+    if len(digests) == 1:
+        return [valid[0]]
+    if len(digests) > 1:
+        return [{"artifact_ref": "", "validated": False, "error": "ambiguous_publication",
+                 "errors": [{"item_id": "publication", "target_id": "",
+                             "reason": "Multiple accepted publication digests; submit one publication"}]}]
     return reviews
 
 
@@ -72,7 +80,10 @@ def review_facts(task, outcomes: list, load_manifest, acceptance_results=()) -> 
                      "Facts apply only to the named accepted publication artifact and digest, not another copy. "
                      "Frozen source inventories are investigation inputs, not replacement publications. "
                      "An unrelated mutable inventory_manifest.json need not contain these subjects. "
-                     "An unresolved outcome preserves declarations and does not claim executable bindings.")
+                     "An unresolved outcome preserves declarations and does not claim executable bindings. "
+                     "A valid exact gap does not require source_subject_ids; linkage is required for resolved usages. "
+                     "Do not impose additional structural requirements on a validated unresolved outcome. "
+                     "Review its evidence-backed reason instead. Unavailable references are not replacement publications.")
         lines.append(f"discovery_artifacts[{len(reviews)}]{{artifact_ref,sha256,validated}}:")
         for review in reviews:
             lines.append("  " + ",".join(sanitize_toon_value(str(review.get(key, "")).lower() if key == "validated"

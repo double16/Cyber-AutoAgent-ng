@@ -8,6 +8,7 @@ from modules.tools.memory import (
     AcceptanceCriterion,
     DiscoveryProcedure,
     EvidenceRequirement,
+    ExecutionRequirement,
     Task,
 )
 
@@ -39,13 +40,20 @@ def supplemental_mapping_tasks(
         tasks.append(
             Task(
                 task_uid=uid,
-                title=f"Map API and client usages as {role}",
+                title=f"Crawl and map API and client usages as {role}",
                 objective=(
                     f"Map authorized target {target} as role {role} using the bound validated context. "
-                    "Acquire API manifests, HTML and JavaScript, including newly exposed/lazy assets. "
+                    "Perform a bounded authenticated crawl of in-scope navigation and linked resources; "
+                    "inspect role-specific pages, client routes and newly exposed/lazy assets. "
+                    "Acquire API manifests and inspect captured HTML and JavaScript. "
+                    "Use an authentication-capable crawler, browser or runtime tool; retain evidence of "
+                    "the selected identity's use, crawl seeds, limits, visited URLs and discovered paths. "
+                    "Never silently fall back to anonymous crawling. "
                     "Preserve complete request usages and context provenance in a supplemental inventory "
                     "manifest. Do not submit forms or execute write operations during mapping. "
-                    "Record missing browser/tool authentication and unresolved surfaces as coverage gaps."
+                    "Record missing browser/tool authentication and unresolved surfaces as coverage gaps. "
+                    "Unavailable authenticated crawling leaves the crawl criterion incomplete; an inventory "
+                    "publication or replay of known requests alone does not satisfy it."
                 ),
                 phase=source.phase,
                 status="pending",
@@ -59,7 +67,7 @@ def supplemental_mapping_tasks(
                         description="Authenticated supplemental request-usage mapping",
                         source_refs=(f"target:{target}",),
                         procedure=DiscoveryProcedure(
-                            methods=("request", "analyze"),
+                            methods=("crawl", "request", "analyze"),
                             limits={"max_items": 500},
                             stop_condition="first_limit_reached",
                             gap_policy="record_unassessed",
@@ -67,6 +75,23 @@ def supplemental_mapping_tasks(
                         ),
                     ),
                     criteria=(
+                        AcceptanceCriterion(
+                            id="authenticated-crawl",
+                            description=(
+                                "Complete a bounded crawl of the authorized target using the selected "
+                                "authenticated role context. Retain identity-use evidence, seeds, limits, "
+                                "visited URLs and discovered paths. Anonymous crawling or replay alone "
+                                "does not satisfy this criterion; unavailable authenticated crawling "
+                                "remains incomplete coverage."
+                            ),
+                            evidence_requirements=(EvidenceRequirement(kind="durable_evidence"),),
+                            execution_requirements=(ExecutionRequirement(
+                                id="authenticated-crawl-execution",
+                                description="Execute bounded authenticated crawling of the authorized target.",
+                                subject_ref=f"target:{target}",
+                                capabilities=("crawl",),
+                            ),),
+                        ),
                         AcceptanceCriterion(
                             id="authenticated-inventory",
                             description=(

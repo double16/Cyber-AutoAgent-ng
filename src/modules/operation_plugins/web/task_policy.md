@@ -142,3 +142,37 @@ create account/role comparison mapping tasks. Preserve identity-labeled request/
 for hypothesis generation. Authorization hypotheses and subsequent verification retain anonymous
 versus role, same-role account, different-role and tenant comparisons when evidence supports them.
 Missing role credentials or unexecuted assigned requests remain explicit coverage gaps.
+
+For mapping input resolution, observed values from another current-operation response may be used
+when client-source or contract evidence establishes their use in the assigned input. Cite evidence
+for both the value and its use in input_binding_evidence; an exact-request capture is unnecessary.
+Do not claim execution from resolved inputs. If an assigned request cannot safely be executed,
+record the explicit coverage gap and leave execution acceptance incomplete, never satisfied.
+
+Inventory resolution acceptance selects one publication. Supply publication_ref from evidence_refs
+when multiple publication copies exist. Existing acceptance is immutable: corrected evidence must
+be submitted by a publication-repair replacement task, not replayed over the parent ledger.
+
+## Explicit unexecuted mapping coverage
+
+For controller-declared mapping assignments, report deliberately unexecuted requests or unavailable
+assigned identities with record_task_acceptance execution_gaps and disposition observation. Each gap
+names requirement_id, item_id, identity, reason (unsafe_to_execute or identity_unavailable), explanation,
+and evidence_ref included in evidence_refs. Use status inaccessible for this incomplete submission;
+the controller records a gap, not terminal acceptance. Do not claim execution or authorization.
+A gap is an agent declaration, not controller approval or proof that credentials are invalid.
+Do not execute recorded gap item/identity pairs during repair. Other assigned coverage remains required.
+The controller reconciles actual execution before determining which coverage remains incomplete.
+
+## Authenticated discovery coverage
+
+Supplemental role discovery requires a bounded authenticated crawl as well as client/API inspection.
+Use one validated account per role and target, follow in-scope navigation and linked resources, and
+inspect protected pages, lazy assets and their request declarations. Retain crawl seeds, limits,
+visited URLs, discovered paths and evidence of the selected authentication context being used.
+Choose an authentication-capable crawler, browser or runtime tool; no particular tool or adapter is required.
+Known-request replay and anonymous crawl evidence alone do not satisfy authenticated crawl coverage.
+If authenticated crawling is unavailable, retain the gap and leave its criterion incomplete.
+Publish discovered request usages and provenance in a supplemental inventory manifest for subsequent
+mapping and hypothesis work. Existing task snapshots remain frozen. Do not submit forms, execute write
+operations, or perform authorization comparisons during this discovery task.

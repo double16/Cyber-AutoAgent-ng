@@ -122,6 +122,10 @@ def test_web_phase_metadata_requires_inventory_snapshot_task_creation():
 
     assert contracts_by_phase[2].task_creation_mode == "snapshot_dependent"
     assert contracts_by_phase[3].task_creation_mode == "snapshot_dependent"
+    assert contracts_by_phase[3].technique_contexts == ("hypothesis_generation",)
+    assert "vulnerability_verification" not in contracts_by_phase[3].technique_contexts
+    assert recon_contracts_by_phase[2].technique_contexts == ("reconnaissance",)
+    assert recon_contracts_by_phase[4].technique_contexts == ("vulnerability_verification",)
     assert [recon_contracts_by_phase[phase_id].task_creation_mode for phase_id in range(2, 6)] == [
         "snapshot_dependent",
         "snapshot_dependent",

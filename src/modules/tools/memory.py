@@ -10523,6 +10523,17 @@ def _record_task_acceptance(task_uid: str, results: list[AcceptanceResult]) -> s
     if existing:
         if {result.criterion_id for result in existing} != known_ids:
             raise ValueError("Existing acceptance ledger is incomplete and cannot be modified")
+        if task.recovery_context.get("inventory_resolution"):
+            submitted = _snapshot_task_acceptance_artifacts(task, normalized_results)
+            old_refs = {ref for result in existing for ref in result.evidence_refs}
+            new_refs = {ref for result in submitted for ref in result.evidence_refs}
+            if new_refs != old_refs:
+                raise PublicationValidationError(
+                    "Acceptance publication conflict: immutable accepted evidence cannot be replaced. "
+                    "Use a publication-repair replacement task with fresh acceptance.",
+                    [{"code": "accepted_publication_conflict", "accepted_refs": sorted(old_refs),
+                      "submitted_refs": sorted(new_refs)}],
+                )
         _store_task_acceptance_evidence(task, existing)
         memory_published, memory_created, memory_warning = _publish_task_acceptance_memory(
             task,
@@ -10897,6 +10908,8 @@ def build_record_task_acceptance_tool(
         disposition: str,
         summary: str,
         evidence_refs: list[str],
+        publication_ref: str = "",
+        execution_gaps: list[dict[str, str]] | None = None,
     ) -> str:
         status = _normalize_acceptance_status_alias(status)
         disposition = _normalize_acceptance_disposition_alias(disposition)
@@ -10926,6 +10939,40 @@ def build_record_task_acceptance_tool(
                 receipts[requirement_id] = list(
                     dict.fromkeys([*receipts.get(requirement_id, []), *references])
                 )
+        if execution_gaps:
+            from modules.tools.execution_gaps import validate_execution_gaps
+
+            gaps = validate_execution_gaps(current_task, execution_gaps)
+            if disposition != "observation":
+                raise ValueError("Execution gaps require disposition observation")
+            for gap in gaps:
+                reference = _canonical_evidence_reference(gap["evidence_ref"])
+                if reference not in {_canonical_evidence_reference(ref) for ref in evidence_refs}:
+                    raise ValueError("Gap evidence_ref must be included in evidence_refs")
+                if not reference.startswith("artifact:"):
+                    raise ValueError("Gap evidence must be a current-operation artifact")
+                gap["evidence_ref"] = _snapshot_task_artifact_reference(current_task, reference)
+            current_task = next(
+                item for item in _get_database_store().get_tasks(_operation_id())
+                if item.task_uid == current_task.task_uid
+            )
+            context = dict(current_task.recovery_context)
+            previous_gaps = validate_execution_gaps(current_task, context.get("execution_gaps", []))
+            merged = {
+                (gap["requirement_id"], gap["item_id"], gap["identity"]): gap
+                for gap in [*previous_gaps, *gaps]
+            }
+            context["execution_gaps"] = list(merged.values())
+            context.pop("pending_controller_acceptance", None)
+            _get_database_store().store_task(
+                _operation_id(), replace(
+                    current_task, recovery_context=context,
+                    evidence=list(dict.fromkeys([*current_task.evidence, *(gap["evidence_ref"] for gap in gaps)])),
+                ),
+            )
+            if any(not receipts.get(req.id) for req in criterion.execution_requirements):
+                return json.dumps({"complete": False, "status": "partial_failure",
+                                   "execution_gaps": gaps, "message": "Gap recorded; execution remains incomplete."})
         missing_requirements = [
             requirement for requirement in criterion.execution_requirements if not receipts.get(requirement.id)
         ]
@@ -11000,6 +11047,13 @@ def build_record_task_acceptance_tool(
                     f"task_uid={current_task.task_uid} source_reference={unavailable_source}"
                 ) from error
             raise
+        if publication_ref:
+            if not current_task.recovery_context.get("inventory_resolution"):
+                raise ValueError("publication_ref is supported only for inventory resolution")
+            selected = _canonical_evidence_reference(publication_ref)
+            if selected not in evidence_refs:
+                raise ValueError("publication_ref must be included in evidence_refs")
+            evidence_refs = [selected]
         if status == "satisfied" and publication_validator is not None:
             publication_validator(current_task, evidence_refs)
         execution_evidence_refs = [
@@ -11051,6 +11105,12 @@ Current task-created finding candidates: {finding_refs_text}. For finding_candid
 references that the acceptance represents.
 
     Task identity, its single criterion, and frozen coverage item IDs are supplied by the workflow controller.
+    Mapping exception: use execution_gaps with disposition observation and status inaccessible to record
+    deliberately unexecuted assigned coverage. This is a normal incomplete submission, not terminal acceptance.
+    Each gap requires requirement_id, item_id, identity, reason (unsafe_to_execute or identity_unavailable),
+    explanation, and evidence_ref included in evidence_refs. Identity is a bound credential ID,
+    anonymous for baseline mapping, or role:<name> if an assigned role has no bound credential.
+    Never claim execution for a recorded gap.
     Successfully recorded results are immutable. Their concrete summaries and evidence references are automatically
     published as one operation observation for later task-prompt selection. A publication warning does not invalidate
     the acceptance ledger.
@@ -11095,6 +11155,21 @@ references that the acceptance represents.
                     "summary": {
                         "type": "string",
                         "description": f"Concrete observed result for: {criterion.description}",
+                    },
+                    "execution_gaps": {
+                        "type": "array", "items": {
+                            "type": "object", "additionalProperties": False,
+                            "properties": {key: {"type": "string"} for key in (
+                                "requirement_id", "item_id", "identity", "reason", "explanation", "evidence_ref"
+                            )},
+                            "required": ["requirement_id", "item_id", "identity", "reason", "explanation", "evidence_ref"],
+                        },
+                        "description": "Mapping only: record unsafe_to_execute or identity_unavailable with evidence; "
+                                       "use disposition observation. This leaves execution incomplete.",
+                    },
+                    "publication_ref": {
+                        "type": "string",
+                        "description": "Exact inventory-resolution publication from evidence_refs; omit only when unambiguous.",
                     },
                     "evidence_refs": {
                         "type": "array",

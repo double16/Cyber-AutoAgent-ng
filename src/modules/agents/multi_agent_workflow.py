@@ -5497,6 +5497,38 @@ class MultiAgentWorkflowController:
         return sorted(missing)
 
     def _run_task_in_trace(self, plan: OperationPlan, phase: PlanPhase, task: Task) -> None:
+        if task.recovery_context.get("execution_gaps"):
+            from modules.tools.execution_gaps import withheld_execution_reason
+
+            reason = withheld_execution_reason(task)
+            if reason:
+                self._emit_task_started(task)
+                self._emit_task_done(self.state.mark_task(task, "partial_failure", reason))
+                return
+        if (task.recovery_context.get("inventory_resolution")
+                and not task.recovery_context.get("publication_repair")):
+            accepted = self.state.list_task_acceptance_results(task.task_uid)
+            if accepted:
+                self._emit_task_started(task)
+                decision = self._evaluate_task(plan, phase, task, acceptance_results=accepted)
+                if decision.repair_kind == "acceptance":
+                    replacement = self._create_publication_replacement_task(task, decision, accepted)
+                    self._queue_replacement_task(task, replacement, "publication_review")
+                else:
+                    current = next(item for item in self.state.list_tasks() if item.task_uid == task.task_uid)
+                    completion = self._inventory_discovery_completion(plan, current, decision.status)
+                    updated = self.state.mark_task(current, decision.status, decision.reason)
+                    if completion:
+                        updated = self.state.patch_task(updated.task_uid, recovery_context_updates={
+                            "inventory_completion": completion,
+                        })
+                    self._emit_task_done(updated)
+                    if updated.status == "done":
+                        self._complete_request_contract_repair(updated)
+                        if updated.replacement_of:
+                            self._reconcile_superseded_tasks(updated.phase)
+                        self._reconcile_completed_contract_prerequisite(plan, updated)
+                return
         missing_workstreams = self._missing_inventory_workstreams(plan, task)
         if missing_workstreams:
             updated = self.state.mark_task(
@@ -9107,7 +9139,10 @@ output and replay it itself after this turn. Do not call or attempt to describe 
             + "\n".join("  " + ",".join(sanitize_toon_value(json.dumps(row.get(field)))
                                        for field in fields) for row in diagnostic_rows)
         )
-        return f"""## Execution Evidence Recovery
+        task = next((item for item in self.state.list_tasks() if item.task_uid == task.task_uid), task)
+        return f"""Recorded execution gaps (do not execute these item/identity pairs):
+{json.dumps(task.recovery_context.get("execution_gaps", []), sort_keys=True)}
+## Execution Evidence Recovery
 Start fresh actor cycle {next_cycle} for the existing task. Do not replay prior reasoning or broaden scope.
 
 Assigned objective: {self._pre_auth_task_prompt_data(task)["objective"]}
@@ -14753,6 +14788,22 @@ applicability or a finding, and published proof of concepts must not be executed
             references = [ref for result in resolved_acceptance_results if result.status == "satisfied"
                           for ref in result.evidence_refs]
             reviews = discovery_reviews(task, references, _load_inventory_manifest)
+            selected = next((review for review in reviews if review["validated"]), None)
+            if selected is not None:
+                binding = {key: selected[key] for key in ("artifact_ref", "sha256", "subject_outcomes")}
+                previous = task.recovery_context.get("accepted_publication")
+                if previous and previous != binding:
+                    return WorkflowDecision(
+                        status="partial_failure", repair_kind="acceptance",
+                        reason="Accepted publication changed since binding; use a fresh publication-repair task.",
+                    )
+                task = self.state.patch_task(
+                    task.task_uid, recovery_context_updates={"accepted_publication": binding},
+                )
+                if not previous:
+                    self._emit_workflow_event({
+                        "type": "accepted_publication_bound", "task_uid": task.task_uid, **binding,
+                    })
             if not any(review["validated"] for review in reviews):
                 errors = tuple(
                     f"{review['artifact_ref']}: {error['item_id']} ({error['target_id']}): {error['reason']}"
@@ -15131,6 +15182,11 @@ applicability or a finding, and published proof of concepts must not be executed
             (item for item in self.state.list_tasks() if item.task_uid == task.task_uid),
             task,
         )
+        from modules.tools.execution_gaps import withheld_execution_reason
+
+        reason = withheld_execution_reason(current_task)
+        if reason:
+            return WorkflowDecision(status="partial_failure", repair_kind="none", reason=reason)
         receipts = dict(
             current_task.recovery_context.get("execution_evidence_receipts") or {}
         )
@@ -20987,6 +21043,28 @@ Return JSON only: {{"status":"done|partial_failure|blocked","reason": string,"in
             )
         return decision_contract + evidence_context
 
+    def _phase_mapping_review_contract(self, phase_id: int) -> str:
+        """Keep controller roles visible independently of optional evaluator detail reads."""
+        assignments = []
+        for task in self.state.list_tasks():
+            if task.phase != phase_id or task.status in {"replanned", "superseded"}:
+                continue
+            context = task.recovery_context
+            assignments.append({
+                "phase_task_contract": context.get("phase_task_contract", {}),
+                "authentication_requirement": context.get("authentication_requirement", {}),
+                "coverage_family": context.get("coverage_family", ""),
+            })
+        rows = sorted({tuple(json.dumps(item[field], sort_keys=True) for field in (
+            "phase_task_contract", "authentication_requirement", "coverage_family"
+        )) for item in assignments})
+        if not rows:
+            return ""
+        return (
+            f"role_contracts[{len(rows)}]{{phase_task_contract,authentication_requirement,coverage_family}}:\n"
+            + "\n".join("  " + ",".join(sanitize_toon_value(value) for value in row) for row in rows)
+        )
+
     def _phase_evaluator_prompt(
         self,
         plan: OperationPlan,
@@ -21022,6 +21100,21 @@ Apply this precedence table exactly:
 - `continue`: only when runnable pending work remains, no hard cap applies, and no concrete blocker prevents it.
 Do not return `continue` merely because work is incomplete when the task history shows it cannot proceed.
 {budget_policy}
+
+## Structured task roles and coverage
+{self._phase_mapping_review_contract(phase.id)}
+Phase criteria remain authoritative for phase completion; preserve and evaluate every explicit phase requirement.
+Structured task assignments define each task's obligations, not the full extent of the phase's requirements.
+Controller-declared mapping assignments cover their assigned requests and identities. Identical responses,
+denials and application errors are valid mapping observations when execution matches the assignment. Do not impose
+successful owner baselines, authorization conclusions, or account/role/tenant comparisons on mapping tasks unless
+those obligations are explicitly assigned. Apply authorization verification requirements to authorization tasks,
+including in mixed phases.
+If an explicit phase requirement is not covered by the assigned tasks or their evidence, report an uncovered phase
+requirement as a planning gap. Do not discard that requirement, treat it as satisfied, or transfer it to unrelated
+mapping tasks. Do not infer additional requirements from a phase title alone. Classify incomplete phase coverage
+using the precedence table above; incomplete coverage cannot justify done.
+Unsafe unexecuted requests and unavailable assigned identities remain incomplete coverage and prevent done.
 
 ## Evaluation target: active phase
 {json.dumps(phase.to_dict(), indent=2, sort_keys=True)}
@@ -23410,6 +23503,15 @@ tools and durable evidence before relying on it."""
             (item for item in self.state.list_tasks() if item.task_uid == task.task_uid),
             task,
         )
+        if current_task.recovery_context.get("execution_gaps"):
+            from modules.tools.execution_gaps import withheld_execution_reason
+
+            for criterion in task.acceptance.criteria:
+                self._resolve_controller_execution_evidence(plan, task, criterion, tool_outcomes)
+            current_task = next(item for item in self.state.list_tasks() if item.task_uid == task.task_uid)
+            reason = withheld_execution_reason(current_task)
+            if reason:
+                return WorkflowDecision(status="partial_failure", repair_kind="none", reason=reason), set()
         pending = current_task.recovery_context.get("pending_controller_acceptance")
         if not isinstance(pending, dict) or not pending:
             return None, set()

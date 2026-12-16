@@ -43,7 +43,7 @@ planning:
       technique_contexts: [execution]
     - phase_id: 3
       task_creation_mode: snapshot_dependent
-      technique_contexts: [vulnerability_verification]
+      technique_contexts: [hypothesis_generation]
   phase_task_contracts:
     - phase_id: 1
       mode: fanout_with_synthesis

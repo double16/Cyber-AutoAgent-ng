@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 
 import pytest
@@ -11,6 +12,15 @@ PROMPT_SECTIONS = (
     "<evidence_policy>",
     "<prohibited_actions>",
 )
+
+
+def test_web_recon_mapping_guidance_separates_observations_from_verification():
+    guidance = (PLUGIN_ROOT / "web_recon" / "task_policy.md").read_text(encoding="utf-8")
+    assert "Identical responses, denials, and application errors are valid mapping observations" in guidance
+    assert "successful owner baseline or known access policy is not a" in guidance
+    assert "keep mapping partially failed" in guidance
+    assert "explicitly assigned verification, not routine mapping" in guidance
+    assert "Do not infer authorization enforcement or no_vulnerability" in guidance
 
 
 @pytest.mark.parametrize("module", MODULES)
@@ -109,8 +119,8 @@ def test_web_modules_define_credential_coverage_phases_with_different_state_chan
     recon_prompt = (PLUGIN_ROOT / "web_recon" / "execution_prompt.md").read_text(encoding="utf-8")
     recon_policy = (PLUGIN_ROOT / "web_recon" / "termination_policy.md").read_text(encoding="utf-8")
 
-    assert "Authentication Coverage" in web_policy
-    assert web_policy.index("Authentication Coverage") < web_policy.index(
+    assert "Unauthenticated and Per-Role Mapping" in web_policy
+    assert web_policy.index("Unauthenticated and Per-Role Mapping") < web_policy.index(
         "Generate Attack Hypotheses"
     )
     assert "controller establishes authentication and supplies validated opaque credential IDs" in web_prompt
@@ -123,8 +133,17 @@ def test_web_modules_define_credential_coverage_phases_with_different_state_chan
     assert "do not run account, role or tenant" in recon_policy
     assert "Do not automatically self-register, enumerate identifiers, or alter target state" in recon_policy
     assert "controller-owned inventory-synthesis task" in recon_policy
-    assert "Phases 2 through 5 use frozen task-local inventory snapshots" in recon_policy
+    assert "documentation use frozen task-local inventory snapshots" in recon_policy
     assert "new validated contexts may publish new snapshots" in recon_policy
+
+
+@pytest.mark.parametrize("module", ("web", "web_recon"))
+def test_web_phase_prose_uses_logical_references_without_numbered_dependencies(module):
+    policy = (PLUGIN_ROOT / module / "termination_policy.md").read_text(encoding="utf-8")
+    assert "not by phase number" in policy
+    assert "Keep numeric IDs in structured workflow" in policy
+    assert "artifact references remain authoritative for dependencies and evidence" in policy
+    assert not re.search(r"\bphases?[\s-]+\d", policy, re.IGNORECASE)
 
 
 def test_ctf_access_context_uses_credential_store_without_adding_an_assessment_phase():

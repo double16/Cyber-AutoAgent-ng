@@ -281,3 +281,54 @@ def test_review_facts_bind_accepted_publication_and_unresolved_outcomes():
     assert "subject_outcomes" in text
     assert "unresolved" in text
     assert "unrelated mutable inventory_manifest.json need not contain these subjects" in text
+
+
+@pytest.mark.parametrize("valid_gap", [True, False])
+def test_gap_producer_to_assessor_preserves_exact_publication_semantics(valid_gap):
+    from modules.operation_plugins.web.review_facts import validate_publication
+    from modules.tools.memory import PublicationValidationError
+
+    task = SimpleNamespace(
+        acceptance=SimpleNamespace(basis=SimpleNamespace(procedure=None), criteria=[]),
+        recovery_context={"inventory_resolution": True, "inventory_assignment": [
+            {"item_id": "subject", "target_id": "target-1"}]},
+    )
+    publication = {"items": [], "unassessed_gaps": [
+        {"item_id": "subject", "target_id": "target-1" if valid_gap else "other",
+         "reason": "Source inputs unavailable"}]}
+
+    def load(reference):
+        assert reference == "artifact:accepted"
+        return publication, "exact-digest"
+
+    if valid_gap:
+        validate_publication(task, ["artifact:accepted"], load)
+    else:
+        with pytest.raises(PublicationValidationError):
+            validate_publication(task, ["artifact:accepted"], load)
+    facts = review_facts(task, [], load, [SimpleNamespace(
+        status="satisfied", evidence_refs=["artifact:accepted"])])
+    assert "exact-digest" in facts
+    assert "A valid exact gap does not require source_subject_ids" in facts
+    assert "Review its evidence-backed reason instead" in facts
+
+
+@pytest.mark.parametrize("different", [True, False])
+def test_discovery_review_selects_one_digest_or_rejects_ambiguity(different):
+    from modules.operation_plugins.web.review_facts import discovery_reviews
+
+    task = SimpleNamespace(recovery_context={"inventory_resolution": True, "inventory_assignment": [
+        {"item_id": "subject", "target_id": "target"}]})
+    manifest = {"items": [], "unassessed_gaps": [
+        {"item_id": "subject", "target_id": "target", "reason": "No binding"}]}
+
+    def load(reference):
+        if reference == "artifact:missing":
+            raise OSError("missing")
+        return manifest, reference if different else "same"
+
+    reviews = discovery_reviews(task, ["artifact:a", "artifact:b", "artifact:missing"], load)
+    assert len(reviews) == 1
+    assert reviews[0]["validated"] is not different
+    if different:
+        assert reviews[0]["error"] == "ambiguous_publication"

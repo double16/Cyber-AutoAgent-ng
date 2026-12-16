@@ -590,6 +590,19 @@ created by that task. Multiple source-task findings require an unambiguous canon
 `existing_finding` remains explicit. `create_tasks` remains
 limited to new follow-up work and never completes or records acceptance for the assigned task.
 
+Inventory-resolution acceptance may also supply `publication_ref`, selecting one of `evidence_refs` as
+the publication. Without it, review selects the single structurally valid publication digest; equivalent
+copies are allowed, while different valid digests require an explicit selection. Frozen investigation
+inputs are not replacement publications. Review records the selected reference, digest, and per-subject
+outcomes in task metadata and an `accepted_publication_bound` event. An exact justified unresolved gap
+can complete resolution without claiming request execution or authorization coverage.
+
+Acceptance evidence is immutable. Repeating the same submission is idempotent; a changed publication
+requires a fresh publication-repair replacement task and acceptance ledger. Continuations review an
+existing resolution publication before starting another worker. Generated artifacts from older code
+may require an explicitly requested phase reset when they no longer satisfy the current schema;
+historical evidence is not rewritten to satisfy newer validation.
+
 ### Acceptance disposition selection
 
 Use the canonical acceptance dispositions as follows. Common semantic synonyms are normalized before strict runtime
@@ -794,3 +807,41 @@ Authentication workers retain exhausted attempts in task recovery metadata by ta
 The operation and task scope come from the durable task record. Re-entry and continuation cannot restart
 an exhausted identical attempt, but may try another eligible credential. The default remains three
 actor/critic cycles. Valid contexts can still be refreshed when required.
+
+Mapping tasks may submit optional `execution_gaps` through `record_task_acceptance`, using
+`disposition: observation` and `status: inaccessible`. Entries contain `requirement_id`, `item_id`,
+`identity`, `reason` (`unsafe_to_execute` or `identity_unavailable`), `explanation`, and an artifact
+`evidence_ref` also present in `evidence_refs`. The artifact is preserved as task-owned evidence.
+This records incomplete coverage without creating acceptance receipts. Mapping remains partially failed.
+When all outstanding item/identity pairs have gaps, automatic execution repair is suppressed, including
+on continuation. Other coverage still requires execution; later controller execution proof takes precedence.
+Historical failures are not backfilled or reset automatically.
+
+Gap identities use controller-bound credential IDs, `anonymous` for an anonymous assignment, or
+`role:<name>` when the assigned role has no bound credential. A missing authenticated identity must
+not be reported as missing anonymous coverage.
+
+The web planning policy names the dedicated mapping phase **Unauthenticated and Per-Role Mapping**.
+Its criteria cover anonymous execution and one account per role, including authenticated path discovery.
+Authorization comparisons and enforcement conclusions belong to hypothesis-driven testing. This guidance
+applies to newly authored or explicitly revised plans; historical phase titles and criteria are not rewritten.
+
+Web and web_recon planning prose refers to prerequisite work by logical purpose, such as the
+hypothesis-generation phase or evidence from safe security verification. Numeric phase IDs remain in
+structured workflow records; dependencies and evidence use structured metadata, task IDs, and artifact
+references. Logical prose references remain meaningful when the controller inserts a provisioning phase.
+Web hypothesis generation uses the `hypothesis_generation` technique context. Web_recon access-context
+mapping uses `reconnaissance`; its safe security verification phase uses `vulnerability_verification`.
+
+After a role context is validated, web and web_recon schedule supplemental discovery once per target
+and role. Its frozen procedure requires bounded authenticated crawling plus request and client/API
+analysis. Separate acceptance criteria require crawl execution evidence and a supplemental inventory
+publication. Retain identity-use evidence, seeds, limits, visited URLs and discovered paths. Known-request
+replay or anonymous crawling alone cannot complete authenticated discovery; unavailable authenticated
+crawling leaves coverage incomplete. Subsequent tasks consume the new inventory while existing snapshots
+remain frozen. Newly created tasks receive this contract; historical tasks are not rewritten.
+
+Phase evaluation preserves the full phase title and criteria. Explicit phase requirements govern phase
+completion; structured assignments govern individual task obligations. A phase requirement absent from
+the assigned tasks or their evidence is an unresolved planning gap, not grounds to ignore the requirement
+or impose it on unrelated mapping tasks. A title alone does not create additional requirements.

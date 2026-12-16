@@ -7179,3 +7179,82 @@ def test_snapshot_dependency_survives_sqlite_consumer_reset(fake_memory_client, 
     pending = [task for task in store.get_tasks("op1") if task.status == "pending"]
     assert pending
     assert all(task.phase == 3 for task in pending)
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_resolution_acceptance_replay_rejects_changed_publication(fake_memory_client, changed):
+    _client, store = fake_memory_client
+    manifest = _write_inventory_manifest()
+    task = mod.Task("publication-replay", "Map", "Map", make_acceptance("inventory"), 1, "active",
+                    recovery_context={"inventory_resolution": True})
+    store.store_task("op1", task)
+    tool = mod.build_record_task_acceptance_tool(task.task_uid)
+    schema = get_tool_spec(tool)["inputSchema"]["json"]
+    assert schema["properties"]["publication_ref"]["type"] == "string"
+    assert "publication_ref" not in schema["required"]
+    validated = tool._metadata.validate_input({"status": "satisfied", "disposition": "observation",
+        "summary": "Mapped", "evidence_refs": [f"artifact:{manifest}"],
+        "publication_ref": f"artifact:{manifest}"})
+    assert validated["publication_ref"] == f"artifact:{manifest}"
+    arguments = dict(status="satisfied", disposition="observation", summary="Mapped",
+                     evidence_refs=[f"artifact:{manifest}"], publication_ref=f"artifact:{manifest}")
+    other = manifest.with_name("other.json")
+    other.write_text(manifest.read_text())
+    with pytest.raises(ValueError, match="included in evidence_refs"):
+        tool(**{**arguments, "evidence_refs": [f"artifact:{other}"]})
+    store.store_task("op1", replace(task, recovery_context={}))
+    with pytest.raises(ValueError, match="only for inventory resolution"):
+        tool(**arguments)
+    store.store_task("op1", task)
+    assert json.loads(tool(**arguments))["complete"]
+    if changed:
+        from pathlib import Path
+
+        path = Path(manifest)
+        path.write_text(path.read_text().replace('"items":', '"revision": 2, "items":'))
+        with pytest.raises(mod.PublicationValidationError, match="publication conflict"):
+            tool(**arguments)
+    else:
+        assert json.loads(tool(**arguments))["replayed"]
+
+
+def test_mapping_execution_gap_runtime_submission(fake_memory_client):
+    _client, store = fake_memory_client
+    artifact = _write_inventory_manifest()
+    task = mod.Task(
+        task_uid="mapping-gap", title="Map assigned request", objective="Map",
+        acceptance=mod.AcceptanceContract(
+            mode="coverage",
+            basis=mod.AcceptanceBasis(kind="snapshot", description="frozen", source_refs=["target:target-1"], item_ids=["item"]),
+            criteria=[mod.AcceptanceCriterion(
+                id="criterion", description="Map",
+                evidence_requirements=[mod.EvidenceRequirement(kind="artifact", min_count=1)], execution_requirements=[mod.ExecutionRequirement(
+                    id="execute", description="Execute", subject_ref="target:target-1", item_ids=["item"],
+                )],
+            )],
+        ), phase=3, status="active",
+        recovery_context={"phase_task_contract": {"task_role": "mapping"}},
+    )
+    store.store_task("op1", task)
+    tool = mod.build_record_task_acceptance_tool(task.task_uid)
+    gap = dict(requirement_id="execute", item_id="item", identity="anonymous", reason="unsafe_to_execute",
+               explanation="Cannot bound execution", evidence_ref=f"artifact:{artifact}")
+    arguments = dict(status="inaccessible", disposition="observation", summary="Withheld",
+                     evidence_refs=[f"artifact:{artifact}"], execution_gaps=[gap])
+    assert tool._metadata.validate_input(arguments)["execution_gaps"] == [gap]
+    with pytest.raises(ValueError, match="disposition observation"):
+        tool(**{**arguments, "disposition": "no_vulnerability"})
+    with pytest.raises(ValueError, match="Artifact does not exist"):
+        tool(**{**arguments, "execution_gaps": [{**gap, "evidence_ref": "artifact:artifacts/other.json"}]})
+    result = json.loads(tool(**arguments))
+    assert result["complete"] is False
+    assert result["status"] == "partial_failure"
+    current = next(item for item in store.get_tasks("op1") if item.task_uid == task.task_uid)
+    assert current.recovery_context["execution_gaps"][0]["reason"] == "unsafe_to_execute"
+    assert current.recovery_context["execution_gaps"][0]["evidence_ref"] in current.evidence
+    assert "task_evidence" in current.recovery_context["execution_gaps"][0]["evidence_ref"]
+    assert not current.recovery_context.get("execution_evidence_receipts")
+    assert json.loads(tool(**arguments))["complete"] is False
+    current = next(item for item in store.get_tasks("op1") if item.task_uid == task.task_uid)
+    assert len(current.recovery_context["execution_gaps"]) == 1
+    assert store.get_acceptance_results("op1", task.task_uid) == []
