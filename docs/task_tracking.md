@@ -865,3 +865,43 @@ Authentication failure leaves that task partially failed with its role and reaso
 may separately require a future `editor` identity; publishing it neither adds `editor` to mapping nor
 requires logging in during generation. Full discovery behavior requires newly produced inventory data;
 no historical artifact rewrite or automatic operation reset is performed.
+
+Source resolution distinguishes isolated URL candidates from evidence-backed navigation declarations.
+Rendered links and caller-derived bindings can establish declared requests without execution proof.
+Synthetic placeholders require supported source expressions and explicit gaps when inputs remain unresolved.
+
+Authenticated discovery can invoke Katana through `authenticated_mapping_tool` with `depth`,
+`max_items`, `duration`, and `output_file` options. Alternatively, prepare mapping authentication
+and pass its `material_ref` to `specialized_recon_orchestrator`. Authenticated calls bypass anonymous
+recon caching and use scoped Katana crawling. Query-based authentication remains unsupported by this
+crawler and must use another authentication-capable runtime tool.
+The authenticated orchestrator uses Katana without anonymous fallback or cached anonymous results.
+Its result retains `recon_result_v1`; the original JSONL is stored beside the requested result file
+with a `.katana.jsonl` suffix so inventory provenance is not overwritten by result serialization.
+
+Supplemental authenticated mapping binds crawl requirements to registered target IDs.
+Unresolved or ambiguous credential targets leave a planning coverage gap. Existing frozen tasks
+retain their contracts across code updates; use a fresh operation or explicitly reset mapping
+to exercise corrected task generation.
+
+Supplemental authenticated crawl acceptance requires controller-recorded dispatch of the selected
+credential's validated material in the same operation and task. Built-in authenticated crawling and
+runtime MCP injection record this internally. Shell commands can pass the prepared headers or
+request JSON file directly as an option; the controller checks the live context, file contents,
+command boundary, and target before dispatch. Header-file handoffs must include all authentication headers; a cookie-only context can use the
+cookie file. Query authentication requires the request JSON material for shell handoffs. MCP
+bindings must cover every authentication-bearing header and query field; partial bindings cannot
+satisfy identity proof. Preparation, filenames in output, anonymous
+crawls, and identity use in an unrelated command do not satisfy the requirement. Opaque scripts or
+derived configuration without correlatable dispatch remain unproven; no agent receipt tool is needed.
+Dispatch proves execution configuration, not that a server enforced authentication or that a finding
+is supported. Durable crawl output and validated inventory publication remain required.
+
+Authenticated crawl receipts retain producer artifact references independently of identity-bound
+invocation inputs. Native crawl results expose raw crawl and inventory publication references;
+continuation recovery uses the same task-local provenance checks as normal execution.
+
+On controller session startup, active tasks in the resumed operation return to pending in one
+transaction before task selection or authentication setup. Task contracts, evidence, acceptance
+records, and recovery state remain intact. The controller emits `interrupted_tasks_reset` with
+task IDs and phase IDs, and rejects activation while a different task remains active.

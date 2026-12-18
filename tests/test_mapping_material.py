@@ -365,6 +365,9 @@ async def test_actual_invocation_is_recorded_in_controller_journal(context):
     assert len(entries) == 1
     assert entries[0].tool_name == "new-runtime-crawler"
     assert entries[0].success
+    identity = entries[0].invocation_context["authentication"][0]
+    assert identity["credential_id"] == "credential-A"
+    assert "secret" not in json.dumps(identity)
     assert "artifact:artifacts/crawl.json" in entries[0].artifact_refs
     assert entries[0].structured_input["headers"]["Cookie"] == "session=fixture-cookie-secret"
     assert context[2].record_credential_usage.call_count == 1
@@ -439,3 +442,66 @@ def test_multiple_paths_retain_independent_handoffs_until_refresh(context):
     material.invalidate_mapping_material("credential-A")
     assert not Path(first["files"]["headers"]).exists()
     assert not Path(second["files"]["headers"]).exists()
+
+
+@pytest.mark.parametrize("command", [
+    "katana -u https://target.test/account -H {headers}",
+    "cd /tmp && timeout 30 katana -u https://target.test/account -H {headers} -o crawl.jsonl | tail -5",
+    "cd /tmp && katana -u https://target.test/account --headers={headers} | tail -5",
+    "runtime-crawler --url https://target.test/account --request @{request_json}",
+])
+def test_controller_captures_prepared_material_dispatch(context, command):
+    from modules.operation_plugins.web.crawl_identity import prepared_invocation_context
+
+    context[1].params.clear()
+    prepared = prepare()
+    proof = prepared_invocation_context("shell", {"command": command.format(**prepared["files"])})
+    (identity,) = proof["authentication"]
+    assert identity["credential_id"] == "credential-A"
+    assert identity["task_uid"] == "task-A"
+    assert identity["operation_id"] == "OP"
+    assert "secret" not in json.dumps(proof)
+    if "-o crawl.jsonl" in command:
+        assert "-o /tmp/crawl.jsonl" in identity["input"]["command"]
+
+
+@pytest.mark.parametrize("case", ["unused", "tampered", "outside", "expired", "no_url", "substitution"])
+def test_controller_rejects_unproven_material_dispatch(context, case):
+    from modules.operation_plugins.web.crawl_identity import prepared_invocation_context
+
+    prepared = prepare()
+    path = prepared["files"]["headers"]
+    command = f"katana -u https://target.test/account -H {path}"
+    if case == "unused":
+        command = f"echo {path} && katana -u https://target.test/account"
+    elif case == "tampered":
+        Path(path).write_text("Cookie: other")
+    elif case == "outside":
+        command = command.replace("target.test", "outside.test")
+    elif case == "expired":
+        material.invalidate_mapping_material("credential-A")
+    elif case == "no_url":
+        command = f"katana -H {path}"
+    elif case == "substitution":
+        command = f"katana -u $(echo https://target.test/account) -H {path}"
+    assert prepared_invocation_context("shell", {"command": command})["authentication"] == []
+
+
+def test_native_crawl_identity_is_captured_before_material_cleanup(context):
+    from strands.hooks.events import AfterToolCallEvent, BeforeToolCallEvent
+
+    from modules.handlers.tool_recovery import ToolOutcomeJournal, ToolOutcomeRecordingHook
+
+    prepared = prepare()
+    invocation = {"toolUseId": "crawl", "name": "specialized_recon_orchestrator", "input": {
+        "target": "https://target.test/account", "material_ref": prepared["material_ref"],
+    }}
+    journal = ToolOutcomeJournal()
+    hook = ToolOutcomeRecordingHook(journal)
+    hook._before_tool(BeforeToolCallEvent(agent=None, selected_tool=None, tool_use=invocation, invocation_state={}))
+    material.invalidate_mapping_material("credential-A")
+    hook._after_tool(AfterToolCallEvent(agent=None, selected_tool=None, tool_use=invocation, invocation_state={},
+                                      result={"status": "success", "content": [{"text": "done"}]}))
+    proof = journal.entries()[0].invocation_context
+    assert proof["authentication"][0]["credential_id"] == "credential-A"
+    assert not Path(prepared["files"]["headers"]).exists()

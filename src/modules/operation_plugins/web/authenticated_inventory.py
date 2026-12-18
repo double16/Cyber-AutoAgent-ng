@@ -14,7 +14,7 @@ from modules.tools.memory import (
 
 
 def supplemental_mapping_tasks(
-    source: Task, credentials: tuple[dict, ...], ready_ids: tuple[str, ...], existing: list[Task], module: str
+    source: Task, credentials: tuple[dict, ...], ready_ids: tuple[str, ...], existing: list[Task], module: str, targets: tuple
 ) -> list[Task]:
     """Schedule one discovery context per role/service; retry gaps with newly validated credentials."""
     if source.recovery_context.get("supplemental_inventory"):
@@ -37,6 +37,13 @@ def supplemental_mapping_tasks(
         uid = f"authenticated-inventory:{key}"
         if uid in known_ids:
             continue
+        from modules.tools.authentication import _credential_target_url_contains
+
+        matches = [item for item in targets if item.target_id in source.target_ids
+                   and _credential_target_url_contains(item.value, target, label="credential target")]
+        if len(matches) != 1:
+            raise ValueError(f"Supplemental mapping target is unresolved or ambiguous: {target}")
+        target_id = matches[0].target_id
         tasks.append(
             Task(
                 task_uid=uid,
@@ -58,14 +65,14 @@ def supplemental_mapping_tasks(
                 phase=source.phase,
                 status="pending",
                 target_scope="subset",
-                target_ids=list(source.target_ids),
+                target_ids=[target_id],
                 auth_context={"mode": "authenticated", "credential_ids": [credential_id]},
                 acceptance=AcceptanceContract(
                     mode="outcome",
                     basis=AcceptanceBasis(
                         kind="procedure",
                         description="Authenticated supplemental request-usage mapping",
-                        source_refs=(f"target:{target}",),
+                        source_refs=(f"target:{target_id}",),
                         procedure=DiscoveryProcedure(
                             methods=("crawl", "request", "analyze"),
                             limits={"max_items": 500},
@@ -93,7 +100,7 @@ def supplemental_mapping_tasks(
                             execution_requirements=(ExecutionRequirement(
                                 id="authenticated-crawl-execution",
                                 description="Execute bounded authenticated crawling of the authorized target.",
-                                subject_ref=f"target:{target}",
+                                subject_ref=f"target:{target_id}",
                                 capabilities=("crawl",),
                             ),),
                         ),

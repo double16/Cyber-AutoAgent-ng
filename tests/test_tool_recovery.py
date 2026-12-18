@@ -1453,3 +1453,39 @@ def test_journal_retains_only_artifact_digest_metadata(payload, expected):
         tool_input={}, output="display summary", raw_output=text,
     )
     assert outcome.artifact_digest == expected
+
+
+def test_invocation_context_is_controller_owned_and_provider_failure_is_closed():
+    from modules.utils.task_resources import current_task_resources, task_resource_scope
+
+    journal = ToolOutcomeJournal()
+    hook = ToolOutcomeRecordingHook(journal)
+    # Model-supplied metadata is ordinary input, never controller provenance.
+    hook._before_tool(_before("plain", "shell", {"invocation_context": {"authentication": ["forged"]}}))
+    hook._after_tool(_after("plain", "shell", {"invocation_context": {"authentication": ["forged"]}},
+                                status="success", text="authenticated"))
+    assert journal.entries()[0].invocation_context is None
+    with task_resource_scope():
+        def unavailable(*_args):
+            raise ValueError("expired")
+
+        current_task_resources().values["invocation_context_providers"] = {"test": unavailable}
+        hook._before_tool(_before("expired", "shell", {}))
+        hook._after_tool(_after("expired", "shell", {}, status="success", text="authenticated"))
+    assert journal.entries()[-1].invocation_context == {}
+    assert not hook._invocation_contexts
+
+
+def test_invocation_context_cannot_survive_input_rewrite():
+    from modules.utils.task_resources import current_task_resources, task_resource_scope
+
+    journal = ToolOutcomeJournal()
+    hook = ToolOutcomeRecordingHook(journal)
+    with task_resource_scope():
+        current_task_resources().values["invocation_context_providers"] = {
+            "test": lambda *_: {"trusted": "dispatch"},
+        }
+        hook._before_tool(_before("rewritten", "shell", {"command": "authenticated crawl"}))
+        hook._after_tool(_after("rewritten", "shell", {"command": "anonymous crawl"},
+                                status="success", text="done"))
+    assert journal.entries()[0].invocation_context is None

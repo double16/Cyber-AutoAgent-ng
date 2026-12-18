@@ -5,7 +5,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from modules.operation_plugins.web.authenticated_inventory import supplemental_mapping_tasks
+from modules.operation_plugins.web.authenticated_inventory import supplemental_mapping_tasks as _tasks
+
+
+def supplemental_mapping_tasks(*args):
+    return _tasks(*args, targets=(SimpleNamespace(target_id="target-1", value="https://target.test"),))
+
 
 
 def source(**context):
@@ -23,7 +28,7 @@ def test_supplemental_discovery_requires_authenticated_crawl_and_separate_public
     (crawl,) = task.acceptance.criteria
     assert crawl.id == "authenticated-crawl"
     assert crawl.execution_requirements[0].capabilities == ("crawl",)
-    assert crawl.execution_requirements[0].subject_ref == "target:https://target.test"
+    assert crawl.execution_requirements[0].subject_ref == "target:target-1"
     assert "Anonymous crawling or replay alone" in crawl.description
     assert "remains incomplete coverage" in crawl.description
     assert {r.kind for r in crawl.evidence_requirements} == {"durable_evidence", "inventory_manifest"}
@@ -81,7 +86,8 @@ def test_failed_mapping_can_retry_new_credential_without_erasing_old_gap():
     )
 
 
-def test_authentication_setup_records_role_gap_and_schedules_new_context(monkeypatch):
+@pytest.mark.parametrize("registered", [True, False])
+def test_authentication_setup_records_role_gap_and_schedules_new_context(monkeypatch, registered):
     from modules.agents.multi_agent_workflow import (
         AuthenticationSetupResult,
         MultiAgentWorkflowController,
@@ -97,6 +103,9 @@ def test_authentication_setup_records_role_gap_and_schedules_new_context(monkeyp
     controller._authentication_setup_results = {}
     controller.state = SimpleNamespace(
         patch_task=lambda *args, **kwargs: patched.append(kwargs),
+        get_plan=lambda: SimpleNamespace(targets=(
+            [SimpleNamespace(target_id="target-1", value="https://target.test")] if registered else []
+        )),
         list_tasks=lambda: stored,
         store_task=lambda task: stored.append(task),
     )
@@ -111,7 +120,61 @@ def test_authentication_setup_records_role_gap_and_schedules_new_context(monkeyp
         comparison="none",
     )
     controller._record_authentication_setup(original, AuthenticationSetupResult("established", ("A",)), setup)
-    assert patched[-1]["recovery_context_updates"]["authentication_coverage_gap"] is None
-    assert len(stored) == 1
+    gap = patched[-1]["recovery_context_updates"]["authentication_coverage_gap"]
+    assert (gap is None) == registered
+    if not registered:
+        assert "unresolved or ambiguous" in gap["reason"]
+    assert len(stored) == int(registered)
     controller._record_authentication_setup(original, AuthenticationSetupResult("reused", ("A",)), setup)
-    assert len(stored) == 1
+    assert len(stored) == int(registered)
+
+
+@pytest.mark.parametrize("targets", [(), (
+    SimpleNamespace(target_id="target-1", value="https://target.test"),
+    SimpleNamespace(target_id="target-1", value="https://target.test/"),
+)])
+def test_supplemental_target_resolution_rejects_missing_and_ambiguous(targets):
+    with pytest.raises(ValueError, match="unresolved or ambiguous"):
+        _tasks(source(), ({"credential_id": "A", "target": "https://target.test"},),
+               ("A",), [], "web", targets)
+
+
+@pytest.mark.parametrize("module", ("web", "web_recon"))
+@pytest.mark.parametrize("url,expected", [("https://target.test/", True), ("https://other.test/", False)])
+def test_generated_crawl_contract_matches_only_assigned_target(module, url, expected):
+    from modules.agents.multi_agent_workflow import MultiAgentWorkflowController
+    from modules.handlers.tool_recovery import ToolOutcomeJournal
+
+    task = supplemental_mapping_tasks(
+        source(), ({"credential_id": "A", "target": "https://target.test", "role": "user"},),
+        ("A",), [], module,
+    )[0]
+    journal = ToolOutcomeJournal()
+    journal.append(tool_use_id="crawl", tool_name="shell", success=True, correctable=False,
+                   tool_input={"command": f"katana -u {url}"}, output="crawl completed")
+    plan = SimpleNamespace(targets=[SimpleNamespace(target_id="target-1", value="https://target.test")])
+    requirement = task.acceptance.criteria[0].execution_requirements[0]
+    assert MultiAgentWorkflowController._outcome_matches_execution_subject(
+        plan, task, requirement.subject_ref, journal.entries()[0],
+    ) is expected
+
+
+@pytest.mark.parametrize("credential_target", ["https://target.test", "https://TARGET.test:443/", "https://target.test/app"])
+def test_supplemental_target_resolution_uses_assigned_target_only(credential_target):
+    targets = (
+        SimpleNamespace(target_id="target-1", value="https://unrelated.test"),
+        SimpleNamespace(target_id="target-2", value="https://target.test/"),
+    )
+    task = _tasks(
+        SimpleNamespace(phase=3, target_ids=["target-1", "target-2"], recovery_context={}),
+        ({"credential_id": "A", "target": credential_target},), ("A",), [], "web", targets,
+    )[0]
+    assert task.target_ids == ["target-2"]
+    assert task.acceptance.basis.source_refs == ("target:target-2",)
+    assert task.acceptance.criteria[0].execution_requirements[0].subject_ref == "target:target-2"
+
+
+def test_supplemental_target_resolution_rejects_unassigned_target():
+    with pytest.raises(ValueError, match="unresolved or ambiguous"):
+        _tasks(source(), ({"credential_id": "A", "target": "https://target.test"},), ("A",), [], "web",
+               (SimpleNamespace(target_id="target-2", value="https://target.test"),))

@@ -625,7 +625,7 @@ def test_frozen_source_failure_has_controller_diagnostic(monkeypatch, failure):
 
     controller = object.__new__(workflow.MultiAgentWorkflowController)
     controller.runtime = SimpleNamespace(config=SimpleNamespace(module="web"))
-    task = SimpleNamespace(acceptance=SimpleNamespace(basis=SimpleNamespace(
+    task = SimpleNamespace(recovery_context={}, acceptance=SimpleNamespace(basis=SimpleNamespace(
         kind="snapshot", source_refs=["artifact:inventory.json"], snapshot_hash="frozen",
     )))
 

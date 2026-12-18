@@ -1,5 +1,7 @@
 """Tests for deterministic static shell execution provenance."""
 
+import pytest
+
 from modules.tools.shell_provenance import shell_execution_provenance
 
 
@@ -78,3 +80,17 @@ def test_provenance_handles_wrapper_options_and_absolute_output_path(tmp_path):
 
     assert provenance.executables == ("sudo", "env", "command", "curl")
     assert provenance.output_paths == (str(output),)
+
+
+@pytest.mark.parametrize("command,expected", [
+    ("crawler --headers '/private/header file'", (("crawler", "--headers", "/private/header file"),)),
+    ("echo ok && crawler -H headers | tail -5", (("echo", "ok"), ("crawler", "-H", "headers"), ("tail", "-5"))),
+    ("crawler -H $HEADERS", ()),
+    ("crawler -H $(cat path)", (("cat", "path"),)),
+    ("crawler 'unclosed", ()),
+    ("", ()),
+])
+def test_literal_shell_commands_bind_arguments_to_individual_commands(command, expected):
+    from modules.tools.shell_provenance import literal_shell_commands
+
+    assert literal_shell_commands(command) == expected

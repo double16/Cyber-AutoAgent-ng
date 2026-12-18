@@ -6,7 +6,7 @@ Source contracts establish declared methods, required inputs, bodies, and expect
 application execution. Preserve unknown input values as symbolic values when the schema permits them.
 For source-only operations use inferred provenance; observed provenance requires runtime evidence.
 An explicitly contract-declared response is valid inventory information, not an observed response or
-proof of successful execution. A client literal alone is a candidate usage, not a proven transport call.
+proof of successful execution. An isolated client literal alone is a candidate usage; follow its use before deciding declaration support.
 Preserve separately supported usages and conflicts rather than combining incompatible declarations.
 Every assigned subject requires a supported request contract or an explicit justified gap. Both are
 successful mapping outcomes when the frozen criterion permits gaps; neither requires target testing.

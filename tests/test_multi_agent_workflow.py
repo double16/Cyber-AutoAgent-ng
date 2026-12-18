@@ -19198,6 +19198,12 @@ def test_task_prompt_critic_permits_http_request_and_curl_overlap(monkeypatch):
 
 
 def test_task_prompt_spec_accepts_tools_and_commands_in_either_selection_list(monkeypatch):
+    from modules.tools import mapping_authentication
+
+    monkeypatch.setattr(mapping_authentication, "_ADAPTERS", {})
+    mapping_authentication.register_mapping_authentication_adapter(
+        "katana", mapping_authentication.MappingAuthenticationAdapter("external", lambda **kwargs: None)
+    )
     runtime = _runtime()
     runtime.optional_tools_list.append(_tool("dual_probe"))
     runtime.config.available_tools = ["curl", "whatweb", "katana", "feroxbuster", "dual_probe"]
@@ -23948,6 +23954,9 @@ def test_no_hypothesis_subjects_do_not_create_downstream_gaps_or_tests(worker_fl
         assert decision.status == "not_applicable"
         creator = Mock(side_effect=AssertionError("No test task should be created"))
         monkeypatch.setattr(controller, "_create_tasks", creator)
+        monkeypatch.setattr(
+            workflow_mod._get_database_store(), "reset_interrupted_tasks", lambda _operation: [], raising=False,
+        )
         controller.run()
         creator.assert_not_called()
         assert controller.state.get_plan().phases[1].status == "not_applicable"
@@ -27174,6 +27183,7 @@ def test_assembled_authenticated_mapping_prompts_support_runtime_tools(module):
     task = supplemental_mapping_tasks(
         replace(_execution_requirement_task(["crawl"], []), target_ids=["target-1"]),
         ({"credential_id": "A", "target": "https://target.test", "role": "user"},), ("A",), [], module,
+        targets=(SimpleNamespace(target_id="target-1", value="https://target.test"),),
     )[0]
     controller = MultiAgentWorkflowController(
         runtime=runtime, budget=BudgetConfig(max_duration_minutes=60), state_store=FakeState(_plan(), tasks=[task]),
@@ -27183,6 +27193,10 @@ def test_assembled_authenticated_mapping_prompts_support_runtime_tools(module):
     runtime.optional_tools_list = [*tools, _tool("authenticated_http_request")]
     assert names.issubset(controller._required_optional_tool_names(task))
     policy = controller._task_policy_guidance(task)
+    closure = controller._task_policy_guidance(task, closure_only=True)
+    assert "Synthetic placeholders are unresolved representations" in closure
+    correction = replace(task, recovery_context={**task.recovery_context, "inventory_source_correction_active": True})
+    assert "Source-backed request resolution" in controller._task_policy_guidance(correction)
     prompts = [
         controller._task_prompt_builder_prompt(_plan(), _plan().phases[0], task),
         controller._task_prompt_critic_prompt(_plan(), _plan().phases[0], task, {"prompt": "Map", "tools": []}),
@@ -27197,12 +27211,17 @@ def test_assembled_authenticated_mapping_prompts_support_runtime_tools(module):
         assert "invoke_authenticated_tool" in prompt
         assert "External tools require a registered" not in prompt
         assert "temporary directory for automatic cleanup" in prompt
+        assert "An unavailable authentication adapter does not establish" in prompt
+        assert "Shell commands run through shell" in prompt
     for prompt in (prompts[0], prompts[1], *prompts[3:]):
         assert "authenticated-crawl" in prompt
         assert "Anonymous crawling or replay alone" in prompt
     for prompt in (prompts[0], prompts[1], *prompts[3:]):
         assert "Crawling without inventory publication does not complete this criterion" in prompt
         assert "inventory_manifest" in prompt
+    for prompt in prompts:
+        assert "Synthetic placeholders are unresolved representations" in prompt
+        assert "navigation link does not require an additional API transport call" in prompt
     # Prompt fitting must retain the policy, not replace it with an adapter-only instruction.
     fitted = controller._fit_task_prompt_input("task_prompt_builder", prompts[0], "Build the assigned prompt", tools)
     assert "invoke_authenticated_tool" in fitted
@@ -27512,3 +27531,85 @@ def test_future_role_prerequisites_survive_publication_and_correction(worker_flo
     published = workflow_mod.load_hypothesis_set(latest["artifact_ref"], task, "OP_TEST")
     assert published.subjects[0].hypotheses[0].authentication_requirement.roles == ["future-reviewer", "future-editor"]
     assert "role_declarations" not in task.recovery_context
+
+
+@pytest.mark.parametrize("module", ["web", "web_recon"])
+@pytest.mark.parametrize("case", ["valid", "failed", "anonymous", "wrong_credential", "wrong_task", "wrong_operation", "missing_output", "wrong_target"])
+@pytest.mark.parametrize("producer", ["specialized_recon_orchestrator", "shell", "runtime-mcp-crawler"])
+def test_generated_authenticated_crawl_contract_links_execution_and_publication(
+    monkeypatch, tmp_path, module, case, producer,
+):
+    plan = OperationPlan(
+        objective="assess",
+        current_phase=1,
+        total_phases=1,
+        phases=[PlanPhase(id=1, title="Inventory", status="active")],
+        targets=[OperationTarget("target-1", "http://target.test", "network")],
+    )
+    from modules.operation_plugins.web.authenticated_inventory import supplemental_mapping_tasks
+
+    task = supplemental_mapping_tasks(
+        SimpleNamespace(phase=1, target_ids=["target-1"], recovery_context={}),
+        ({"credential_id": "A", "target": "http://target.test", "role": "user"},),
+        ("A",), [], module, tuple(plan.targets),
+    )[0]
+    criterion = task.acceptance.criteria[0]
+    runtime = _runtime()
+    runtime.config.module = module
+    controller = MultiAgentWorkflowController(
+        runtime=runtime,
+        budget=BudgetConfig(max_duration_minutes=60),
+        state_store=FakeState(plan, tasks=[task]),
+    )
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    recon_path = artifacts / "recon.json"
+    manifest_path = artifacts / "inventory.json"
+    recon_path.write_text("{}")
+    manifest_path.write_text("{}")
+    paths = {
+        "artifact:artifacts/recon.json": str(recon_path),
+        "artifact:artifacts/inventory.json": str(manifest_path),
+    }
+    monkeypatch.setattr(workflow_mod, "_operation_output_root", lambda: str(tmp_path))
+    monkeypatch.setattr(workflow_mod, "_artifact_path_from_ref", lambda reference: paths[reference])
+    def load_inventory_manifest(_plan, reference):
+        if reference != "artifact:artifacts/inventory.json":
+            raise ValueError("not an inventory manifest")
+        return {"schema_version": 1, "items": [{}], "unassessed_gaps": []}, reference
+
+    monkeypatch.setattr(controller, "_load_controller_inventory_manifest", load_inventory_manifest)
+    invocation = ({"command": "katana -u http://target.test -H private-headers", "url": "http://target.test"}
+                  if producer == "shell" else {"target": "http://target.test"})
+    identity = {"operation_id": runtime.operation_id, "task_uid": task.task_uid, "credential_id": "A",
+                "target": "http://target.test", "input": invocation}
+    if case == "wrong_target":
+        identity["input"] = {"target": "http://other.test"}
+    elif case.startswith("wrong_"):
+        identity[{"wrong_credential": "credential_id", "wrong_task": "task_uid",
+                  "wrong_operation": "operation_id"}[case]] = "other"
+    recon = ToolOutcome(
+        sequence=1,
+        tool_use_id="recon-1",
+        tool_name=producer,
+        success=case != "failed",
+        correctable=False,
+        input_summary=json.dumps(invocation),
+        invocation_context={"authentication": [identity]} if case != "anonymous" else None,
+        output_summary="artifact:artifacts/recon.json" if case != "missing_output" else "completed",
+        artifact_refs=("artifact:artifacts/recon.json",) if case != "missing_output" else (),
+    )
+    converter = ToolOutcome(
+        sequence=2,
+        tool_use_id="converter-1",
+        tool_name="recon_output_to_inventory_manifest",
+        success=True,
+        correctable=False,
+        input_summary='{"source_artifact":"artifact:artifacts/recon.json"}',
+        output_summary="artifact:artifacts/inventory.json",
+        artifact_refs=("artifact:artifacts/inventory.json",),
+    )
+
+    resolved = controller._resolve_controller_execution_evidence(plan, task, criterion, [recon, converter])
+
+    assert resolved == ({} if case != "valid" else {"authenticated-crawl-execution": ["artifact:artifacts/inventory.json"]})

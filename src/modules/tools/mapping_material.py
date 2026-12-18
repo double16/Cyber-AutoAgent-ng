@@ -101,6 +101,7 @@ def prepare_mapping_authentication(url: str, credential_id: str) -> dict:
     script for shell tools, or use invoke_authenticated_tool for remote MCP argument binding.
     Configure tool scope/redirects to the permitted target; files do not authenticate a browser.
     On AUTH_CONTEXT_REFRESH_REQUIRED, request controller refresh, then prepare new files if ready.
+    For controller dispatch proof, pass a prepared headers/request_json file directly as a tool option.
     Preparation alone proves neither execution nor coverage. Never publish these files as evidence.
     """
     entries = _entries()
@@ -128,6 +129,10 @@ def prepare_mapping_authentication(url: str, credential_id: str) -> dict:
         raise
     reference = uuid.uuid4().hex
     entries[reference] = _Material(owner, credential_id, url, directory, values)
+    from modules.operation_plugins.web.crawl_identity import prepared_invocation_context
+
+    providers = resources.values.setdefault("invocation_context_providers", {})
+    providers["mapping_authentication"] = prepared_invocation_context
     return {
         "material_ref": reference, "files": files, "permitted_target": values["target"],
         "credential_id": credential_id, "expires_at": values["expires_at"],
@@ -217,7 +222,10 @@ async def invoke_authenticated_tool(
     entry = _resolve(material_ref)
     selected = tool_context.agent.tool_registry.registry.get(tool_name)
     if selected is None:
-        raise ValueError("Requested tool is not available in this agent")
+        raise ValueError(
+            "Requested native/MCP tool is not available in this agent. If this is a shell program, "
+            "inspect its CLI help and run it through shell using prepared private header/cookie files."
+        )
     token = _invoking.set(True)
     dispatched = False
     result = None
@@ -243,6 +251,7 @@ async def invoke_authenticated_tool(
     finally:
         _invoking.reset(token)
         if dispatched:
+            from modules.operation_plugins.web.crawl_identity import material_sources_complete
             from modules.tools import authentication as auth
 
             journal = getattr(getattr(tool_context.agent, "callback_handler", None), "tool_outcome_journal", None)
@@ -255,6 +264,11 @@ async def invoke_authenticated_tool(
                     tool_use_id=use["toolUseId"], tool_name=tool_name, success=outcome == "succeeded",
                     correctable=False, tool_input=resolved,
                     output=serialized,
+                    invocation_context={"authentication": [{
+                        "operation_id": entry.owner[0], "task_uid": entry.owner[1],
+                        "credential_id": entry.credential_id, "target": entry.values["target"],
+                        "input": redact(resolved),
+                    }]} if material_sources_complete(entry.values, set(bindings.values())) else None,
                 )
             auth._get_database_store().record_credential_usage(
                 entry.owner[0], entry.credential_id, task_uid=entry.owner[1], outcome=outcome,

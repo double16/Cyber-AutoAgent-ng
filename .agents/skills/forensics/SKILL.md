@@ -54,10 +54,16 @@ PHOENIX_ENDPOINT="${PHOENIX_HOST:-${PHOENIX_COLLECTOR_ENDPOINT}}"
 PHOENIX_ENDPOINT="${PHOENIX_ENDPOINT%/}"             # strip a trailing slash
 PHOENIX_ENDPOINT="${PHOENIX_ENDPOINT%/v1/traces}"    # strip any /v1/traces suffix
 PHOENIX_ENDPOINT="${PHOENIX_ENDPOINT:-http://localhost:6006}"
-curl -fsS -o /dev/null -w "%{http_code}\n" "${PHOENIX_ENDPOINT}/healthz" || echo "Phoenix unreachable"
+curl -fsS --connect-timeout 15 --max-time 60 -o /dev/null -w "%{http_code}\n" \
+  "${PHOENIX_ENDPOINT}/healthz" || echo "Phoenix unreachable"
 ```
 
 **Step 3: Decide** purely from the health-check results (any non-200 or failed request counts as unreachable):
+
+Allow 60 seconds for Phoenix diagnostic HTTP requests while an operation is running, with a
+15-second connection timeout. An immediate connection failure inside a network-restricted sandbox
+does not establish that Phoenix is down: retry with permitted local-network access before classifying
+the backend as unreachable. Use the same timeout options for the REST queries below.
 
 | Langfuse | Phoenix | Trace sources |
 | yes | no | Langfuse only |

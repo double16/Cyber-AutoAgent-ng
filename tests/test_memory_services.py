@@ -7312,6 +7312,7 @@ def test_authenticated_discovery_producer_acceptance_contract(fake_memory_client
         SimpleNamespace(phase=3, target_ids=["target-1"], recovery_context={}),
         ({"credential_id": "A", "target": "https://target.test", "role": "user"},),
         ("A",), [], module,
+        targets=(SimpleNamespace(target_id="target-1", value="https://target.test"),),
     )[0]
     task = replace(task, status="active")
     store.store_task("op1", task)
@@ -7334,3 +7335,38 @@ def test_authenticated_discovery_producer_acceptance_contract(fake_memory_client
     else:
         with pytest.raises(ValueError):
             tool(**arguments)
+
+
+def test_reset_interrupted_tasks_is_operation_scoped_and_preserves_context(tmp_path):
+    store = mod.SQLiteApplicationStore(str(tmp_path / "state.db"), "target")
+    for operation in ("resume", "other"):
+        for uid, status in (("crawl", "active"), ("hypothesis", "active"), ("done", "done")):
+            store.store_task(operation, mod.Task(
+                task_uid=uid, title=uid, objective=uid, acceptance=make_acceptance(uid),
+                phase=1 if uid == "crawl" else 2, status=status, evidence=["artifact:evidence"],
+                recovery_context={"attempt": 2},
+            ))
+    before = {task.task_uid: task for task in store.get_tasks("resume")}
+    reset = store.reset_interrupted_tasks("resume")
+    assert {item["task_uid"] for item in reset} == {"crawl", "hypothesis"}
+    for task in store.get_tasks("resume"):
+        assert task.status == ("done" if task.task_uid == "done" else "pending")
+        assert task.evidence == before[task.task_uid].evidence
+        assert task.acceptance == before[task.task_uid].acceptance
+        assert task.recovery_context == before[task.task_uid].recovery_context
+    assert sum(task.status == "active" for task in store.get_tasks("other")) == 2
+    assert store.reset_interrupted_tasks("resume") == []
+
+
+def test_reset_interrupted_tasks_rejects_unwritable_operation(tmp_path, monkeypatch):
+    store = mod.SQLiteApplicationStore(str(tmp_path / "state.db"), "target")
+    store.store_task("resume", mod.Task(
+        task_uid="crawl", title="crawl", objective="crawl", acceptance=make_acceptance("crawl"),
+        phase=1, status="active",
+    ))
+    def reject(_operation):
+        raise ValueError("read only")
+    monkeypatch.setattr(store, "_require_operation_writable", reject)
+    with pytest.raises(ValueError, match="read only"):
+        store.reset_interrupted_tasks("resume")
+    assert store.get_tasks("resume")[0].status == "active"

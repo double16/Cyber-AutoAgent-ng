@@ -3242,6 +3242,24 @@ class SQLiteApplicationStore:
                     json.dumps(task.target_ids),
                 ))
 
+    def reset_interrupted_tasks(self, operation_id: str) -> list[dict[str, Any]]:
+        """Atomically queue interrupted work before a new controller session starts."""
+        with self._lock, closing(self._connect()) as conn, conn:
+            self._require_operation_writable(operation_id)
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute(
+                "SELECT task_uid, phase FROM tasks WHERE logical_target = ? "
+                "AND operation_id = ? AND status = 'active'",
+                (self.logical_target, operation_id),
+            ).fetchall()
+            conn.execute(
+                "UPDATE tasks SET status = 'pending', status_reason = ?, updated_at = ? "
+                "WHERE logical_target = ? AND operation_id = ? AND status = 'active'",
+                ("Interrupted work queued for resumed session", datetime.now().isoformat(),
+                 self.logical_target, operation_id),
+            )
+        return [{"task_uid": row[0], "phase": row[1]} for row in rows]
+
     def patch_task(
         self,
         operation_id: str,

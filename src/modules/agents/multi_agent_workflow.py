@@ -1320,6 +1320,10 @@ class WorkflowStateStore:
         ))
 
     def activate_task(self, task: Task) -> Task:
+        conflicts = [item.task_uid for item in self.list_tasks(status=["active"])
+                     if item.task_uid != task.task_uid]
+        if conflicts:
+            raise WorkflowInvariantError(f"Cannot activate task while other tasks are active: {conflicts}")
         return self.patch_task(task.task_uid, status="active", status_reason="activated")
 
     def mark_task(self, task: Task, status: str, reason: str = "") -> Task:
@@ -2388,6 +2392,9 @@ class MultiAgentWorkflowController:
     def run(self) -> None:
         from modules.techniques.integration import reconcile_task_techniques
 
+        reset = _get_database_store().reset_interrupted_tasks(self.runtime.operation_id)
+        if reset:
+            self._emit_workflow_event({"type": "interrupted_tasks_reset", "tasks": reset})
         reconcile_task_techniques(self.runtime, self.state.list_tasks(), plan=self.state.get_plan())
         self._log_workflow(
             "start max_iterations=%s json_retries=%s plan_refinement_iterations=%s "
@@ -12130,9 +12137,17 @@ Return JSON exactly: {response_schema}.
         if module in {"web", "web_recon"} and setup is not None and result.ready:
             from modules.operation_plugins.web.authenticated_inventory import supplemental_mapping_tasks
 
-            for supplemental in supplemental_mapping_tasks(
-                task, setup.credentials, result.credential_ids, self.state.list_tasks(), module,
-            ):
+            try:
+                supplemental_tasks = supplemental_mapping_tasks(
+                    task, setup.credentials, result.credential_ids, self.state.list_tasks(), module,
+                    tuple(self.state.get_plan().targets),
+                )
+            except ValueError as error:
+                self.state.patch_task(task.task_uid, recovery_context_updates={
+                    "authentication_coverage_gap": {"reason": str(error), "target_ids": list(task.target_ids)},
+                })
+                supplemental_tasks = []
+            for supplemental in supplemental_tasks:
                 self.state.store_task(supplemental)
         self._emit_workflow_event({
             "type": "authentication_setup",
@@ -14089,7 +14104,9 @@ expose session material or secret values in text, artifacts, observations, or ta
                     from modules.operation_plugins.web.review_facts import review_policy
 
                     policy = review_policy(task, policy, path.with_name("repair_policy.md").read_text(encoding="utf-8"))
-                return policy
+                from modules.operation_plugins.web.source_resolution import source_resolution_policy
+
+                return policy + "\n" + source_resolution_policy(module)
         return self._task_policy_guidance(task)
 
     def _task_policy_guidance(self, task: Task, *, closure_only: bool = False) -> str:
@@ -14100,15 +14117,23 @@ expose session material or secret values in text, artifacts, observations, or ta
             if re.fullmatch(r"[a-zA-Z0-9_-]+", module):
                 path = Path(__file__).resolve().parent.parent / "operation_plugins" / module / "repair_policy.md"
                 if path.is_file():
-                    return path.read_text(encoding="utf-8").strip()
-            return "Use retained evidence only. Missing evidence remains an explicit coverage gap."
+                    from modules.operation_plugins.web.source_resolution import source_resolution_policy
+
+                    return path.read_text(encoding="utf-8").strip() + "\n" + source_resolution_policy(module)
+            from modules.operation_plugins.web.source_resolution import source_resolution_policy
+
+            return ("Use retained evidence only. Missing evidence remains an explicit coverage gap.\n"
+                    + source_resolution_policy(module))
 
         if task.recovery_context.get("inventory_source_correction_active"):
+            from modules.operation_plugins.web.source_resolution import source_resolution_policy
+
             return (
                 "## Task Policy (Controller-owned)\n"
                 "Artifact correction only. Read retained evidence and controller diagnostics; write a new "
                 "validated inventory artifact. Preserve original artifacts. Do not perform target requests, "
-                "discovery, scanning, authentication, or control testing. Missing evidence remains a coverage gap."
+                "discovery, scanning, authentication, or control testing. Missing evidence remains a coverage gap.\n"
+                + source_resolution_policy(str(getattr(self.runtime.config, "module", "") or ""))
             )
         lines = [
             "## Task Policy (Controller-owned)",
@@ -14152,6 +14177,9 @@ expose session material or secret values in text, artifacts, observations, or ta
                 repair_path = policy_path.with_name("repair_policy.md")
                 if repair_path.is_file():
                     lines.append(repair_path.read_text(encoding="utf-8").partition("## Repair submission only")[0].strip())
+        from modules.operation_plugins.web.source_resolution import source_resolution_policy
+
+        lines.append(source_resolution_policy(module))
         bundle_guidance = self._client_bundle_execution_guidance_for_task(task)
         if bundle_guidance:
             lines.append(bundle_guidance)
@@ -14270,6 +14298,9 @@ expose session material or secret values in text, artifacts, observations, or ta
             })
         if repair.status in {"pending", "active"}:
             if repair.status == "pending":
+                for interrupted in self.state.list_tasks(status=["active"]):
+                    if interrupted.task_uid != repair.task_uid:
+                        self.state.defer_task(interrupted, "Interrupted for prerequisite hypothesis repair")
                 repair = self._activate_task(repair)
             self._run_task(plan, phase, repair)
             repair = next(task for task in self.state.list_tasks() if task.task_uid == repair.task_uid)
@@ -22639,6 +22670,15 @@ tools and durable evidence before relying on it."""
     def _usage_execution_candidates(self, task, candidates, *, item_ids=(), diagnostic_sink=None):
         """Delegate web request identity checks; generic receipts remain protocol-neutral."""
         module = str(getattr(self.runtime.config, "module", "") or "")
+        if module in {"web", "web_recon"} and task.recovery_context.get("supplemental_inventory"):
+            from modules.operation_plugins.web.crawl_identity import authenticated_crawl_candidates
+
+            authenticated = authenticated_crawl_candidates(
+                task, candidates, self.runtime.operation_id, self._outcome_execution_capabilities,
+            )
+            if not authenticated and diagnostic_sink is not None:
+                diagnostic_sink["request_usage_identity_gaps"] = list(task.auth_context.get("credential_ids", []))
+            return authenticated
         if module not in {"web", "web_recon"} or task.acceptance.basis.kind != "snapshot":
             return candidates
         from modules.operation_plugins.web.request_usage import request_contract_diagnostics
@@ -23039,7 +23079,9 @@ tools and durable evidence before relying on it."""
         for outcome in tool_outcomes:
             if not outcome.success or outcome.tool_name in _NON_EXECUTION_RECEIPT_TOOLS:
                 continue
-            if requirement is not None and outcome not in matched_outcomes:
+            if requirement is not None and outcome.tool_use_id not in {
+                matched.tool_use_id for matched in matched_outcomes
+            }:
                 continue
             matching_outcomes.append(outcome)
             for reference in self._artifact_refs_from_tool_outcomes([outcome]):

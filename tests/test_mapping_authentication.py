@@ -188,3 +188,15 @@ async def test_external_options_require_typed_validation():
         await adapters.authenticated_mapping_tool(
             "fixture-invalid-options", "https://target.test/api", "A", {"depth": "2"}
         )
+
+
+@pytest.mark.parametrize("name", ["katana", "future-runtime-crawler"])
+def test_adapter_registration_does_not_restrict_same_named_shell_command(name):
+    from modules.tools.optional_tool_selection import credential_tool_names
+
+    before = credential_tool_names()
+    adapters.register_mapping_authentication_adapter(
+        name, adapters.MappingAuthenticationAdapter("external", lambda **kwargs: None)
+    )
+    assert credential_tool_names() == before
+    assert "authenticated_mapping_tool" in credential_tool_names()

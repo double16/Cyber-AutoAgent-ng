@@ -125,3 +125,8 @@ Path names alone do not establish roles or access policy. Missing identities lea
 coverage incomplete; never substitute anonymous execution or another role. Hypotheses may declare future
 roles in authentication_requirement and preconditions even when credentials are unavailable. A proposed
 role is not itself a discovered role declaration. Review its grounding, not credential availability.
+
+An unavailable authentication adapter does not establish that a tool cannot authenticate.
+Inspect its exact catalog entry or CLI help. Shell commands run through shell using private
+header/cookie files; invoke_authenticated_tool dispatches native/MCP tools only. Katana accepts
+header files with -H. specialized_recon_orchestrator accepts a prepared material_ref.

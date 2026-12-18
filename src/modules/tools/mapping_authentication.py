@@ -12,8 +12,8 @@ from urllib.parse import parse_qsl, urlsplit
 
 import requests
 from strands import tool
+from strands.types.tools import ToolContext
 
-from modules.tools.optional_tool_selection import register_authentication_tool_access
 from modules.utils.redaction import redact
 
 
@@ -36,14 +36,18 @@ _ADAPTERS: dict[str, MappingAuthenticationAdapter] = {}
 
 
 def register_mapping_authentication_adapter(name: str, adapter: MappingAuthenticationAdapter) -> None:
-    """Register trusted code, including runtime MCP adapters; agent input cannot register adapters."""
+    """Register a runner behind authenticated_mapping_tool, not a native tool permission.
+
+    Adapter names live in a separate namespace from shell commands and agent tools.
+    The wrapper owns credential authorization; directly exposed native credential consumers
+    must register their own access requirement separately.
+    """
     if not name.strip() or adapter.kind not in {"external", "browser"} or not callable(adapter.run):
         raise ValueError("A named, typed mapping adapter is required")
     if adapter.kind == "browser" and not callable(adapter.validate_browser):
         raise ValueError("Browser mapping requires independent session validation")
     if name in _ADAPTERS and _ADAPTERS[name] != adapter:
         raise ValueError("A registered mapping adapter cannot change during an operation")
-    register_authentication_tool_access(name, "context")
     _ADAPTERS[name] = adapter
 
 
@@ -71,16 +75,28 @@ def _request_material(credential_id: str, url: str) -> dict:
     return {"url": prepared.url, "headers": dict(prepared.headers)}
 
 
-@tool
-async def authenticated_mapping_tool(tool_name: str, url: str, credential_id: str, inputs: dict | None = None) -> dict:
+@tool(context="tool_context")
+async def authenticated_mapping_tool(
+    tool_name: str, url: str, credential_id: str, inputs: dict | None = None,
+    tool_context: ToolContext | None = None,
+) -> dict:
     """Invoke a registered mapping adapter using one opaque authenticated identity.
 
     Unknown/incompatible adapters return coverage gaps without launching or anonymous fallback.
     Inputs are non-authentication tool options; target and authentication fields cannot be overridden.
     """
+    if tool_name == "katana" and tool_name not in _ADAPTERS:
+        from modules.tools.authenticated_crawl import run_adapter
+
+        register_mapping_authentication_adapter(
+            "katana", MappingAuthenticationAdapter("external", run_adapter, validate_inputs=lambda value: value)
+        )
     adapter = _ADAPTERS.get(tool_name)
     if adapter is None:
-        return {"status": "coverage_gap", "reason": "tool_authentication_unsupported", "tool": tool_name}
+        return {"status": "coverage_gap", "reason": "tool_authentication_unsupported", "tool": tool_name,
+                "next_step": "Adapter unavailable. Inspect exact CLI help or MCP schema. Shell commands run via shell "
+                             "using prepare_mapping_authentication files; native/MCP tools use "
+                             "invoke_authenticated_tool."}
     options = inputs or {}
     if {key.lower() for key in options} & {
         "url",
@@ -118,7 +134,19 @@ async def authenticated_mapping_tool(tool_name: str, url: str, credential_id: st
                 descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 with os.fdopen(descriptor, "w") as stream:
                     json.dump(material, stream)
-                result = adapter.run(material_file=path, url=url, inputs=options)
+                if tool_name == "katana" and tool_context is not None:
+                    from modules.tools.authenticated_crawl import crawl
+
+                    journal = getattr(tool_context.agent.callback_handler, "tool_outcome_journal", None)
+                    from modules.tools import authentication as auth
+
+                    task, _record, selected_id = auth._active_record(credential_id, access_mode="context")
+                    result = crawl(material, url, options, journal=journal, authentication={
+                        "operation_id": auth._operation_id(), "task_uid": task.task_uid,
+                        "credential_id": selected_id, "target": url,
+                    })
+                else:
+                    result = adapter.run(material_file=path, url=url, inputs=options)
                 if inspect.isawaitable(result):
                     result = await result
         return {"status": "completed", "tool": tool_name, "credential_id": credential_id, "result": redact(result)}

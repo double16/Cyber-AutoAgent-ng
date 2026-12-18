@@ -139,6 +139,16 @@ keep them in the environment and MCP client config.
 
 ## Troubleshooting
 
+For diagnostic HTTP requests, allow a 15-second connection timeout and a 60-second total timeout:
+
+```bash
+curl -fsS --connect-timeout 15 --max-time 60 "${PHOENIX_ENDPOINT}/healthz"
+```
+
+Use these timeout options for REST trace queries as well. Phoenix can respond more slowly while an
+operation is running. If a sandbox blocks the connection immediately, retry using permitted network
+access before concluding that the server is unavailable.
+
 | Symptom | Likely cause |
 |---------|--------------|
 | `/mcp` answers 405 or serves the Phoenix app page | Phoenix older than 19.0.0, or `PHOENIX_ENABLE_MCP_SERVER=false` |

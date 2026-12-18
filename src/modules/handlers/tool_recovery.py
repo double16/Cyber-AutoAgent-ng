@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import logging
@@ -423,6 +424,7 @@ class ToolOutcome:
     inspected_source_ranges: tuple[dict[str, Any], ...] = ()
     inspection_result_ref: str = ""
     artifact_digest: tuple[str, str] | None = None
+    invocation_context: dict[str, Any] | None = None
 
 
 class ToolOutcomeJournal:
@@ -449,6 +451,7 @@ class ToolOutcomeJournal:
         output: Any,
         raw_output: Any = None,
         recovery_role: str = "normal",
+        invocation_context: dict[str, Any] | None = None,
     ) -> ToolOutcome:
         self._sequence += 1
         internal_input = tool_input
@@ -498,6 +501,7 @@ class ToolOutcomeJournal:
             raw_output_summary=_bounded_text(raw_output if raw_output is not None else output),
             artifact_refs=artifact_refs,
             artifact_digest=artifact_digest,
+            invocation_context=copy.deepcopy(invocation_context),
             structured_input=(
                 internal_input
                 if isinstance(internal_input, dict)
@@ -561,14 +565,36 @@ class ToolOutcomeRecordingHook(HookProvider):
     ) -> None:
         self.journal = journal
         self.recovery_role = recovery_role
+        self._invocation_contexts: dict[str, tuple[str, dict]] = {}
 
     def register_hooks(self, registry: HookRegistry) -> None:
+        registry.add_callback(BeforeToolCallEvent, self._before_tool, order=HookOrder.SDK_FIRST)
         registry.add_callback(AfterToolCallEvent, self._after_tool, order=HookOrder.SDK_FIRST)
+
+    def _before_tool(self, event: BeforeToolCallEvent) -> None:
+        from modules.utils.task_resources import current_task_resources
+
+        tool_id = str(event.tool_use.get("toolUseId", ""))
+        self._invocation_contexts.pop(tool_id, None)
+        resources = current_task_resources()
+        if resources is None:
+            return
+        context = {}
+        for provider in resources.values.get("invocation_context_providers", {}).values():
+            try:
+                context.update(provider(event.tool_use.get("name", ""), event.tool_use.get("input", {})))
+            except Exception:
+                logger.debug("Invocation context unavailable")
+        fingerprint = _value_fingerprint({"name": event.tool_use.get("name"), "input": event.tool_use.get("input")})
+        self._invocation_contexts[tool_id] = (fingerprint, copy.deepcopy(context))
 
     def _after_tool(self, event: AfterToolCallEvent) -> None:
         tool_id = str(event.tool_use.get("toolUseId", event.tool_use.get("_toolUseId", "")))
         role = self.recovery_role(tool_id) if self.recovery_role is not None else "normal"
-        self.journal.append(**_normalized_tool_outcome(event, role))
+        fingerprint, context = self._invocation_contexts.pop(tool_id, ("", None))
+        observed = _value_fingerprint({"name": event.tool_use.get("name"), "input": event.tool_use.get("input")})
+        self.journal.append(**_normalized_tool_outcome(event, role),
+                            invocation_context=context if fingerprint == observed else None)
 
 
 class EvaluatorArtifactReadLimitHook(HookProvider):

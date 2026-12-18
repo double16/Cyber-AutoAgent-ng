@@ -209,3 +209,24 @@ def _literal_path(value: str) -> str:
     if not candidate or any(token in candidate for token in ("$", "`", "*", "?", "[", "]")):
         return ""
     return candidate
+
+
+def literal_shell_commands(command: str) -> tuple[tuple[str, ...], ...]:
+    """Return isolated literal argv, excluding expansions and invalid shell syntax."""
+    tree = _PARSER.parse(command.encode())
+    if tree.root_node.has_error:
+        return ()
+    commands = []
+    for node in _walk(tree.root_node):
+        if node.type != "command":
+            continue
+        if any(child.type in {"command_substitution", "expansion", "simple_expansion", "process_substitution"}
+               for child in _walk(node)):
+            continue
+        try:
+            argv = tuple(shlex.split(_node_text(command, node)))
+        except ValueError:
+            continue
+        if argv:
+            commands.append(argv)
+    return tuple(commands)
