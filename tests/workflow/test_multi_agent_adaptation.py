@@ -31,6 +31,7 @@ def test_multi_agent_adaptation_e2e_scenario():
     workflow._log_workflow = MagicMock()
     workflow._record_max_token_exhaustion = MagicMock()
     workflow._emit_workflow_activity = MagicMock()
+    workflow._emit_workflow_event = MagicMock()
     workflow._json_max_token_retry_prompt = lambda prompt, kind: f"RETRY {prompt}"
 
     # Simulate Plan Creator experiencing a reasoning loop -> downgraded to NONE

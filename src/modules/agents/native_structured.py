@@ -78,8 +78,12 @@ class StructuredPayload(dict):
 class NativeFinalizer(Model):
     """Bridge validated provider results into SDK events; never expose investigation tools."""
 
-    def __init__(self, model: Model, output_model: type[BaseModel]) -> None:
+    def __init__(
+        self, model: Model, output_model: type[BaseModel],
+        record_failed_metadata: Callable[[dict[str, Any]], None] | None = None,
+    ) -> None:
         self.model = model
+        self.record_failed_metadata = record_failed_metadata
         self.output_model = output_model
         self.schema_id = hashlib.sha256(json.dumps(output_model.model_json_schema(), sort_keys=True).encode()).hexdigest()
         provider = getattr(model, "_cyber_provider", "")
@@ -135,6 +139,11 @@ class NativeFinalizer(Model):
                 if output is None:
                     raise ValueError("Native structured generation returned no output")
             except Exception as error:
+                # The SDK never consumes buffered metadata when this iterator raises.
+                # Account before propagation (or transport fallback), while hooks are active.
+                if self.record_failed_metadata is not None:
+                    for event in metadata:
+                        self.record_failed_metadata(event["metadata"])
                 if not native_unavailable(error):
                     logger.info("Structured finalization mode=native schema=%s outcome=%s",
                                 self.schema_id, type(error).__name__)
@@ -194,7 +203,13 @@ def invoke_structured(
         before_finalize()
     final_prompt = ((complete_prompt if investigation_prompt is not None else finalization_context)
                     + FINALIZATION_GUIDANCE) if investigate else complete_prompt
-    adapter = NativeFinalizer(model, output_model)
+    def record_failed_metadata(metadata: dict[str, Any]) -> None:
+        if metadata.get("usage"):
+            agent.event_loop_metrics.update_usage(metadata["usage"])
+        if metadata.get("metrics"):
+            agent.event_loop_metrics.update_metrics(metadata["metrics"])
+
+    adapter = NativeFinalizer(model, output_model, record_failed_metadata)
     registry = agent.tool_registry
     agent.tool_registry = ToolRegistry()
     agent.model = adapter

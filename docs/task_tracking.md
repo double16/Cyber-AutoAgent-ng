@@ -835,7 +835,7 @@ mapping uses `reconnaissance`; its safe security verification phase uses `vulner
 
 After a role context is validated, web and web_recon schedule supplemental discovery once per target
 and role. Its frozen procedure requires bounded authenticated crawling plus request and client/API
-analysis. Separate acceptance criteria require crawl execution evidence and a supplemental inventory
+analysis. One acceptance criterion requires both crawl execution evidence and a supplemental inventory
 publication. Retain identity-use evidence, seeds, limits, visited URLs and discovered paths. Known-request
 replay or anonymous crawling alone cannot complete authenticated discovery; unavailable authenticated
 crawling leaves coverage incomplete. Subsequent tasks consume the new inventory while existing snapshots
@@ -845,3 +845,23 @@ Phase evaluation preserves the full phase title and criteria. Explicit phase req
 completion; structured assignments govern individual task obligations. A phase requirement absent from
 the assigned tasks or their evidence is an unresolved planning gap, not grounds to ignore the requirement
 or impose it on unrelated mapping tasks. A title alone does not create additional requirements.
+
+Role discovery is independent of credential availability. Inventory items may include
+`attributes.role_declarations: [{"role": "admin", "evidence_refs": ["artifact:artifacts/contract.json"]}]`.
+Declarations are scoped by the item's target_id. Completed inventory publications contribute role
+provenance to mapping fan-out; unavailable identities remain incomplete coverage. Hypothesis identity
+prerequisites need not exist in the catalog and do not add role declarations or authorize registration.
+
+Role declarations are optional and additive to the inventory schema. Repeated declarations of the same
+role merge their artifact provenance without changing the source publication. Evidence references must
+resolve inside the current operation; available evidence does not independently prove a role or policy.
+Producers and reviewers must ground declarations in contracts, client logic, responses, or supplied
+specifications. A path name alone is a discovery lead. Credential metadata counts include unavailable
+lifecycle states; session readiness is checked at execution. Missing credentials never authorize another
+role, anonymous fallback, account creation, or privilege changes.
+
+For example, a declared `reviewer` role with no credentials still receives one mapping assignment.
+Authentication failure leaves that task partially failed with its role and reason retained. A hypothesis
+may separately require a future `editor` identity; publishing it neither adds `editor` to mapping nor
+requires logging in during generation. Full discovery behavior requires newly produced inventory data;
+no historical artifact rewrite or automatic operation reset is performed.

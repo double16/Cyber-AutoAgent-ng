@@ -948,3 +948,27 @@ def test_litellm_thinking_requires_advertised_parameter(monkeypatch, config_mana
     monkeypatch.setattr(mod, "get_capabilities", lambda *_: fake_capabilities(supports_reasoning=reasoning))
     model = mod.create_litellm_model("openai/custom", "us-east-1", role="task_executor")
     assert ("thinking" in model.client_args) is expected
+
+
+@pytest.mark.parametrize("reasoning,supported,expected", [("none", True, False), ("low", True, True),
+                                                         ("low", False, False)])
+def test_recovery_reasoning_override_reaches_model_config(monkeypatch, config_manager, caplog,
+                                                         reasoning, supported, expected):
+    import logging
+
+    import strands.models.litellm as sdk
+
+    from modules.config.models.invocation import model_output_budget
+
+    monkeypatch.setattr(sdk, "LiteLLMModel", FakeModel)
+    monkeypatch.setitem(sys.modules, "litellm", SimpleNamespace(
+        get_max_tokens=lambda _: None, get_supported_openai_params=lambda **_: [],
+    ))
+    monkeypatch.setattr(mod, "get_capabilities", lambda *_: fake_capabilities(pass_reasoning_effort=supported))
+    with caplog.at_level(logging.INFO), model_output_budget("plan_critic", 9216, reasoning):
+        model = mod.create_litellm_model("openai/custom", "us-east-1", role="plan_critic")
+    assert ("reasoning_effort" in model.client_args) is expected
+    assert model.config["params"]["max_tokens"] == 9216
+    assert f"requested={reasoning}" in caplog.text
+    assert f"control_status={'sent' if expected else 'not_sent'}" in caplog.text
+    assert "api_key" not in caplog.text

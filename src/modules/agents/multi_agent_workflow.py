@@ -127,6 +127,7 @@ from modules.authentication_requirements import (
     authentication_comparison_matrix,
     authentication_role_catalog,
     select_authentication_credentials,
+    validate_comparison_requirement,
 )
 from modules.config.models.invocation import invocation_minimum_output_tokens, invocation_reasoning
 from modules.config.models.structured_output import StructuredOutputValidationError
@@ -11492,17 +11493,10 @@ Return JSON exactly: {response_schema}.
     def _validate_hypothesis_authentication(
         self, plan: OperationPlan, task: Task, requirement: AuthenticationRequirement,
     ) -> None:
-        """Require declared roles for the hypothesis's frozen target scope."""
+        """Validate future identity shape without requiring available identities."""
 
-        if not requirement.roles:
-            return
-        catalog = self._authentication_role_catalog(plan)
-        for target in plan.targets:
-            if task.target_scope == "subset" and target.target_id not in task.target_ids:
-                continue
-            roles = catalog.get(canonicalize_credential_target(str(target.value)), {})
-            if not set(requirement.roles) <= roles.keys():
-                raise ValueError("Hypothesis authentication roles must be declared for every assigned target")
+        # Future prerequisites are not limited by today's credential catalog.
+        validate_comparison_requirement(requirement)
 
     def _authentication_role_catalog(self, plan: OperationPlan) -> dict[str, dict[str, list[str]]]:
         """Read defined roles without tying application design to credential lifecycle status."""
@@ -11514,7 +11508,30 @@ Return JSON exactly: {response_schema}.
                 self.runtime.operation_id, target=value,
                 statuses=("unknown", "pending", "valid", "invalid", "expired", "revoked", "retired"),
             ))
-        return authentication_role_catalog(records, self._credential_registration_flows(plan, "registration"))
+        catalog = authentication_role_catalog(records, self._credential_registration_flows(plan, "registration"))
+        targets = {target.target_id: canonicalize_credential_target(str(target.value)) for target in plan.targets}
+        for task in self.state.list_tasks():
+            if task.status != "done" or not any(
+                requirement.kind == "inventory_manifest"
+                for criterion in task.acceptance.criteria for requirement in criterion.evidence_requirements
+            ):
+                continue
+            references = list(task.evidence)
+            for result in self.state.list_task_acceptance_results(task.task_uid):
+                references.extend(result.evidence_refs)
+            for reference in dict.fromkeys(references):
+                try:
+                    manifest, _digest = _load_inventory_manifest(reference)
+                except (OSError, TypeError, ValueError):
+                    continue
+                for item in manifest.get("items", []):
+                    target = targets.get(item.get("target_id"))
+                    if target is None:
+                        continue
+                    for declaration in item.get("attributes", {}).get("role_declarations", []):
+                        sources = catalog.setdefault(target, {}).setdefault(declaration["role"], [])
+                        sources[:] = sorted(set(sources) | set(declaration["evidence_refs"]))
+        return catalog
 
     @staticmethod
     def _authentication_comparison_identity(task: Task) -> str:
@@ -14423,7 +14440,7 @@ attacker-controlled path, safe later-phase test steps, expected positive and neg
 evidence. Consider unauthenticated attack paths alongside applicable authenticated and identity-comparison
 scenarios; authentication requirements describe execution, not a restriction to authenticated tests.
 Declare authentication_requirement for every hypothesis: comparison=none with roles=[] means
-unauthenticated execution; use a declared role for one session, and account/role/tenant comparison
+unauthenticated execution; name a required role for one session, and account/role/tenant comparison
 when multiple authenticated identities are needed. Publish with record_hypotheses; new hypotheses
 accumulate. Provide one disposition for every assigned subject ID, including parameters discussed in
 endpoint hypotheses. Use mode=replace with each affected subject's full corrected hypothesis list
@@ -14516,15 +14533,19 @@ applicability or a finding, and published proof of concepts must not be executed
         for target in targets:
             roles = catalog.get(canonicalize_credential_target(str(target.value)), {})
             for role, sources in sorted(roles.items()):
-                rows.append((target.target_id, role, sources))
-        table = f"declared_identity_roles[{len(rows)}]{{target_id,role,provenance}}:\n"
+                rows.append((target.target_id, role, sources,
+                             sum(source.startswith("credential:") for source in sources), "check_at_execution"))
+        table = (f"declared_identity_roles[{len(rows)}]"
+                 "{target_id,role,provenance,credential_metadata_count,session_readiness}:\n")
         table += "\n".join("  " + ",".join(sanitize_toon_value(
             json.dumps(value, ensure_ascii=False) if isinstance(value, list) else str(value)
         ) for value in row) for row in rows)
         return (
             "\nDeclared identity context for future test design (not session validation):\n"
             + table + "\nRole declarations do not establish valid credentials, sessions, ownership, or access policy. "
-            "No listed role means none is currently declared, not that authentication is absent.\n"
+            "No listed role means none is currently declared, not that authentication is absent. "
+            "Credential metadata counts include unavailable lifecycle states and do not establish eligibility. "
+            "Future hypotheses may require unlisted roles; record identity prerequisites and uncertainty.\n"
         )
 
     @staticmethod
@@ -18684,12 +18705,20 @@ Allowed evidence references:
                 if (classification is not None and kind == "output_truncation"
                         and not getattr(classification, "is_reasoning_induced", False)):
                     recovery_tokens = (generation_tokens or current_settings.max_tokens) + 2048
-                elif (construction_budget is not None or kind == "reasoning_loop"
+                elif (construction_budget is not None or kind in {"reasoning_loop", "reasoning_exhaustion"}
                         or current_settings.reasoning_level != ReasoningLevel.NONE
                         or getattr(classification, "is_reasoning_induced", False)):
                     construction_reasoning = ReasoningLevel.NONE.value
                 else:
                     recovery_tokens = current_settings.max_tokens + 2048
+
+                self._emit_workflow_event({
+                    "type": "structured_generation_recovery", "role": role,
+                    "classification": kind, "attempt": attempt + 2,
+                    "requested_reasoning": construction_reasoning,
+                    "generation_allowance": recovery_tokens or generation_tokens or current_settings.max_tokens,
+                    "review_complete": False,
+                })
 
                 retained = retained_finalization_prompt(str(prompt), error)
                 if retained is not None:
@@ -18967,7 +18996,10 @@ Allowed evidence references:
                     f"Existing evidence was preserved; evaluation remains incomplete. Error: {error_text}",
                 )
             raise WorkflowInvariantError(
-                f"{role} reached its max_tokens limit after {attempt + 1} attempt(s): {last_error}"
+                f"{role} reached its max_tokens limit after {attempt + 1} attempt(s); "
+                f"classification={kind}; requested_reasoning={construction_reasoning}; "
+                f"generation_allowance={recovery_tokens or generation_tokens or current_settings.max_tokens}; "
+                f"structured decision incomplete: {last_error}"
             )
         raise WorkflowInvariantError(
             f"{role} returned invalid JSON after {attempt + 1} attempt(s): {last_error}. "

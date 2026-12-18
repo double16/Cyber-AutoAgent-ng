@@ -441,3 +441,62 @@ def test_native_evaluator_repair_consistency_retains_exact_mapping_context(repai
                                    investigate=True, investigation_prompt=policy)
         assert result.structured_output.repair.kind == "acceptance"
     assert policy in str(model.calls[-1][1])
+
+
+@pytest.mark.parametrize("failure", [MaxTokensReachedException("limit"), ValueError("invalid"),
+                                     RuntimeError("transport failed")])
+def test_native_failure_preserves_provider_usage(failure):
+    class FailedProvider(Provider):
+        async def structured_output(self, *args, **kwargs):
+            yield {"metadata": {"usage": {"inputTokens": 21, "outputTokens": 9,
+                                          "totalTokens": 30}, "metrics": {"latencyMs": 1}}}
+            raise failure
+
+    agent = Agent(model=FailedProvider(), callback_handler=None)
+    with pytest.raises(type(failure)):
+        invoke_structured(agent, "Decide", Answer)
+    assert agent.event_loop_metrics.accumulated_usage["totalTokens"] == 30
+
+
+@pytest.mark.parametrize("outcomes", [("limit", "success"), ("limit", "limit"), ("invalid", "success"),
+                                     ("unsupported", "success"), ("empty", "success")])
+def test_native_attempt_accounting_is_exact(outcomes):
+    class AccountingProvider(Provider):
+        async def structured_output(self, *args, **kwargs):
+            outcome = pending.pop(0)
+            if outcome != "empty":
+                yield {"metadata": {"usage": {
+                    "inputTokens": 21, "outputTokens": 9, "totalTokens": 30,
+                    "cacheReadInputTokens": 10, "cacheWriteInputTokens": 2,
+                }, "metrics": {"latencyMs": 7}}}
+            if outcome == "limit":
+                raise MaxTokensReachedException("limit")
+            if outcome == "invalid":
+                yield {"output": {"values": "invalid"}}
+            elif outcome == "unsupported":
+                raise NotImplementedError("response_format unsupported")
+            elif outcome == "success":
+                yield {"output": Answer(values=[1])}
+
+        async def stream(self, *args, **kwargs):
+            async for event in super().stream(*args, **kwargs):
+                yield event
+            yield {"metadata": {"usage": {
+                "inputTokens": 21, "outputTokens": 9, "totalTokens": 30,
+                "cacheReadInputTokens": 10, "cacheWriteInputTokens": 2,
+            }, "metrics": {"latencyMs": 7}}}
+
+    pending = list(outcomes)
+    agent = Agent(model=AccountingProvider(), callback_handler=None)
+    for _ in outcomes:
+        try:
+            invoke_structured(agent, "Decide", Answer)
+        except (MaxTokensReachedException, ValueError):
+            pass
+    # Unsupported native transport is one reported call plus two tool-mode calls.
+    reported = 3 if "unsupported" in outcomes else 1 if "empty" in outcomes else 2
+    usage = agent.event_loop_metrics.accumulated_usage
+    assert usage == {"inputTokens": 21 * reported, "outputTokens": 9 * reported,
+                     "totalTokens": 30 * reported, "cacheReadInputTokens": 10 * reported,
+                     "cacheWriteInputTokens": 2 * reported}
+    assert agent.event_loop_metrics.accumulated_metrics["latencyMs"] == 7 * reported

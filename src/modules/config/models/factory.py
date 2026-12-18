@@ -865,6 +865,18 @@ def create_litellm_model(
         # If capability resolution fails, do not attach the param
         pass
 
+    logger.info(
+        "Reasoning request: role=%s provider=litellm requested=%s effort=%s thinking=%s "
+        "control_status=%s generation_allowance=%s",
+        role, reasoning_level.value, (client_args.get("reasoning_effort")
+                                     if client_args.get("reasoning_effort") in {"none", "minimal", "low", "medium",
+                                                                               "high", "xhigh", "max"}
+                                     else "omitted_or_unrecognized"),
+        "enabled" if "thinking" in client_args else "omitted",
+        "sent" if "reasoning_effort" in client_args or "thinking" in client_args else "not_sent",
+        llm_max,
+    )
+
     # Reasoning text verbosity for Azure Responses API models (default: medium)
     reasoning_verbosity = config_manager.getenv("REASONING_VERBOSITY", "medium")
     if reasoning_verbosity and "azure/responses/" in config["model_id"]:

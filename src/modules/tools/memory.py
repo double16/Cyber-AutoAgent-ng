@@ -90,7 +90,11 @@ from qdrant_client import QdrantClient
 from qdrant_client.http import models as qdrant_models
 from strands import tool
 
-from modules.authentication_requirements import AuthenticationRequirement, validate_comparison_requirement
+from modules.authentication_requirements import (
+    AuthenticationRequirement,
+    normalize_role_declarations,
+    validate_comparison_requirement,
+)
 from modules.config.system.logger import get_logger
 from modules.config.types import get_default_base_dir
 from modules.handlers.utils import filter_none_values, sanitize_toon_value
@@ -451,6 +455,9 @@ def inventory_manifest_contract_text() -> str:
         "items must be a non-empty list with unique IDs; every item requires non-empty id, target_id, value, "
         f"kind ({kinds}), and an optional attributes object; unassessed_gaps must be a list. "
         "The extraction summary is controller-owned and may be omitted by the producer. "
+        "Optional attributes.role_declarations is a list of {role, evidence_refs} objects scoped by target_id. "
+        "Each role is non-empty and needs current-operation artifact evidence references. Declarations describe "
+        "observed application roles, not credentials, sessions, access policy, or proposed identity prerequisites. "
         "Put item metadata in attributes, not in a metadata field. Optional attributes.interaction is protocol-neutral "
         "and may contain interface, operations, inputs, success_signals, failure_signals, evidence_refs, "
         "operation_provenance (observed|inferred), operation_provenance_by_operation "
@@ -8431,6 +8438,16 @@ def _load_inventory_manifest(
                 "must be an object"
             )
             continue
+        if "role_declarations" in attributes:
+            try:
+                declarations = normalize_role_declarations(attributes["role_declarations"])
+                for declaration in declarations:
+                    declaration["evidence_refs"] = sorted({
+                        canonical_artifact_reference(reference) for reference in declaration["evidence_refs"]
+                    })
+                attributes["role_declarations"] = declarations
+            except ValueError as error:
+                diagnostics.append(f"inventory manifest item {item_id} attributes.role_declarations: {error}")
         for reference_field in ("input_binding_evidence", "implementation_refs"):
             if reference_field not in attributes:
                 continue

@@ -7258,3 +7258,79 @@ def test_mapping_execution_gap_runtime_submission(fake_memory_client):
     current = next(item for item in store.get_tasks("op1") if item.task_uid == task.task_uid)
     assert len(current.recovery_context["execution_gaps"]) == 1
     assert store.get_acceptance_results("op1", task.task_uid) == []
+
+
+@pytest.mark.parametrize("target", ["https://target.test", "tcp://target.test:9000", "/workspace/source"])
+def test_inventory_role_declarations_preserve_evidence_without_credentials(fake_memory_client, target):
+    _client, store = fake_memory_client
+    store.plan = mod.OperationPlan(
+        objective="Map roles", current_phase=1, total_phases=1,
+        phases=[mod.PlanPhase(id=1, title="Mapping", status="active")],
+        targets=[mod.OperationTarget("target-1", target, "filesystem" if target.startswith("/") else "network")],
+    )
+    manifest = _write_inventory_manifest()
+    evidence = manifest.parent / "role-contract.txt"
+    evidence.write_text("Application contract declares a reviewer role")
+    payload = json.loads(manifest.read_text())
+    payload["items"] = [{"id": "service", "target_id": "target-1", "kind": "service", "value": target,
+                         "attributes": {"role_declarations": [
+                             {"role": " reviewer ", "evidence_refs": [f"artifact:{evidence}"]},
+                             {"role": "reviewer", "evidence_refs": [f"artifact:{evidence}"]},
+                         ]}}]
+    manifest.write_text(json.dumps(payload))
+    before = manifest.read_bytes()
+    loaded, _digest = mod._load_inventory_manifest(f"artifact:{manifest}")
+    assert loaded["items"][0]["attributes"]["role_declarations"] == [
+        {"role": "reviewer", "evidence_refs": ["artifact:role-contract.txt"]},
+    ]
+    assert manifest.read_bytes() == before
+
+
+@pytest.mark.parametrize("declarations", [None, {}, [{"role": "admin", "evidence_refs": []}],
+                                          [{"role": "admin", "evidence_refs": ["artifact:missing.json"]}],
+                                          [{"role": "admin", "evidence_refs": ["artifact:../foreign.json"]}]])
+def test_inventory_role_declarations_reject_invalid_provenance(fake_memory_client, declarations):
+    manifest = _write_inventory_manifest()
+    payload = json.loads(manifest.read_text())
+    payload["items"][0]["attributes"]["role_declarations"] = declarations
+    manifest.write_text(json.dumps(payload))
+    with pytest.raises(ValueError, match="attributes.role_declarations"):
+        mod._load_inventory_manifest(f"artifact:{manifest}")
+
+
+@pytest.mark.parametrize("module", ["web", "web_recon"])
+@pytest.mark.parametrize("proof", [False, True])
+@pytest.mark.parametrize("publication", [False, True, "missing", "invalid"])
+def test_authenticated_discovery_producer_acceptance_contract(fake_memory_client, module, proof, publication):
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from modules.operation_plugins.web.authenticated_inventory import supplemental_mapping_tasks
+
+    _client, store = fake_memory_client
+    task = supplemental_mapping_tasks(
+        SimpleNamespace(phase=3, target_ids=["target-1"], recovery_context={}),
+        ({"credential_id": "A", "target": "https://target.test", "role": "user"},),
+        ("A",), [], module,
+    )[0]
+    task = replace(task, status="active")
+    store.store_task("op1", task)
+    loaded = next(t for t in store.get_tasks("op1") if t.task_uid == task.task_uid)
+    manifest = _write_inventory_manifest()
+    if publication == "missing":
+        manifest.unlink()
+    elif publication == "invalid":
+        manifest.write_text("{}")
+    tool = mod.build_record_task_acceptance_tool(
+        loaded.task_uid, loaded,
+        execution_evidence_resolver=lambda *_: (
+            {"authenticated-crawl-execution": [f"artifact:{manifest}"]} if proof else {}
+        ),
+    )
+    arguments = dict(status="satisfied", disposition="observation", summary="Mapped role surface",
+                     evidence_refs=[f"artifact:{manifest}"] if publication else [])
+    if proof and publication is True:
+        assert json.loads(tool(**arguments))["complete"] is True
+    else:
+        with pytest.raises(ValueError):
+            tool(**arguments)

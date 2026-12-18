@@ -4,7 +4,7 @@ from collections.abc import Callable, Iterable
 from itertools import combinations
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator
 
 
 class AuthenticationRequirement(BaseModel):
@@ -155,3 +155,35 @@ def select_authentication_credentials(
             raise AuthenticationSelectionError(f"{requirement.comparison}_comparison_credentials_unavailable")
         selected.extend(pair)
     return tuple(selected)
+
+
+class RoleDeclaration(BaseModel):
+    """Evidence-backed application role, independent of available identities."""
+
+    model_config = ConfigDict(extra="forbid")
+    role: str = Field(min_length=1)
+    evidence_refs: list[str] = Field(min_length=1)
+
+    @field_validator("role")
+    @classmethod
+    def validate_role(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("role must be non-empty")
+        return value.strip()
+
+    @field_validator("evidence_refs")
+    @classmethod
+    def validate_refs(cls, values: list[str]) -> list[str]:
+        if any(not value.startswith(("artifact:", "artifact_id:"))
+               or not value.split(":", 1)[1].strip() for value in values):
+            raise ValueError("role evidence requires artifact references")
+        return sorted(set(values))
+
+
+def normalize_role_declarations(value: Any) -> list[dict[str, Any]]:
+    """Merge duplicate role declarations without losing their evidence provenance."""
+
+    roles: dict[str, set[str]] = {}
+    for declaration in TypeAdapter(list[RoleDeclaration]).validate_python(value):
+        roles.setdefault(declaration.role, set()).update(declaration.evidence_refs)
+    return [{"role": role, "evidence_refs": sorted(refs)} for role, refs in sorted(roles.items())]

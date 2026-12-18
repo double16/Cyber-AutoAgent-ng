@@ -20,13 +20,13 @@ def test_supplemental_discovery_requires_authenticated_crawl_and_separate_public
     )[0]
     assert task.acceptance.basis.procedure.methods == ("crawl", "request", "analyze")
     assert task.acceptance.basis.procedure.limits == {"max_items": 500}
-    crawl, publication = task.acceptance.criteria
+    (crawl,) = task.acceptance.criteria
     assert crawl.id == "authenticated-crawl"
     assert crawl.execution_requirements[0].capabilities == ("crawl",)
     assert crawl.execution_requirements[0].subject_ref == "target:https://target.test"
     assert "Anonymous crawling or replay alone" in crawl.description
     assert "remains incomplete coverage" in crawl.description
-    assert publication.evidence_requirements[0].kind == "inventory_manifest"
+    assert {r.kind for r in crawl.evidence_requirements} == {"durable_evidence", "inventory_manifest"}
     assert task.auth_context["mode"] == "authenticated"
     assert task.auth_context["credential_ids"] == ["A"]
     assert task.recovery_context["authentication_requirement"] == {"roles": ["user"], "comparison": "none"}

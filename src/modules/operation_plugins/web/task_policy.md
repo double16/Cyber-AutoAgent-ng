@@ -176,3 +176,10 @@ If authenticated crawling is unavailable, retain the gap and leave its criterion
 Publish discovered request usages and provenance in a supplemental inventory manifest for subsequent
 mapping and hypothesis work. Existing task snapshots remain frozen. Do not submit forms, execute write
 operations, or perform authorization comparisons during this discovery task.
+
+Application roles and identity availability are separate. Publish evidence-backed discovered roles in
+inventory item attributes.role_declarations as entries with role and current-operation artifact evidence_refs.
+Path names alone do not establish roles or access policy. Missing identities leave assigned mapping
+coverage incomplete; never substitute anonymous execution or another role. Hypotheses may declare future
+roles in authentication_requirement and preconditions even when credentials are unavailable. A proposed
+role is not itself a discovered role declaration. Review its grounding, not credential availability.

@@ -82,22 +82,20 @@ def supplemental_mapping_tasks(
                                 "authenticated role context. Retain identity-use evidence, seeds, limits, "
                                 "visited URLs and discovered paths. Anonymous crawling or replay alone "
                                 "does not satisfy this criterion; unavailable authenticated crawling "
-                                "remains incomplete coverage."
+                                "remains incomplete coverage. Publish source-backed request usages and "
+                                "evidence-backed discovery/context gaps in a validated inventory manifest. "
+                                "Crawling without inventory publication does not complete this criterion."
                             ),
-                            evidence_requirements=(EvidenceRequirement(kind="durable_evidence"),),
+                            evidence_requirements=(
+                                EvidenceRequirement(kind="durable_evidence"),
+                                EvidenceRequirement(kind="inventory_manifest"),
+                            ),
                             execution_requirements=(ExecutionRequirement(
                                 id="authenticated-crawl-execution",
                                 description="Execute bounded authenticated crawling of the authorized target.",
                                 subject_ref=f"target:{target}",
                                 capabilities=("crawl",),
                             ),),
-                        ),
-                        AcceptanceCriterion(
-                            id="authenticated-inventory",
-                            description=(
-                                "Publish source-backed request usages and evidence-backed discovery/context gaps."
-                            ),
-                            evidence_requirements=(EvidenceRequirement(kind="inventory_manifest"),),
                         ),
                     ),
                 ),

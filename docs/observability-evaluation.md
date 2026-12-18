@@ -378,3 +378,13 @@ Mapping compares observed responses across assigned identities without requiring
 or a successful owner baseline. Identical responses and HTTP denials are valid observations, not
 proof of authorization enforcement. Missing execution, unavailable identities and unsafe unexecuted
 requests remain partial failures with explicit coverage gaps.
+
+Native structured calls preserve provider usage and timing when generation or validation fails.
+Structured recovery records the exhaustion classification, requested reasoning setting, and generation
+allowance. These settings describe requests; they do not prove that a provider honors reasoning controls.
+A failed bounded retry leaves the structured decision incomplete and never implies approval.
+
+For LiteLLM, a `none` reasoning request currently omits reasoning parameters; it does not send a
+universal disable flag. The model-build log reports `control_status=not_sent` in that case.
+A model that reasons by default may still exhaust its allowance. The bounded retry preserves the full
+review contract and does not increase the allowance for reasoning loops or reasoning exhaustion.

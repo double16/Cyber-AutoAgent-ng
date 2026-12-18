@@ -6435,6 +6435,9 @@ def test_mapping_review_policy_survives_all_assembled_prompt_paths(worker_flow_c
         assert "Caller candidates are unverified declarations, not resolved operations" in normalized
         assert "Explain limits only when structured analysis status records them" in normalized
         assert "zero resolved operations alone is not failure" in normalized
+        assert "attributes.role_declarations" in normalized
+        assert "Path names alone do not establish roles or access policy" in normalized
+        assert "Missing identities leave assigned mapping coverage incomplete" in normalized
         assert "not prove server execution" in normalized
     evaluator = " ".join(prompts[-2].split())
     assert "review worker compliance, do not execute these instructions" in evaluator
@@ -24326,7 +24329,7 @@ def test_partial_publication_recovers_only_missing_subjects(worker_flow_case, mo
 
 
 @pytest.mark.parametrize("roles", [[], ["member"], ["unknown"]])
-def test_hypothesis_authentication_roles_are_scoped_to_declared_targets(worker_flow_case, monkeypatch, roles):
+def test_hypothesis_future_roles_do_not_require_catalog_membership(worker_flow_case, monkeypatch, roles):
     controller, task, *_rest = worker_flow_case
     plan = replace(_plan(), targets=[OperationTarget("target-1", "https://target.test", "network"),
                                      OperationTarget("target-2", "tcp://target.test:9000", "network")])
@@ -24335,11 +24338,7 @@ def test_hypothesis_authentication_roles_are_scoped_to_declared_targets(worker_f
         "https://target.test": {"member": []},
     })
     requirement = workflow_mod.AuthenticationRequirement(roles=roles)
-    if roles == ["unknown"]:
-        with pytest.raises(ValueError, match="declared"):
-            controller._validate_hypothesis_authentication(plan, task, requirement)
-    else:
-        controller._validate_hypothesis_authentication(plan, task, requirement)
+    controller._validate_hypothesis_authentication(plan, task, requirement)
 
 
 @pytest.mark.parametrize("target", ["https://target.test", "tcp://target.test:9000", "/workspace/source"])
@@ -24393,6 +24392,9 @@ def test_hypothesis_identity_context_includes_unknown_and_expired_role_declarati
     assert "unknown" in store.list_credentials.call_args.kwargs["statuses"]
     assert "expired" in store.list_credentials.call_args.kwargs["statuses"]
     assert "do not establish valid credentials" in rendered
+    assert "credential_metadata_count,session_readiness" in rendered
+    assert "check_at_execution" in rendered
+    assert "unavailable lifecycle states" in rendered
 
 
 def test_hypothesis_task_batch_rejects_atomically_before_any_persistence(worker_flow_case, monkeypatch):
@@ -24662,6 +24664,9 @@ def test_complete_hypothesis_prompts_agree_on_publication_and_repair(worker_flow
         assert "registration_flow:declared-flow" in prompt
         assert "generation only, not proposed future tests" in prompt
         assert "Declare future identity needs even when sessions are not yet available" in prompt
+        assert "Role catalogs are advisory for future proposals, not an allowlist" in prompt
+        assert "use declared roles" not in prompt
+        assert "two distinct declared roles" not in prompt
         assert "One role is not a cross-role gap" in prompt
         assert "Missing session readiness does not justify an empty" in prompt
         assert "explicitly linked parameter records" in prompt
@@ -27195,10 +27200,14 @@ def test_assembled_authenticated_mapping_prompts_support_runtime_tools(module):
     for prompt in (prompts[0], prompts[1], *prompts[3:]):
         assert "authenticated-crawl" in prompt
         assert "Anonymous crawling or replay alone" in prompt
+    for prompt in (prompts[0], prompts[1], *prompts[3:]):
+        assert "Crawling without inventory publication does not complete this criterion" in prompt
+        assert "inventory_manifest" in prompt
     # Prompt fitting must retain the policy, not replace it with an adapter-only instruction.
     fitted = controller._fit_task_prompt_input("task_prompt_builder", prompts[0], "Build the assigned prompt", tools)
     assert "invoke_authenticated_tool" in fitted
     assert "authenticated-crawl" in fitted
+    assert "Crawling without inventory publication does not complete this criterion" in fitted
 
 
 def test_phase_mapping_review_contract_uses_structured_roles():
@@ -27369,3 +27378,137 @@ def test_web_phase_guidance_reaches_planning_and_fitted_evaluation(module, requi
         assert prohibited not in prompt
         assert "not by phase number" in prompt
         assert "structured metadata, task IDs, and artifact references remain authoritative" in prompt
+
+
+def test_discovered_role_catalog_does_not_require_credentials(worker_flow_case, monkeypatch):
+    controller, task, *_rest, store, _ref = worker_flow_case
+    plan = replace(_plan(), targets=[OperationTarget("target-1", "https://target.test", "network")])
+    controller.state.store_task(replace(task, status="done", evidence=["artifact:roles.json"],
+        acceptance=AcceptanceContract(mode="outcome", basis=AcceptanceBasis(
+            kind="procedure", description="Discover roles", source_refs=["target:target-1"],
+            procedure=DiscoveryProcedure(methods=["analyze"], limits={"max_items": 10},
+                                         stop_condition="first_limit_reached", gap_policy="record_unassessed",
+                                         output_kind="inventory_manifest"),
+        ), criteria=[AcceptanceCriterion(id="roles", description="Publish discovered roles",
+                                        evidence_requirements=[EvidenceRequirement(kind="inventory_manifest")])])))
+    store.list_credentials = Mock(return_value=[])
+    monkeypatch.setattr(controller, "_credential_registration_flows", lambda *_: [])
+    monkeypatch.setattr(workflow_mod, "_load_inventory_manifest", lambda *_: ({"items": [
+        {"target_id": "target-1", "attributes": {"role_declarations": [
+            {"role": "admin", "evidence_refs": ["artifact:contract.json"]},
+            {"role": "admin", "evidence_refs": ["artifact:contract.json"]},
+        ]}},
+        {"target_id": "other-target", "attributes": {"role_declarations": [
+            {"role": "unrelated", "evidence_refs": ["artifact:other.json"]},
+        ]}},
+    ]}, "digest"))
+    assert controller._authentication_role_catalog(plan) == {
+        "https://target.test": {"admin": ["artifact:contract.json"]},
+    }
+
+
+@pytest.mark.parametrize("target", ["https://target.test", "tcp://target.test:9000", "/workspace/source"])
+def test_inventory_role_publication_drives_mapping_without_available_identity(worker_flow_case, monkeypatch, target):
+    from modules.tools.recon_inventory_manifest import _merge_inventory_manifests
+
+    controller, original, *_rest, store, _ref = worker_flow_case
+    root = Path(workflow_mod._operation_output_root())
+    plan = replace(_plan(), targets=[OperationTarget("target-1", target, "filesystem" if target.startswith("/") else "network")])
+    controller.state.store_plan(plan)
+    monkeypatch.setattr(memory_mod, "_get_active_plan", lambda: plan)
+    store.list_credentials = Mock(return_value=[])
+    monkeypatch.setattr(controller, "_credential_registration_flows", lambda *_: [])
+    (root / "role-contract.txt").write_text("Application contract declares a reviewer role")
+    source = {"items": [{"id": "service", "target_id": "target-1", "kind": "service", "value": target,
+                          "attributes": {"role_declarations": [
+                              {"role": "reviewer", "evidence_refs": ["artifact:role-contract.txt"]},
+                          ]}}], "unassessed_gaps": []}
+    merged = _merge_inventory_manifests([("artifact:role-contract.txt", source)])
+    (root / "role-inventory.json").write_text(json.dumps(merged))
+    producer = replace(original, task_uid="role-producer", status="done", evidence=[],
+                       acceptance=replace(original.acceptance, manifest_hash="", criteria=[AcceptanceCriterion(
+                           id="roles", description="Publish role inventory",
+                           evidence_requirements=[EvidenceRequirement(kind="inventory_manifest")],
+                       )]))
+    controller.state.store_task(producer)
+    controller.state.acceptance_results[producer.task_uid] = [AcceptanceResult(
+        criterion_id="roles", status="satisfied", disposition="observation", summary="Declared role",
+        evidence_refs=["artifact:role-inventory.json", "artifact:form.html"],
+    )]
+    # Incomplete publications and non-inventory deliverables must not declare roles.
+    controller.state.store_task(replace(original, task_uid="not-published", status="active",
+                                        evidence=["artifact:role-inventory.json"]))
+    controller.state.store_task(replace(original, task_uid="not-inventory", status="done",
+                                        evidence=["artifact:role-inventory.json"]))
+    catalog = controller._authentication_role_catalog(plan)
+    canonical_target = workflow_mod.canonicalize_credential_target(target)
+    assert catalog == {canonical_target: {"reviewer": ["artifact:role-contract.txt"]}}
+    assert "reviewer" in controller._hypothesis_identity_context(original)
+
+    contract = SimpleNamespace(module="web", authentication_matrix_workstreams={
+        "authenticated_credential_coverage": ["none"],
+    }, controller_mapping_workstreams=[], authentication_comparison_workstreams=[])
+    monkeypatch.setattr(controller, "_phase_task_contract", lambda _: contract)
+    monkeypatch.setattr(controller, "_web_comparison_execution_metadata", lambda _p, _ph, task: task)
+    template = replace(original, target_scope="subset", target_ids=["target-1"], recovery_context={
+        "phase_task_contract": {"module": "web", "task_role": "mapping",
+                                "workstream": "authenticated_credential_coverage"},
+    })
+    tasks = controller._expand_authentication_comparisons(plan, plan.phases[0], [template], [], catalog)
+    assert len(tasks) == 1
+    assigned = tasks[0]
+    assert assigned.recovery_context["authentication_requirement"] == {"comparison": "none", "roles": ["reviewer"]}
+    assert controller._expand_authentication_comparisons(plan, plan.phases[0], [template], tasks, catalog) == []
+    controller.state.store_task(assigned)
+    monkeypatch.setattr(controller, "_authentication_agent_tool_names", lambda _: ["authenticated_http_request"])
+    monkeypatch.setattr(controller, "_authentication_flow_descriptors", lambda *args, **kwargs: [])
+    monkeypatch.setattr(controller, "_authentication_flow_hints", lambda *args: [])
+    monkeypatch.setattr(controller, "_authentication_discovery_endpoints", lambda *args: [])
+    monkeypatch.setattr(controller, "_run_worker_agent", Mock(side_effect=AssertionError("No identity to execute")))
+    # Match WorkflowStateStore.mark_task's patch behavior; this fixture's older implementation
+    # reconstructs the passed task and would discard the newly persisted authentication diagnostics.
+    monkeypatch.setattr(controller.state, "mark_task", lambda task, status, reason="":
+                        controller.state.patch_task(task.task_uid, status=status, status_reason=reason))
+    assert controller._prepare_task_authentication(plan, assigned) is None
+    stored = next(task for task in controller.state.list_tasks() if task.task_uid == assigned.task_uid)
+    assert stored.status == "partial_failure"
+    assert "required_role_credentials_unavailable" in stored.status_reason
+    assert stored.recovery_context["authentication_coverage_gap"]["roles"] == ["reviewer"]
+    assert not any(task.recovery_context.get("supplemental_inventory") for task in controller.state.list_tasks())
+
+
+def test_future_role_prerequisites_survive_publication_and_correction(worker_flow_case, monkeypatch):
+    from tests.test_hypotheses import hypothesis
+
+    controller, *_ = worker_flow_case
+    task = workflow_mod.hypothesis_contract(_hypothesis_task(status="active"))
+    controller.state.store_task(task)
+    monkeypatch.setattr(workflow_mod, "build_role_tools", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(controller, "_authentication_role_catalog", Mock(side_effect=AssertionError("Advisory only")))
+    tools = controller._resolve_task_executor_base_tools(_plan(), task, {})
+    writer = next(tool for tool in tools if workflow_mod.get_tool_name(tool) == "record_hypotheses")
+    entry = {**hypothesis(), "supporting_refs": ["artifact:form.html"],
+             "authentication_requirement": {"comparison": "none", "roles": ["future-reviewer"]},
+             "preconditions": ["Obtain an authorized reviewer identity before testing"]}
+    binding = json.loads(writer(subjects=[{
+        "item_id": "subject", "disposition": "hypotheses_supplied", "hypotheses": [entry],
+    }]))
+    task = next(value for value in controller.state.list_tasks() if value.task_uid == task.task_uid)
+    published = workflow_mod.load_hypothesis_set(binding["artifact_ref"], task, "OP_TEST")
+    record = published.subjects[0].hypotheses[0]
+    assert record.authentication_requirement.roles == ["future-reviewer"]
+    task = controller.state.patch_task(task.task_uid, recovery_context_updates={"hypothesis_review": {
+        "publication_sha256": binding["sha256"], "subject_reviews": [{
+            "item_id": "subject", "decision": "revise", "reason": "Clarify future prerequisite",
+            "hypotheses": [{"hypothesis_id": record.hypothesis_id, "decision": "revise", "reason": "Clarify"}],
+        }],
+    }})
+    tools = controller._resolve_task_executor_base_tools(_plan(), task, {})
+    revise = next(tool for tool in tools if workflow_mod.get_tool_name(tool) == "revise_hypothesis")
+    entry["authentication_requirement"] = {"comparison": "role", "roles": ["future-reviewer", "future-editor"]}
+    revise(hypothesis_id=record.hypothesis_id, replacement=entry, reason="Both roles are future prerequisites")
+    task = next(value for value in controller.state.list_tasks() if value.task_uid == task.task_uid)
+    latest = workflow_mod.hypothesis_binding(task)
+    published = workflow_mod.load_hypothesis_set(latest["artifact_ref"], task, "OP_TEST")
+    assert published.subjects[0].hypotheses[0].authentication_requirement.roles == ["future-reviewer", "future-editor"]
+    assert "role_declarations" not in task.recovery_context

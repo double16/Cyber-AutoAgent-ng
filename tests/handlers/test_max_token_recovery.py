@@ -182,6 +182,7 @@ def test_json_agent_workflow_adaptation_recovery():
     workflow._log_workflow = MagicMock()
     workflow._record_max_token_exhaustion = MagicMock()
     workflow._emit_workflow_activity = MagicMock()
+    workflow._emit_workflow_event = MagicMock()
     workflow._json_max_token_retry_prompt = lambda prompt, kind: f"RETRY {prompt}"
 
     # Verify task_creator defaults
@@ -240,6 +241,7 @@ def test_plan_critic_max_tokens_reduction_and_retry():
     workflow._log_workflow = MagicMock()
     workflow._record_max_token_exhaustion = MagicMock()
     workflow._emit_workflow_activity = MagicMock()
+    workflow._emit_workflow_event = MagicMock()
     workflow._json_max_token_retry_prompt = lambda prompt, kind: f"RETRY {prompt}"
 
     # Verify plan_critic initial reasoning level is LOW.
@@ -299,6 +301,7 @@ def test_active_low_reasoning_max_tokens_retries_with_reasoning_disabled():
     workflow._log_workflow = MagicMock()
     workflow._record_max_token_exhaustion = MagicMock()
     workflow._emit_workflow_activity = MagicMock()
+    workflow._emit_workflow_event = MagicMock()
     workflow._json_max_token_retry_prompt = lambda prompt, kind: f"RETRY {prompt}"
 
     attempt_reasoning_levels = []
@@ -349,6 +352,7 @@ def test_non_reasoning_max_tokens_boost_and_retry():
     workflow._log_workflow = MagicMock()
     workflow._record_max_token_exhaustion = MagicMock()
     workflow._emit_workflow_activity = MagicMock()
+    workflow._emit_workflow_event = MagicMock()
     workflow._json_max_token_retry_prompt = lambda prompt, kind: f"RETRY {prompt}"
 
     # taxonomy_annotator has reasoning NONE and max_tokens 4096

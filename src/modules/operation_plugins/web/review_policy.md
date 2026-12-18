@@ -108,3 +108,10 @@ the controller records a gap, not terminal acceptance. Do not claim execution or
 A gap is an agent declaration, not controller approval or proof that credentials are invalid.
 Do not execute recorded gap item/identity pairs during repair. Other assigned coverage remains required.
 The controller reconciles actual execution before determining which coverage remains incomplete.
+
+Application roles and identity availability are separate. Publish evidence-backed discovered roles in
+inventory item attributes.role_declarations as entries with role and current-operation artifact evidence_refs.
+Path names alone do not establish roles or access policy. Missing identities leave assigned mapping
+coverage incomplete; never substitute anonymous execution or another role. Hypotheses may declare future
+roles in authentication_requirement and preconditions even when credentials are unavailable. A proposed
+role is not itself a discovered role declaration. Review its grounding, not credential availability.
