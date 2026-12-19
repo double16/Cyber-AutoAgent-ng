@@ -103,3 +103,27 @@ configuration:
 
 Test module discovery, inheritance, prompt fallback, and tool allowlisting before deployment. The authoritative loader
 behavior is covered by the prompt-loader and operation-plugin tests.
+
+### Task prompt review
+
+Builders select from executor-authorized tools. Critics receive controller capability mappings; browser
+navigation supports request execution, subject to separate identity and evidence checks. Appended policies
+need no repetition in drafts. Revisions carry previous checklists and drafts to verify corrections while
+allowing concrete regressions or missed defects to be rejected. Retry instructions request a checklist.
+
+Authentication setup failures stop the assigned authenticated task with incomplete coverage before
+executor tool validation. Controller evidence uses complete tool-result references rather than bounded
+display summaries; the approved tool-list invariant remains enforced for tasks that execute.
+
+Interactive deadlines apply while advancing tool streams. The absolute deadline is checked again after
+intermediate events, before accepting another result. No deadline remains armed while the
+executor consumes an event or runs a model call. Expiry returns an exploration error and leaves
+publication available; external cancellation still propagates. New interactive tasks retain the
+120-second allowance with measured latency credit and a 600-second elapsed ceiling. Existing tasks
+keep their frozen limits.
+
+Mapping publication validation follows controller-recorded input and output artifact links through
+successful producer chains. Recovery receives only the unresolved lineage or output requirement and
+the relevant artifact references. A verified identity that receives an explicit denial on a surface
+with no accessible controls may close that surface as an observation; this does not establish correct
+authorization.

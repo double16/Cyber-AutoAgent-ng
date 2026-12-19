@@ -29,6 +29,10 @@ def prepared_invocation_context(tool_name: str, inputs: dict) -> dict:
             contexts.append(identity_context(entry.owner, entry.credential_id, entry.values["target"], {"target": url}))
     if tool_name == "shell":
         source = str(inputs.get("command", ""))
+        from modules.tools.shell_provenance import attributable_process_status
+
+        if not attributable_process_status(source):
+            return {"authentication": []}
         # Only an unconditional literal leading directory change is safe to carry forward.
         prefix, separator, remainder = source.partition("&&")
         leading = literal_shell_commands(prefix)
@@ -71,22 +75,28 @@ def prepared_invocation_context(tool_name: str, inputs: dict) -> dict:
     return {"authentication": contexts}
 
 
-def authenticated_crawl_candidates(task, candidates, operation_id, capabilities_for):
-    """Require task-owned identity dispatch on the same invocation that performed the crawl."""
+def identity_bound_candidates(task, candidates, operation_id):
+    """Retain artifacts while binding scope to controller-recorded identity dispatch."""
     required = set(task.auth_context.get("credential_ids", []))
     accepted = []
-    for outcome, _capabilities in candidates:
+    for outcome, capabilities in candidates:
         for context in (outcome.invocation_context or {}).get("authentication", []):
             if (context.get("operation_id") != operation_id or context.get("task_uid") != task.task_uid
                     or context.get("credential_id") not in required):
                 continue
-            bound = replace(outcome, structured_input=context["input"],
-                            input_summary=json.dumps(context["input"]), output_summary="", raw_output_summary="")
-            bound_capabilities = capabilities_for(bound)
-            if "crawl" in bound_capabilities or (not bound_capabilities and bound.tool_name != "shell"):
-                # Keep durable output references, but scope and capability come from the bound invocation.
-                accepted.append((replace(outcome, structured_input=context["input"],
-                                         input_summary=json.dumps(context["input"])), bound_capabilities))
+            accepted.append((replace(outcome, structured_input=context["input"],
+                                     input_summary=json.dumps(context["input"])), capabilities))
+    return accepted
+
+
+def authenticated_crawl_candidates(task, candidates, operation_id, capabilities_for):
+    """Require task-owned identity dispatch on the same invocation that performed the crawl."""
+    accepted = []
+    for outcome, _capabilities in identity_bound_candidates(task, candidates, operation_id):
+        bound = replace(outcome, output_summary="", raw_output_summary="")
+        bound_capabilities = capabilities_for(bound)
+        if "crawl" in bound_capabilities or (not bound_capabilities and bound.tool_name != "shell"):
+            accepted.append((outcome, bound_capabilities))
     return accepted
 
 

@@ -406,6 +406,8 @@ export CYBER_CONTEXT_WINDOW_FALLBACKS='[
 | `OLLAMA_KEEP_ALIVE`                                | Ollama model keep alive                                    | No (default: 30m)                                               |
 | `AZURE_API_KEY`                                    | Azure OpenAI API key                                       | For Azure/LiteLLM                                               |
 | `AZURE_API_BASE`                                   | Azure endpoint URL                                         | For Azure/LiteLLM                                               |
+| `CYBER_AGENT_LLM_API_BASE`                         | Chat endpoint override, also used by Stagehand LiteLLM calls | Optional HTTP(S) URL                                            |
+| `CYBER_AGENT_LLM_API_KEY`                          | Chat API key override, also used by Stagehand LiteLLM calls | Optional; independent of embedding credentials                  |
 | `AZURE_API_VERSION`                                | Azure API version                                          | For Azure/LiteLLM                                               |
 | `CYBER_MEMORY_MODE`                                | Memory query scope: `operation` or `shared`                | No (default: `operation`)                                       |
 | `QDRANT_URL`                                       | Qdrant service endpoint; unset uses `outputs/qdrant`       | No                                                              |

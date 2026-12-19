@@ -7,6 +7,7 @@ import tempfile
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from typing import Literal
 from urllib.parse import parse_qsl, urlsplit
 
@@ -72,7 +73,7 @@ def _request_material(credential_id: str, url: str) -> dict:
     )
     if not context.headers and not context.params and not prepared.headers.get("Cookie"):
         raise ValueError("Selected authentication context does not apply to the mapping URL")
-    return {"url": prepared.url, "headers": dict(prepared.headers)}
+    return {"url": prepared.url, "target": target, "headers": dict(prepared.headers)}
 
 
 @tool(context="tool_context")
@@ -82,14 +83,23 @@ async def authenticated_mapping_tool(
 ) -> dict:
     """Invoke a registered mapping adapter using one opaque authenticated identity.
 
+    Built-ins: katana, feroxbuster, gospider. All accept depth, duration, output_file, and seed.
+    Katana also accepts max_items; Feroxbuster requires a local wordlist file.
+    Feroxbuster and Gospider require origin-wide credentials and a local proxy listener.
+    Their upstream proxy, when configured, must be an unauthenticated HTTP proxy.
+    Query-based authentication is unsupported by all built-in crawlers.
     Unknown/incompatible adapters return coverage gaps without launching or anonymous fallback.
     Inputs are non-authentication tool options; target and authentication fields cannot be overridden.
     """
-    if tool_name == "katana" and tool_name not in _ADAPTERS:
+    from modules.tools.authenticated_crawl import BUILTIN_CRAWLERS
+
+    if tool_name in BUILTIN_CRAWLERS and tool_name not in _ADAPTERS:
         from modules.tools.authenticated_crawl import run_adapter
 
         register_mapping_authentication_adapter(
-            "katana", MappingAuthenticationAdapter("external", run_adapter, validate_inputs=lambda value: value)
+            tool_name, MappingAuthenticationAdapter(
+                "external", partial(run_adapter, tool_name=tool_name), validate_inputs=lambda value: value
+            )
         )
     adapter = _ADAPTERS.get(tool_name)
     if adapter is None:
@@ -134,14 +144,14 @@ async def authenticated_mapping_tool(
                 descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 with os.fdopen(descriptor, "w") as stream:
                     json.dump(material, stream)
-                if tool_name == "katana" and tool_context is not None:
+                if tool_name in BUILTIN_CRAWLERS and tool_context is not None:
                     from modules.tools.authenticated_crawl import crawl
 
                     journal = getattr(tool_context.agent.callback_handler, "tool_outcome_journal", None)
                     from modules.tools import authentication as auth
 
                     task, _record, selected_id = auth._active_record(credential_id, access_mode="context")
-                    result = crawl(material, url, options, journal=journal, authentication={
+                    result = crawl(material, url, options, journal=journal, tool_name=tool_name, authentication={
                         "operation_id": auth._operation_id(), "task_uid": task.task_uid,
                         "credential_id": selected_id, "target": url,
                     })

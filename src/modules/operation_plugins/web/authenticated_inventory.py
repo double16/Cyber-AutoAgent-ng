@@ -55,6 +55,12 @@ def supplemental_mapping_tasks(
                     "Acquire API manifests and inspect captured HTML and JavaScript. "
                     "Use an authentication-capable crawler, browser or runtime tool; retain evidence of "
                     "the selected identity's use, crawl seeds, limits, visited URLs and discovered paths. "
+                    "Run crawlers as standalone commands, without pipelines or trailing commands that mask "
+                    "their exit status; inspect output in a separate tool call. Prefer structured "
+                    "request/response output (Katana: -jsonl), retaining termination outcome and "
+                    "available request methods, status codes and capture references. Distinguish "
+                    "discovered URLs from requests actually executed; a successful root request "
+                    "does not prove authenticated execution of every discovered endpoint. "
                     "Never silently fall back to anonymous crawling. "
                     "Preserve complete request usages and context provenance in a supplemental inventory "
                     "manifest. Do not submit forms or execute write operations during mapping. "
@@ -114,4 +120,90 @@ def supplemental_mapping_tasks(
             )
         )
         covered.add((target, role))
+    return tasks
+
+
+def interactive_mapping_tasks(source: Task, extraction: dict, reference: str, existing: list[Task]) -> list[Task]:
+    """Assign evidence-backed client routes independently of HTTP crawl completion."""
+    from urllib.parse import urljoin
+
+    from modules.tools.authentication import _credential_target_url_contains
+
+    context = source.recovery_context.get("supplemental_inventory", {})
+    if not context:
+        return []
+    target, role = context["target"], context["role"]
+    known = {task.task_uid for task in existing}
+    tasks = []
+    if extraction.get("schema_version") == "client_bundle_inventory_v2":
+        routes = extraction.get("spa_routes", [])
+    elif extraction.get("schema_version") == 1:
+        routes = [item.get("value") for item in extraction.get("items", [])
+                  if item.get("target_id") in source.target_ids
+                  and item.get("kind") in {"endpoint", "workflow"}
+                  and item.get("attributes", {}).get("interactive_discovery", {}).get("required") is True
+                  and item.get("attributes", {}).get("interactive_discovery", {}).get("evidence_refs")]
+    else:
+        return []
+    if not isinstance(routes, list):
+        return []
+    for route in sorted({route for route in routes if isinstance(route, str)}):
+        if not route.startswith(("/", "http://", "https://")) or any(c in route for c in "{}*?"):
+            continue
+        if ":" in route and not route.startswith(("http://", "https://")):
+            continue
+        url = urljoin(target.rstrip("/") + "/", route)
+        if not _credential_target_url_contains(target, url, label="interactive discovery route"):
+            continue
+        key = hashlib.sha256(f"{target}|{role}|{url}".encode()).hexdigest()[:24]
+        uid = f"interactive-inventory:{key}"
+        if uid in known:
+            continue
+        tasks.append(Task(
+            task_uid=uid, title=f"Explore authenticated client surface as {role}",
+            objective=(
+                f"Explore {url} using the assigned {role} identity in an authenticated browser. "
+                "Follow read-only in-scope navigation and inspect lazy assets and captured requests. "
+                "Use depth 2 and at most 500 surfaces. Allow 120 seconds plus measured tool/model "
+                "latency, with a hard 10-minute elapsed ceiling. "
+                "Do not submit forms, execute write operations or perform authorization comparisons. "
+                "Publish discovered request usages and provenance in an inventory manifest. "
+                "Distinguish discovered routes from executed requests. Missing browser authentication "
+                "or unexercised assigned coverage remains incomplete, with explicit evidence-backed gaps."
+            ), phase=source.phase, status="pending", target_scope=source.target_scope,
+            target_ids=list(source.target_ids), auth_context=dict(source.auth_context), evidence=[reference],
+            acceptance=AcceptanceContract(
+                mode="outcome", basis=AcceptanceBasis(
+                    kind="procedure", description="Evidence-backed authenticated interactive discovery",
+                    source_refs=tuple(f"target:{target_id}" for target_id in source.target_ids),
+                    procedure=DiscoveryProcedure(
+                        methods=("browser", "analyze"),
+                        limits={"max_depth": 2, "max_items": 500, "max_duration_minutes": 2,
+                                "max_elapsed_duration_minutes": 10},
+                        stop_condition="first_limit_reached", gap_policy="record_unassessed",
+                        output_kind="inventory_manifest",
+                    ),
+                ), criteria=(AcceptanceCriterion(
+                    id="interactive-discovery", description=(
+                        f"Exercise assigned client surface {url} with the selected authenticated browser identity. "
+                        "Publish request usages and lazy-asset discoveries with provenance. HTTP crawling alone "
+                        "does not satisfy interactive coverage. If the verified identity receives an explicit "
+                        "denial and no accessible controls remain on the assigned surface, record the denial as "
+                        "an assessed mapping observation; it does not prove authorization correctness. Missing "
+                        "identity or unexercised assigned controls remains incomplete coverage."
+                    ), evidence_requirements=(EvidenceRequirement(kind="durable_evidence"),
+                                              EvidenceRequirement(kind="inventory_manifest")),
+                    execution_requirements=(ExecutionRequirement(
+                        id="interactive-discovery-execution", description="Navigate the assigned authenticated UI",
+                        subject_ref=url, capabilities=("request",),
+                    ),),
+                ),),
+            ), recovery_context={
+                "interactive_discovery": {"url": url, "source_ref": reference},
+                "supplemental_inventory": dict(context),
+                "authentication_requirement": {"roles": [role], "comparison": "none"},
+                "phase_task_contract": dict(source.recovery_context.get("phase_task_contract", {})),
+            },
+        ))
+        known.add(uid)
     return tasks

@@ -2630,6 +2630,12 @@ def main():
                             sorted(interrupted_tasks), str(monitor.failure)
                         )
                         raise monitor.failure
+            except asyncio.CancelledError:
+                if callback_handler and not callback_handler.termination_reason:
+                    callback_handler.emit_termination(
+                        "cancelled", "Operation execution was cancelled; the cancellation source is unknown.",
+                    )
+                raise
             except BudgetLimitReached:
                 print_status("Budget limit reached", "SUCCESS")
                 logger.debug("Budget limit reached - terminating gracefully")

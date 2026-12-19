@@ -217,6 +217,7 @@ def current_workflow_tasks(tasks: Iterable["Task"]) -> list["Task"]:
 
 DISCOVERY_PROCEDURE_LIMIT_KEYS = (
     "max_duration_minutes",
+    "max_elapsed_duration_minutes",
     "max_requests",
     "max_items",
     "max_depth",
@@ -701,6 +702,9 @@ class DiscoveryProcedure:
             if not isinstance(value, int) or value <= 0:
                 raise ValueError("discovery procedure limits must be positive integers")
             limits[name] = value
+        if ("max_elapsed_duration_minutes" in limits
+                and limits["max_elapsed_duration_minutes"] < limits.get("max_duration_minutes", 2)):
+            raise ValueError("hard elapsed duration must be at least the base duration")
         if self.stop_condition != "first_limit_reached":
             raise ValueError("discovery procedure stop_condition must be first_limit_reached")
         if self.gap_policy != "record_unassessed":
@@ -6966,6 +6970,7 @@ class _StrictTaskWireModel(BaseModel):
 
 
 class TaskProposalLimits(_StrictTaskWireModel):
+    max_elapsed_duration_minutes: PositiveInt | None = None
     max_duration_minutes: PositiveInt | None = None
     max_requests: PositiveInt | None = None
     max_items: PositiveInt | None = None
@@ -11142,7 +11147,7 @@ references that the acceptance represents.
     Task identity, its single criterion, and frozen coverage item IDs are supplied by the workflow controller.
     Mapping exception: use execution_gaps with disposition observation and status inaccessible to record
     deliberately unexecuted assigned coverage. This is a normal incomplete submission, not terminal acceptance.
-    Each gap requires requirement_id, item_id, identity, reason (unsafe_to_execute or identity_unavailable),
+    Each gap requires requirement_id, item_id, identity, reason (unsafe_to_execute, identity_unavailable, or limit_exhausted),
     explanation, and evidence_ref included in evidence_refs. Identity is a bound credential ID,
     anonymous for baseline mapping, or role:<name> if an assigned role has no bound credential.
     Never claim execution for a recorded gap.
@@ -11199,8 +11204,11 @@ references that the acceptance represents.
                             )},
                             "required": ["requirement_id", "item_id", "identity", "reason", "explanation", "evidence_ref"],
                         },
-                        "description": "Mapping only: record unsafe_to_execute or identity_unavailable with evidence; "
-                                       "use disposition observation. This leaves execution incomplete.",
+                        "description": (
+                            "Mapping only: record unsafe_to_execute, identity_unavailable, or limit_exhausted "
+                            "with evidence; use disposition observation. For a requirement without item_ids, "
+                            "use its exact subject_ref as item_id. This leaves execution incomplete."
+                        ),
                     },
                     "publication_ref": {
                         "type": "string",

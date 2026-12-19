@@ -150,6 +150,7 @@ def test_request_material_scope_validation_expiry_and_owned_query(monkeypatch):
     monkeypatch.setattr(auth, "_CONTEXTS", {("OP", "https://target.test", "A"): context})
     material = real("A", "https://target.test/api")
     assert material["headers"]["Authorization"] == "mapping-test-secret-value"
+    assert material["target"] == "https://target.test"
     with pytest.raises(ValueError, match="override"):
         real("A", "https://target.test/api?key=another")
     with pytest.raises(ValueError, match="boundary"):

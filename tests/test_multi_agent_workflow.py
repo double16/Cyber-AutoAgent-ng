@@ -27535,7 +27535,7 @@ def test_future_role_prerequisites_survive_publication_and_correction(worker_flo
 
 @pytest.mark.parametrize("module", ["web", "web_recon"])
 @pytest.mark.parametrize("case", ["valid", "failed", "anonymous", "wrong_credential", "wrong_task", "wrong_operation", "missing_output", "wrong_target"])
-@pytest.mark.parametrize("producer", ["specialized_recon_orchestrator", "shell", "runtime-mcp-crawler"])
+@pytest.mark.parametrize("producer", ["specialized_recon_orchestrator", "shell", "runtime-mcp-crawler", "browser_goto_url"])
 def test_generated_authenticated_crawl_contract_links_execution_and_publication(
     monkeypatch, tmp_path, module, case, producer,
 ):
@@ -27553,6 +27553,18 @@ def test_generated_authenticated_crawl_contract_links_execution_and_publication(
         ({"credential_id": "A", "target": "http://target.test", "role": "user"},),
         ("A",), [], module, tuple(plan.targets),
     )[0]
+    if producer == "browser_goto_url":
+        task.recovery_context["interactive_discovery"] = {"url": "http://target.test"}
+        criterion = task.acceptance.criteria[0]
+        task = replace(task, acceptance=replace(
+            task.acceptance, manifest_hash="", frozen_at="",
+            criteria=(replace(criterion, execution_requirements=tuple(
+                replace(requirement, capabilities=("request",)) for requirement in criterion.execution_requirements
+            )),),
+            basis=replace(task.acceptance.basis, procedure=replace(
+                task.acceptance.basis.procedure, methods=("browser", "analyze"),
+            )),
+        ))
     criterion = task.acceptance.criteria[0]
     runtime = _runtime()
     runtime.config.module = module
@@ -27561,6 +27573,14 @@ def test_generated_authenticated_crawl_contract_links_execution_and_publication(
         budget=BudgetConfig(max_duration_minutes=60),
         state_store=FakeState(plan, tasks=[task]),
     )
+    if producer == "browser_goto_url":
+        from modules.tools.browser import browser_identity_generation
+
+        if case not in {"anonymous", "wrong_credential", "wrong_task", "wrong_operation"}:
+            controller._authentication_setup_results[task.task_uid] = SimpleNamespace(
+                status="established", browser_identity_generation=browser_identity_generation(),
+                credential_ids=task.auth_context.get("credential_ids", []),
+            )
     artifacts = tmp_path / "artifacts"
     artifacts.mkdir()
     recon_path = artifacts / "recon.json"
@@ -27569,10 +27589,13 @@ def test_generated_authenticated_crawl_contract_links_execution_and_publication(
     manifest_path.write_text("{}")
     paths = {
         "artifact:artifacts/recon.json": str(recon_path),
+        f"artifact:{recon_path}": str(recon_path),
         "artifact:artifacts/inventory.json": str(manifest_path),
     }
     monkeypatch.setattr(workflow_mod, "_operation_output_root", lambda: str(tmp_path))
     monkeypatch.setattr(workflow_mod, "_artifact_path_from_ref", lambda reference: paths[reference])
+    monkeypatch.setattr(workflow_mod, "canonical_artifact_reference", lambda reference:
+                        "artifact:" + str(Path(paths[reference]).relative_to(tmp_path)))
     def load_inventory_manifest(_plan, reference):
         if reference != "artifact:artifacts/inventory.json":
             raise ValueError("not an inventory manifest")
@@ -27581,10 +27604,14 @@ def test_generated_authenticated_crawl_contract_links_execution_and_publication(
     monkeypatch.setattr(controller, "_load_controller_inventory_manifest", load_inventory_manifest)
     invocation = ({"command": "katana -u http://target.test -H private-headers", "url": "http://target.test"}
                   if producer == "shell" else {"target": "http://target.test"})
+    if producer == "browser_goto_url":
+        invocation = {"url": "http://target.test"}
     identity = {"operation_id": runtime.operation_id, "task_uid": task.task_uid, "credential_id": "A",
                 "target": "http://target.test", "input": invocation}
     if case == "wrong_target":
         identity["input"] = {"target": "http://other.test"}
+        if producer == "browser_goto_url":
+            invocation = {"url": "http://other.test"}
     elif case.startswith("wrong_"):
         identity[{"wrong_credential": "credential_id", "wrong_task": "task_uid",
                   "wrong_operation": "operation_id"}[case]] = "other"
@@ -27610,6 +27637,385 @@ def test_generated_authenticated_crawl_contract_links_execution_and_publication(
         artifact_refs=("artifact:artifacts/inventory.json",),
     )
 
+    if producer == "browser_goto_url" and case != "missing_output":
+        from modules.handlers.tool_recovery import ToolOutcomeJournal
+
+        recon = ToolOutcomeJournal().append(
+            tool_use_id=recon.tool_use_id, tool_name=producer, success=recon.success, correctable=False,
+            tool_input=invocation, invocation_context=recon.invocation_context,
+            output="Rendered controls " + "x" * 10000 + f"\n[Full HAR saved to {recon_path}]",
+        )
+        # A subsequent actor cycle receives retained outcomes, rather than replaying navigation.
+        assert "recon.json" not in recon.output_summary
     resolved = controller._resolve_controller_execution_evidence(plan, task, criterion, [recon, converter])
 
     assert resolved == ({} if case != "valid" else {"authenticated-crawl-execution": ["artifact:artifacts/inventory.json"]})
+
+
+@pytest.mark.parametrize("changed", [False, True])
+@pytest.mark.parametrize("source_available", [True, False])
+def test_republished_inventory_accounts_for_frozen_prior_assignments(changed, source_available):
+    from copy import deepcopy
+
+    plan = _plan()
+    original = {"id": "old", "kind": "endpoint", "target_id": "target-1", "value": "https://site.test/a",
+                "attributes": {"request_usage": {"method": "GET", "url": "/a"}}}
+    updated = deepcopy(original)
+    updated["id"] = "new"
+    if changed:
+        updated["attributes"]["request_usage"]["method"] = "POST"
+    task = TaskModel("prior", "Map", "Inspect", phase=1, status="done", acceptance=AcceptanceContract(
+        mode="coverage", criteria=(AcceptanceCriterion(id="mapped", description="Mapped",
+                                                       evidence_requirements=(EvidenceRequirement(kind="artifact"),)),),
+        basis=AcceptanceBasis(kind="snapshot", description="Frozen", snapshot_hash="old-digest",
+                              item_ids=("old",), source_refs=("artifact:artifacts/old.json",)),
+    ))
+    def load(_plan, reference):
+        if not source_available and reference.endswith("old.json"):
+            raise ValueError("Source unavailable")
+        return ({"items": [original]}, "old-digest") if reference.endswith("old.json") else (
+            {"items": [updated]}, "new-digest",
+        )
+    controller = SimpleNamespace(
+        state=SimpleNamespace(get_plan=lambda: plan, list_tasks=lambda **kwargs: [task]),
+        _load_controller_inventory_manifest=load, _phase_task_contract=lambda _: None,
+    )
+    assert MultiAgentWorkflowController._task_creation_assigned_item_ids(
+        controller, 1, "artifact:artifacts/new.json",
+    ) == (set() if changed or not source_available else {"new"})
+    assert task.acceptance.basis.snapshot_hash == "old-digest"
+    assert task.acceptance.basis.item_ids == ("old",)
+
+
+def test_interactive_setup_reuses_http_context_without_claiming_browser_identity(monkeypatch):
+    controller, plan, task = _refresh_setup_controller(monkeypatch, ("first",))
+    task = replace(task, recovery_context={**task.recovery_context, "interactive_discovery": {
+        "url": "https://target.test/account",
+    }})
+    monkeypatch.setattr(workflow_mod, "authentication_context_is_valid", lambda *_: True)
+    worker = Mock()
+    monkeypatch.setattr(controller, "_run_authentication_credential_worker", worker)
+    result = controller._run_authentication_agent(plan, task)
+    worker.assert_not_called()
+    assert result.status == "reused"
+    assert result.browser_identity_generation is None
+
+
+@pytest.mark.parametrize("verified", [True, False])
+def test_interactive_refresh_reestablishes_browser_even_with_valid_http_context(monkeypatch, verified):
+    controller, plan, task = _refresh_setup_controller(monkeypatch, ("first",))
+    task = replace(task, auth_context={"credential_ids": ["first"]}, recovery_context={
+        **task.recovery_context, "interactive_discovery": {"url": "https://target.test/account"},
+    })
+    store = SimpleNamespace(credential_ids_authorized_by_task=lambda *_: ["first"])
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: store)
+    monkeypatch.setattr(workflow_mod, "authentication_context_is_valid", lambda *_: True)
+    worker = Mock(return_value=workflow_mod.AuthenticationWorkerResult(True, browser_identity_verified=verified))
+    monkeypatch.setattr(controller, "_run_authentication_credential_worker", worker)
+    record = Mock()
+    monkeypatch.setattr(controller, "_record_authentication_setup", record)
+    result = controller._perform_authenticated_context_refresh(plan, task, "first")
+    worker.assert_called_once()
+    assert result["status"] == ("ready" if verified else "unavailable")
+    assert record.called is verified
+
+
+@pytest.mark.parametrize("module", ["web", "web_recon"])
+def test_interactive_discovery_contract_survives_assembled_prompt_paths(module):
+    from modules.operation_plugins.web.authenticated_inventory import (
+        interactive_mapping_tasks,
+        supplemental_mapping_tasks,
+    )
+
+    runtime = _runtime()
+    runtime.config.module = module
+    crawl = supplemental_mapping_tasks(
+        replace(_execution_requirement_task(["crawl"], []), target_ids=["target-1"]),
+        ({"credential_id": "A", "target": "https://target.test", "role": "user"},), ("A",), [], module,
+        targets=(SimpleNamespace(target_id="target-1", value="https://target.test"),),
+    )[0]
+    task = interactive_mapping_tasks(crawl, {
+        "schema_version": "client_bundle_inventory_v2", "spa_routes": ["/profile"],
+    }, "artifact:artifacts/client-analysis.json", [crawl])[0]
+    controller = MultiAgentWorkflowController(
+        runtime=runtime, budget=BudgetConfig(max_duration_minutes=60), state_store=FakeState(_plan(), tasks=[task]),
+    )
+    plan, phase = _plan(), _plan().phases[0]
+    draft = {"prompt": "Explore assigned authenticated UI", "tools": [], "shell_commands": []}
+    policy = controller._task_policy_guidance(task)
+    prompts = [
+        controller._task_prompt_builder_prompt(plan, phase, task),
+        controller._task_prompt_critic_prompt(plan, phase, task, draft),
+        controller._task_prompt_revision_prompt(plan, phase, task, draft, ["Retain UI identity evidence"]),
+        controller._task_prompt_bounded_repair_prompt(plan, phase, task, draft, ["Retain UI identity evidence"]),
+        controller._task_evaluator_prompt(plan, phase, task),
+        controller._task_evaluator_prompt(plan, phase, task, investigation=True),
+    ]
+    for prompt in prompts:
+        fitted = controller._fit_task_prompt_input("task_prompt_builder", prompt, "Review assigned UI", [])
+        assert "interactive-discovery" in fitted
+        assert "HTTP crawling alone" in fitted
+        assert "https://target.test/profile" in fitted
+        assert "inventory_manifest" in fitted
+    executor = controller._task_executor_contract(task, {"browser_goto_url", "record_task_acceptance"},
+                                                 plan=plan, task_policy=policy)
+    assert "do not repeat an HTTP crawl" in executor
+    assert "Do not submit forms" in task.objective
+
+
+@pytest.mark.parametrize("module", ["web", "web_recon"])
+@pytest.mark.parametrize("producer", ["browser_goto_url", "runtime-browser"])
+def test_discovered_ui_execution_publication_reaches_hypothesis_inputs(monkeypatch, tmp_path, module, producer):
+    from modules.operation_plugins.web.authenticated_inventory import (
+        interactive_mapping_tasks,
+        supplemental_mapping_tasks,
+    )
+    from modules.tools.browser import browser_identity_generation
+
+    plan = OperationPlan(objective="assess", current_phase=1, total_phases=2, phases=[
+        PlanPhase(id=1, title="Mapping", status="active"),
+        PlanPhase(id=2, title="Hypotheses", status="pending", produces_hypotheses=True),
+    ], targets=[OperationTarget("target-1", "http://target.test", "network")])
+    crawl = supplemental_mapping_tasks(
+        SimpleNamespace(phase=1, target_ids=["target-1"], recovery_context={}),
+        ({"credential_id": "A", "target": "http://target.test", "role": "user"},),
+        ("A",), [], module, tuple(plan.targets),
+    )[0]
+    task = interactive_mapping_tasks(crawl, {
+        "schema_version": "client_bundle_inventory_v2", "spa_routes": ["/profile"],
+    }, "artifact:artifacts/client.json", [crawl])[0]
+    runtime = _runtime()
+    runtime.config.module = module
+    controller = MultiAgentWorkflowController(runtime=runtime, budget=BudgetConfig(max_duration_minutes=60),
+                                            state_store=FakeState(plan, tasks=[task]))
+    controller._authentication_setup_results[task.task_uid] = workflow_mod.AuthenticationSetupResult(
+        "established", ("A",), browser_identity_generation=browser_identity_generation(),
+    )
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    for name in ("rendered.json", "inventory.json"):
+        (artifacts / name).write_text("{}")
+    monkeypatch.setattr(workflow_mod, "_operation_output_root", lambda: str(tmp_path))
+    monkeypatch.setattr(workflow_mod, "_artifact_path_from_ref",
+                        lambda ref: str(tmp_path / ref.removeprefix("artifact:")))
+    manifest = {"schema_version": 1, "items": [{"id": "profile-api", "kind": "endpoint", "target_id": "target-1",
+                 "value": "http://target.test/api/profile", "attributes": {"request_usage": {
+                     "method": "GET", "url": "http://target.test/api/profile", "headers": [], "parameters": [],
+                     "body": {"state": "absent"},
+                 }}}], "unassessed_gaps": []}
+    def load(_plan, reference):
+        if reference != "artifact:artifacts/inventory.json":
+            raise ValueError("not a published inventory")
+        return manifest, "inventory-digest"
+    monkeypatch.setattr(controller, "_load_controller_inventory_manifest", load)
+    monkeypatch.setattr(workflow_mod, "_publish_inventory_snapshot", lambda reference, manifest: reference)
+    navigation = ToolOutcome(sequence=1, tool_use_id="navigate", tool_name=producer, success=True,
+                             invocation_context={"authentication": [{"operation_id": runtime.operation_id,
+                                 "task_uid": task.task_uid, "credential_id": "A", "target": "http://target.test",
+                                 "input": {"url": "http://target.test/profile"}}]}
+                             if producer == "runtime-browser" else None,
+                             correctable=False, input_summary='{"url":"http://target.test/profile"}',
+                             output_summary="artifact:artifacts/rendered.json",
+                             artifact_refs=("artifact:artifacts/rendered.json",))
+    publication = ToolOutcome(sequence=2, tool_use_id="publish", tool_name="recon_output_to_inventory_manifest",
+                              success=True, correctable=False,
+                              input_summary='{"source_artifact":"artifact:artifacts/rendered.json"}',
+                              output_summary="artifact:artifacts/inventory.json",
+                              artifact_refs=("artifact:artifacts/inventory.json",))
+    criterion = task.acceptance.criteria[0]
+    resolved = controller._resolve_controller_execution_evidence(plan, task, criterion, [navigation, publication])
+    assert resolved == {"interactive-discovery-execution": ["artifact:artifacts/inventory.json"]}
+    task = controller.state.patch_task(
+        task.task_uid, evidence_additions=["artifact:artifacts/inventory.json"],
+        recovery_context_updates={"execution_evidence_receipts": resolved},
+    )
+    controller.state.record_task_acceptance(task, {"status": "satisfied", "disposition": "observation",
+        "summary": "Assigned authenticated UI exercised; request inventory published",
+        "evidence_refs": ["artifact:artifacts/inventory.json"]})
+    controller.state.mark_task(task, "done")
+    batches = controller._task_creation_batches(plan, plan.phases[1], runtime.system_prompt)
+    assert any("profile-api" in batch.item_ids for batch in batches)
+
+
+def test_interactive_worker_cannot_promote_old_http_context_to_browser_identity(monkeypatch):
+    controller, _plan_value, task = _refresh_setup_controller(monkeypatch, ("first",))
+    task = replace(task, recovery_context={**task.recovery_context, "interactive_discovery": {
+        "url": "https://target.test/profile",
+    }})
+    target = "https://target.test"
+    credential = {"credential_id": "first", "credential_type": "username_password", "role": "member", "target": target}
+    flow = {"flow_id": "flow", "kind": "browser_form", "login_url": f"{target}/login", "request_format": ""}
+    setup = workflow_mod.AuthenticationSetupRequest(
+        task_uid=task.task_uid, workstream="authenticated_credential_coverage", targets=(target,),
+        allowed_origins=(target,), credentials=(credential,), authentication_flows=(flow,),
+    )
+    monkeypatch.setattr(workflow_mod, "reset_authentication_browser_session", AsyncMock())
+    monkeypatch.setattr(workflow_mod, "authentication_context_is_valid", lambda *_: True)
+    runner = Mock(return_value=SimpleNamespace(
+        reason="stalled", details={"tool_call_counts": {"checkout_credential": 1}},
+    ))
+    monkeypatch.setattr(controller, "_run_worker_agent", runner)
+    result = controller._run_authentication_credential_worker(task, setup, credential, (flow,), [])
+    assert result.browser_identity_verified is False
+    policy = runner.call_args.args[4]
+    assert policy.terminal_check() is None
+
+
+@pytest.mark.parametrize("receipted", [True, False])
+def test_controller_retains_interactive_limit_without_rewriting_contract(tmp_path, monkeypatch, receipted):
+    from modules.tools.memory import ExecutionRequirement
+
+    task = Task(
+        "interactive-limit", "Explore client", "Explore client", phase=1, status="active",
+        acceptance=_acceptance(),
+        recovery_context={"phase_task_contract": {"task_role": "mapping"}},
+    )
+    criterion = replace(task.acceptance.criteria[0], execution_requirements=(
+        ExecutionRequirement("navigate", "Navigate assigned subject", "https://target.test/ui"),
+    ))
+    task = replace(task, acceptance=replace(task.acceptance, criteria=(criterion,), manifest_hash=""))
+    if receipted:
+        task = replace(task, recovery_context={
+            **task.recovery_context, "execution_evidence_receipts": {"navigate": ["artifact:proof"]},
+        })
+    state = FakeState(_plan(), tasks=[task])
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(), budget=BudgetConfig(max_duration_minutes=60), state_store=state,
+    )
+    monkeypatch.setattr(workflow_mod, "_operation_output_root", lambda: str(tmp_path))
+    frozen = task.acceptance
+    controller._retain_interactive_limit(task)
+    updated = state.list_tasks()[0]
+    assert updated.acceptance == frozen
+    assert len(list((tmp_path / "artifacts").glob("interactive-limit-*.json"))) == 1
+    gaps = updated.recovery_context["execution_gaps"]
+    if receipted:
+        assert gaps == []
+    else:
+        assert gaps[0]["item_id"] == "https://target.test/ui"
+        assert gaps[0]["reason"] == "limit_exhausted"
+    controller._retain_interactive_limit(updated)
+    assert state.list_tasks()[0].recovery_context == updated.recovery_context
+
+
+def test_executor_cycle_delegates_adapter_policy():
+    from modules.agents.multi_agent_workflow import _prepare_executor_cycle
+
+    plain = _tool("read_artifact")
+    assert _prepare_executor_cycle([plain], "task") == ([plain], "task")
+    adapter = SimpleNamespace(_cyber_prepare_executor_cycle=lambda tools, prompt: ([plain], prompt + " bounded"))
+    assert _prepare_executor_cycle([plain, adapter], "task") == ([plain], "task bounded")
+
+
+@pytest.mark.parametrize("repair_required", [False, True])
+def test_resumed_publication_repair_reviews_existing_acceptance(worker_flow_case, monkeypatch, repair_required):
+    controller, task, *_ = worker_flow_case
+    task.recovery_context.update(inventory_resolution=True, publication_repair={"attempt": 1})
+    accepted = [SimpleNamespace(status="satisfied", evidence_refs=["artifact:published"])]
+    monkeypatch.setattr(controller.state, "list_task_acceptance_results", lambda _: accepted)
+    decision = SimpleNamespace(status="partial_failure" if repair_required else "done", reason="Reviewed",
+                               repair_kind="acceptance" if repair_required else None)
+    monkeypatch.setattr(controller, "_evaluate_task", lambda *a, **k: decision)
+    replacement = Mock()
+    queued = Mock()
+    monkeypatch.setattr(controller, "_create_publication_replacement_task", replacement)
+    monkeypatch.setattr(controller, "_queue_replacement_task", queued)
+    monkeypatch.setattr(controller, "_inventory_discovery_completion", lambda *a: None)
+    monkeypatch.setattr(controller, "_complete_request_contract_repair", lambda *a: None)
+    monkeypatch.setattr(controller, "_reconcile_completed_contract_prerequisite", lambda *a: None)
+    controller._run_task_in_trace(_plan(), _plan().phases[0], task)
+    assert replacement.call_count == int(repair_required)
+    assert queued.call_count == int(repair_required)
+    if not repair_required:
+        assert controller.state.list_tasks()[0].status == "done"
+
+
+@pytest.mark.parametrize("reference", ["artifact:artifacts/capture.har", "artifacts/capture.har"])
+def test_manifest_execution_links_normalize_source_paths(monkeypatch, reference):
+    monkeypatch.setattr(workflow_mod, "canonical_artifact_reference", lambda value: (
+        value if value.startswith("artifact:") else f"artifact:{value}"))
+    monkeypatch.setattr(MultiAgentWorkflowController, "_execution_artifact_is_current_operation",
+                        staticmethod(lambda value: value == "artifact:artifacts/capture.har"))
+    assert MultiAgentWorkflowController._manifest_artifact_references(
+        {"source_artifact": reference}
+    ) == {"artifact:artifacts/capture.har"}
+
+
+@pytest.mark.parametrize("accepted_repair", [False, True])
+def test_publication_successor_has_fresh_bindings(worker_flow_case, monkeypatch, accepted_repair):
+    controller, task, *_ = worker_flow_case
+    task.recovery_context.update(
+        inventory_resolution=True, accepted_publication={"artifact_ref": "artifact:old"},
+        execution_evidence_receipts={"old": ["artifact:old"]},
+    )
+    if accepted_repair:
+        task.recovery_context["publication_repair"] = {"attempt": 1}
+    monkeypatch.setattr("modules.operation_plugins.web.review_facts.discovery_reviews", lambda *a: [])
+    decision = SimpleNamespace(instructions="Correct the publication", reason="Missing binding")
+    results = [SimpleNamespace(evidence_refs=["artifact:old"])]
+    first = controller._create_publication_replacement_task(task, decision, results)
+    second = controller._create_publication_replacement_task(task, decision, results)
+    assert first.task_uid == second.task_uid
+    assert first.replacement_of == task.task_uid
+    assert "accepted_publication" not in first.recovery_context
+    assert "execution_evidence_receipts" not in first.recovery_context
+    assert first.auth_context == {}
+    assert first.acceptance == task.acceptance
+
+
+def test_prompt_review_catalog_and_checklist_context():
+    from modules.handlers.utils import get_tool_name
+
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(), budget=BudgetConfig(max_duration_minutes=60),
+        state_store=FakeState(_plan()), text_runner=lambda *args: "{}",
+    )
+    task = Task(task_uid="review", title="Review", objective="Inspect", phase=1, status="active")
+    spec = {"prompt": "Inspect the assigned target", "tools": []}
+    checks = {name: {"status": "pass", "issue": None} for name in (
+        "task_coverage", "scope", "execution_policy", "evidence", "capability_fit",
+    )}
+    checks["repairable"] = False
+    controller._task_prompt_checklist_validator(task, spec)(checks)
+    assert spec["_review_checklist"] == checks
+    checks["scope"]["status"] = "fail"
+    assert spec["_review_checklist"]["scope"]["status"] == "pass"
+    spec["_previous_review"] = {"checklist": spec["_review_checklist"], "draft": "Previous draft"}
+    prompt = controller._task_prompt_critic_prompt(_plan(), _plan().phases[0], task, spec)
+    assert "Previous draft" in prompt
+    assert "Browser navigation satisfies" in prompt
+    inventory = controller._task_tool_inventory(_plan(), task)
+    assert not {"browser_evaluate_js", "browser_get_cookies"} & {
+        get_tool_name(tool) for tool in inventory["optional_tools"]
+    }
+
+@pytest.mark.parametrize("complete", [True, False])
+def test_complete_provenance_ignores_clipped_display_reference(monkeypatch, complete):
+    monkeypatch.setattr(workflow_mod, "canonical_artifact_reference", lambda ref: ref)
+    monkeypatch.setattr(
+        MultiAgentWorkflowController, "_operation_local_artifact_refs_in_text", lambda text: [],
+    )
+    outcome = workflow_mod.ToolOutcome(
+        sequence=1, tool_use_id="capture", tool_name="browser_goto_url", success=True,
+        correctable=False, input_summary="", output_summary="artifact:/a",
+        artifact_refs=("artifact:artifacts/page.html",), artifact_refs_complete=complete,
+    )
+    refs = MultiAgentWorkflowController._artifact_refs_from_tool_outcomes([outcome])
+    assert "artifact:artifacts/page.html" in refs
+    assert ("artifact:/a" in refs) is (not complete)
+
+
+@pytest.mark.parametrize("status", ["failed", "unavailable"])
+def test_required_authentication_failure_survives_context_clearing(monkeypatch, status):
+    task = Task(task_uid="auth-stop", title="Explore", objective="Explore", phase=1, status="active",
+                auth_context={"mode": "authenticated", "credential_ids": ["identity"]})
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(), budget=BudgetConfig(max_duration_minutes=60),
+        state_store=FakeState(_plan(), tasks=[task]),
+    )
+    monkeypatch.setattr(controller, "_run_authentication_agent", lambda *args:
+                        workflow_mod.AuthenticationSetupResult(status, reason="worker_error"))
+    monkeypatch.setattr(controller, "_emit_task_done", lambda task: None)
+    assert controller._prepare_task_authentication(_plan(), task) is None
+    assert controller.state.tasks[0].status == "partial_failure"
+    assert controller.state.tasks[0].auth_context == {}

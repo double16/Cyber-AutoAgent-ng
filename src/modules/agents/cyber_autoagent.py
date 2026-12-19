@@ -1165,6 +1165,12 @@ def create_agent(
         trace_attributes["cyber.agent.run_id"] = str(callback_handler.agent_run_id)
 
     agent_hooks = list(runtime.hooks) if runtime.hooks else []
+    timing_budgets = set()
+    for candidate in tools or []:
+        timing_hook = getattr(candidate, "_interactive_timing_hook", None)
+        if timing_hook is not None and id(timing_hook.budget) not in timing_budgets:
+            agent_hooks.append(timing_hook)
+            timing_budgets.add(id(timing_hook.budget))
     failure_recovery_hook = None
     evaluator_artifact_read_limit_hook = None
     if agent_type in {

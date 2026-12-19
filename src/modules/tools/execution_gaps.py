@@ -23,11 +23,11 @@ def validate_execution_gaps(task, gaps: list[dict[str, str]]) -> list[dict[str, 
         if any(not isinstance(value, str) or not value.strip() for value in gap.values()):
             raise ValueError("Execution gap fields must be nonempty strings")
         requirement = requirements.get(gap["requirement_id"])
-        if requirement is None or gap["item_id"] not in requirement.item_ids:
+        if requirement is None or gap["item_id"] not in (requirement.item_ids or (requirement.subject_ref,)):
             raise ValueError("Execution gap must identify a frozen requirement and item")
         if gap["identity"] not in assigned_identities(task):
             raise ValueError("Execution gap identity is not assigned")
-        if gap["reason"] not in {"unsafe_to_execute", "identity_unavailable"}:
+        if gap["reason"] not in {"unsafe_to_execute", "identity_unavailable", "limit_exhausted"}:
             raise ValueError("Unknown execution gap reason")
         if gap not in result:
             result.append(dict(gap))
@@ -45,7 +45,7 @@ def withheld_execution_reason(task) -> str:
         (req.id, item, identity)
         for criterion in task.acceptance.criteria for req in criterion.execution_requirements
         if not receipts.get(req.id)
-        for item in req.item_ids for identity in assigned_identities(task)
+        for item in (req.item_ids or (req.subject_ref,)) for identity in assigned_identities(task)
     }
     covered = {(gap["requirement_id"], gap["item_id"], gap["identity"]) for gap in gaps}
     if not outstanding or not outstanding.issubset(covered):

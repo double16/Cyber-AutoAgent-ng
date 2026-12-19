@@ -94,3 +94,20 @@ def test_literal_shell_commands_bind_arguments_to_individual_commands(command, e
     from modules.tools.shell_provenance import literal_shell_commands
 
     assert literal_shell_commands(command) == expected
+
+
+@pytest.mark.parametrize("command, expected", [
+    ("katana -u https://site.test -o out.jsonl", True),
+    ("timeout 120 katana -u https://site.test", True),
+    ("cd /tmp && katana -u https://site.test", True),
+    ("katana -u https://site.test | tail -20", False),
+    ("katana -u https://site.test; echo done", False),
+    ("katana -u https://site.test || true", False),
+    ("echo $(katana -u https://site.test)", False),
+    ("cd relative && katana -u https://site.test", False),
+    ("", False),
+])
+def test_attributable_process_status(command, expected):
+    from modules.tools.shell_provenance import attributable_process_status
+
+    assert attributable_process_status(command) is expected

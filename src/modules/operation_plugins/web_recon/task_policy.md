@@ -113,8 +113,28 @@ Use one validated account per role and target, follow in-scope navigation and li
 inspect protected pages, lazy assets and their request declarations. Retain crawl seeds, limits,
 visited URLs, discovered paths and evidence of the selected authentication context being used.
 Choose an authentication-capable crawler, browser or runtime tool; no particular tool or adapter is required.
+Run crawlers separately from output inspection. Pipelines and successful trailing commands can mask
+a crawler failure and do not establish its process status. Prefer structured request/response output
+(Katana: `-jsonl`); preserve termination outcome and available request methods, status codes and
+capture references. Distinguish discovered URLs from executed requests. Successful authentication
+at the root URL does not establish authenticated execution of every discovered endpoint.
 Known-request replay and anonymous crawl evidence alone do not satisfy authenticated crawl coverage.
 If authenticated crawling is unavailable, retain the gap and leave its criterion incomplete.
+For evidence-backed login-dependent UI, publish inventory item attributes.interactive_discovery with
+required=true and current-operation artifact evidence_refs. Do not infer this requirement from a path name.
+The controller assigns separate authenticated interactive exploration for these declarations and concrete
+SPA routes found in bundle analysis. HTTP crawl success does not complete those UI assignments.
+For runtime MCP interactive tools, prepare authentication for the assigned URL and use
+invoke_authenticated_tool with bindings for the tool's URL and all authentication-bearing inputs.
+Direct MCP calls cannot satisfy interactive identity proof. Inspect runtime schemas/help to configure
+navigation and internal crawl limits; no tool-specific authentication adapter is required. Controller
+bounds cover invocation count, depth and elapsed time; tool-internal fan-out still needs bounded options.
+Identity dispatch and successful RPC execution establish availability only. The evaluator must inspect
+rendered-page, UI-state or browser-network evidence to establish interactive exploration; an HTTP
+response, echoed arguments or claimed success alone do not establish that semantic conclusion.
+For a separate interactive assignment, follow its frozen UI criterion; do not repeat an HTTP crawl
+merely to satisfy the supplemental discovery guidance. Publish newly discovered lazy-asset analysis
+and inventory so the controller can assign further uncovered UI and request surfaces.
 Publish discovered request usages and provenance in a supplemental inventory manifest for subsequent
 mapping and hypothesis work. Existing task snapshots remain frozen. Do not submit forms, execute write
 operations, or perform authorization comparisons during this discovery task.
@@ -130,3 +150,10 @@ An unavailable authentication adapter does not establish that a tool cannot auth
 Inspect its exact catalog entry or CLI help. Shell commands run through shell using private
 header/cookie files; invoke_authenticated_tool dispatches native/MCP tools only. Katana accepts
 header files with -H. specialized_recon_orchestrator accepts a prepared material_ref.
+
+
+Interactive discovery follows the frozen timing policy: fixed duration for older contracts, or
+base exploration time plus measured tool/model latency with a hard elapsed ceiling when declared.
+After controller exhaustion, stop exploration and publish retained evidence with incomplete coverage.
+For execution requirements without item_ids, the gap item_id is the exact frozen subject_ref.
+Controller limit gaps do not establish missing identity, denial, or absence of a surface.

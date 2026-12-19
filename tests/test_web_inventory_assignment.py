@@ -507,3 +507,50 @@ def test_reset_assignment_ids_preserve_multiple_archives_and_current_deduplicati
     )[0]
     assert second.task_uid == original.task_uid + ":reset:2"
     assert archive.status == "replanned"
+
+
+@pytest.mark.parametrize("change", [None, "method", "target", "value"])
+def test_equivalent_inventory_ids_preserve_request_identity(change):
+    from copy import deepcopy
+
+    from modules.operation_plugins.web.inventory_assignment import equivalent_inventory_ids
+
+    original = {"id": "old", "target_id": "target-1", "kind": "endpoint", "value": "https://site.test/a",
+                "attributes": {"request_usage": {"id": "usage-old", "method": "GET", "url": "/a"}}}
+    updated = deepcopy(original)
+    updated["id"] = "new"
+    updated["attributes"]["request_usage"]["id"] = "usage-new"
+    if change == "method":
+        updated["attributes"]["request_usage"]["method"] = "POST"
+    elif change == "target":
+        updated["target_id"] = "target-2"
+    elif change == "value":
+        updated["value"] = "https://site.test/b"
+    assert equivalent_inventory_ids({"items": [updated]}, {"items": [original]}) == {
+        "old": {"new"} if change is None else set(),
+    }
+
+
+@pytest.mark.parametrize("module,mode,supplemental,uncovered,expected", [
+    ("web", "snapshot_dependent", True, True, True),
+    ("web_recon", "snapshot_dependent", True, True, True),
+    ("web", "snapshot_dependent", True, False, False),
+    ("web", "snapshot_dependent", False, True, False),
+    ("web", "hypothesis_dependent", True, True, False),
+    ("network", "snapshot_dependent", True, True, False),
+])
+def test_supplemental_mapping_completion_gate(module, mode, supplemental, uncovered, expected):
+    from types import SimpleNamespace
+
+    from modules.agents.multi_agent_workflow import MultiAgentWorkflowController
+
+    controller = MultiAgentWorkflowController.__new__(MultiAgentWorkflowController)
+    controller.runtime = SimpleNamespace(system_prompt="instructions")
+    controller.state = SimpleNamespace(list_tasks=lambda **_: [SimpleNamespace(
+        status="done", recovery_context={"supplemental_inventory": {"role": "user"}} if supplemental else {},
+    )])
+    controller._phase_task_contract = lambda _: SimpleNamespace(module=module, mapping_workstreams=["mapping"])
+    controller._remove_tool_guide_from_prompt = lambda value: value
+    controller._task_creation_batches = lambda *args: [SimpleNamespace(item_ids={"new"} if uncovered else set())]
+    phase = SimpleNamespace(id=3, task_creation_mode=mode)
+    assert controller._supplemental_mapping_unassigned(SimpleNamespace(), phase) is expected

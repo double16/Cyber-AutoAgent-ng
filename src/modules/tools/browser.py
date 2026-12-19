@@ -68,6 +68,19 @@ class BrowserTabAmbiguity(RuntimeError):
     """An action opened several tabs without a unique next working page."""
 
 
+_BROWSER_IDENTITY_GENERATION = 0
+
+
+def browser_identity_generation() -> int:
+    """Return an opaque generation invalidated when browser authentication can be lost."""
+    return _BROWSER_IDENTITY_GENERATION
+
+
+def _invalidate_browser_identity() -> None:
+    global _BROWSER_IDENTITY_GENERATION
+    _BROWSER_IDENTITY_GENERATION += 1
+
+
 def latest_browser_interaction_receipts() -> list[dict[str, Any]]:
     """Return secret-free response receipts from the most recent browser action."""
 
@@ -854,11 +867,14 @@ class BrowserService(EventEmitter):
 
     def _mark_crashed(self, *_):
         """Invalidate the renderer without replaying an interrupted action."""
+        _invalidate_browser_identity()
         self._crashed = True
         logger.error("Browser renderer crashed; explicit navigation is required for recovery")
 
     async def reset(self, *, strict: bool = False):
         """Reset the Stagehand session if the browser context becomes invalid."""
+
+        _invalidate_browser_identity()
 
         async def _inner_close():
             if self._initialized:
@@ -1454,6 +1470,7 @@ async def get_browser():
 async def reset_authentication_browser_session() -> None:
     """Clear authentication state without destroying the shared browser service."""
 
+    _invalidate_browser_identity()
     set_browser_interaction_receipts([])
     async with get_browser() as browser:
         async def _reset() -> None:
@@ -1638,6 +1655,8 @@ async def browser_goto_url(url: str):
         reset_notice: str | None = None
 
         async def _http_fallback(reason: str) -> str:
+            _invalidate_browser_identity()
+
             async def _impl() -> str:
                 parsed = urlparse(url)
                 origin = (
@@ -2304,3 +2323,17 @@ async def browser_observe_page(instruction: str | None = None) -> list[str]:
         retval = await browser.run_in_browser_loop(_impl)
         logger.info("browser_observe_page: %s", retval)
         return retval
+
+
+
+async def interactive_navigation_state() -> dict:
+    """Return structured navigation metadata without model inference."""
+    async with get_browser() as browser:
+        async def snapshot():
+            return {
+                "url": str(browser.page.url),
+                "links": await browser.page.evaluate(
+                    "() => Array.from(document.querySelectorAll('a[href]'), a => a.href)"
+                ),
+            }
+        return await browser.run_in_browser_loop(snapshot)

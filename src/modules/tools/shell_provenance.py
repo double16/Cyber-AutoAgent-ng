@@ -26,6 +26,25 @@ _OUTPUT_OPTIONS = frozenset({"-o", "--output", "--output-file"})
 _WRAPPER_COMMANDS = frozenset({"command", "env", "exec", "nice", "stdbuf", "sudo", "timeout"})
 
 
+def attributable_process_status(source: str) -> bool:
+    """Whether shell success establishes success of its single executed payload."""
+    tree = _PARSER.parse(source.encode())
+    if tree.root_node.has_error:
+        return False
+    nodes = tuple(_walk(tree.root_node))
+    if any(node.type in {"pipeline", "command_substitution", "subshell", "if_statement",
+                         "while_statement", "for_statement", "function_definition"} for node in nodes):
+        return False
+    commands = literal_shell_commands(source)
+    if len(commands) == 1:
+        return True
+    prefix, separator, remainder = source.partition("&&")
+    leading = literal_shell_commands(prefix)
+    return bool(separator and len(commands) == 2 and len(leading) == 1
+                and len(leading[0]) == 2 and leading[0][0] == "cd"
+                and Path(leading[0][1]).is_absolute() and attributable_process_status(remainder))
+
+
 def shell_execution_provenance(command: str, initial_directory: str = "") -> ShellExecutionProvenance:
     """Parse a command without executing it and collect literal command/output values.
 

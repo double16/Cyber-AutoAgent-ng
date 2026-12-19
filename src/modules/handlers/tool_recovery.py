@@ -23,7 +23,7 @@ from strands.hooks import (
     HookRegistry,
 )
 
-from modules.tools.artifact_references import extract_artifact_references
+from modules.tools.artifact_references import extract_absolute_artifact_paths, extract_artifact_references
 from modules.tools.shell_provenance import shell_execution_provenance
 from modules.utils.redaction import redact
 
@@ -168,7 +168,16 @@ def _result_success(result: Any, exception: Exception | None = None) -> bool:
 def _artifact_references(*values: Any) -> tuple[str, ...]:
     """Capture canonical artifact references from tool results before summaries are bounded."""
 
-    return tuple(extract_artifact_references(*values)[:16])
+    references = extract_artifact_references(*values)
+    # Preserve path candidates before display text is truncated. Authorization and
+    # current-operation ownership remain the controller's responsibility.
+    for value in values:
+        text = value if isinstance(value, str) else json.dumps(value, default=str)
+        for path in extract_absolute_artifact_paths(text):
+            reference = f"artifact:{path}"
+            if reference not in references:
+                references.append(reference)
+    return tuple(references)
 
 
 def _shell_executable(tool_input: dict[str, Any]) -> str:
@@ -419,6 +428,8 @@ class ToolOutcome:
     output_fingerprint: str = ""
     raw_output_summary: str = ""
     artifact_refs: tuple[str, ...] = ()
+    input_artifact_refs: tuple[str, ...] = ()
+    artifact_refs_complete: bool = False
     structured_input: dict[str, Any] | None = None
     execution_receipts: tuple[ExecutionReceipt, ...] = ()
     inspected_source_ranges: tuple[dict[str, Any], ...] = ()
@@ -463,6 +474,7 @@ class ToolOutcomeJournal:
         else:
             input_summary = str(internal_input)
         artifact_refs = _artifact_references(output, raw_output)
+        input_artifact_refs = _artifact_references(internal_input)
         # Preserve controller correlation fields before display summaries are truncated.
         artifact_digest = None
         try:
@@ -500,6 +512,8 @@ class ToolOutcomeJournal:
             output_fingerprint=_value_fingerprint(output),
             raw_output_summary=_bounded_text(raw_output if raw_output is not None else output),
             artifact_refs=artifact_refs,
+            input_artifact_refs=input_artifact_refs,
+            artifact_refs_complete=True,
             artifact_digest=artifact_digest,
             invocation_context=copy.deepcopy(invocation_context),
             structured_input=(

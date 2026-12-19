@@ -7370,3 +7370,18 @@ def test_reset_interrupted_tasks_rejects_unwritable_operation(tmp_path, monkeypa
     with pytest.raises(ValueError, match="read only"):
         store.reset_interrupted_tasks("resume")
     assert store.get_tasks("resume")[0].status == "active"
+
+
+@pytest.mark.parametrize("ceiling,valid", [(1, False), (2, True), (10, True)])
+def test_discovery_procedure_elapsed_ceiling_must_cover_base(ceiling, valid):
+    from modules.tools.memory import DiscoveryProcedure
+
+    values = dict(
+        methods=("browser",), limits={"max_duration_minutes": 2, "max_elapsed_duration_minutes": ceiling},
+        stop_condition="first_limit_reached", gap_policy="record_unassessed", output_kind="inventory_manifest",
+    )
+    if valid:
+        assert DiscoveryProcedure(**values).limits["max_elapsed_duration_minutes"] == ceiling
+    else:
+        with pytest.raises(ValueError, match="at least the base"):
+            DiscoveryProcedure(**values)

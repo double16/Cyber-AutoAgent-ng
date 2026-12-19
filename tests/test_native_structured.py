@@ -500,3 +500,13 @@ def test_native_attempt_accounting_is_exact(outcomes):
                      "totalTokens": 30 * reported, "cacheReadInputTokens": 10 * reported,
                      "cacheWriteInputTokens": 2 * reported}
     assert agent.event_loop_metrics.accumulated_metrics["latencyMs"] == 7 * reported
+
+
+@pytest.mark.parametrize("is_prompt_review", [True, False])
+def test_retained_review_uses_role_specific_finalization(is_prompt_review):
+    error = ValueError("invalid output")
+    error.native_finalization_messages = []
+    original = "review_checks[5]{check,question}:" if is_prompt_review else "Review evidence"
+    result = retained_finalization_prompt(original, error, prompt_review=is_prompt_review)
+    assert ("Prompt review finalization" in result) is is_prompt_review
+    assert ("Investigation is closed" in result) is not is_prompt_review

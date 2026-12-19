@@ -235,12 +235,21 @@ def invoke_structured(
         agent.tool_registry = registry
 
 
-def retained_finalization_prompt(original_prompt: str, error: BaseException) -> str | None:
+def retained_finalization_prompt(
+    original_prompt: str, error: BaseException, *, prompt_review: bool = False,
+) -> str | None:
     """Render exact retained investigation for an existing caller-owned correction cycle."""
     messages = getattr(error, "native_finalization_messages", None)
     if messages is None:
         return None
-    sections = [original_prompt, FINALIZATION_GUIDANCE, "\n## Retained structured investigation"]
+    guidance = (
+        "\n## Prompt review finalization\nReturn the complete five-check checklist JSON. "
+        "Use the supplied draft, authoritative requirements and valid correction feedback. "
+        "Do not repeat settled reasoning or produce a replacement draft."
+        if prompt_review else FINALIZATION_GUIDANCE
+    )
+    heading = "\n## Retained structured context" if prompt_review else "\n## Retained structured investigation"
+    sections = [original_prompt, guidance, heading]
     deferred_context = getattr(error, "native_finalization_context", "")
     if deferred_context:
         sections.append("\n## Retained finalization context\n" + deferred_context)

@@ -89,6 +89,22 @@ def subject_key(item: dict, items: dict) -> str:
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
 
+
+def equivalent_inventory_ids(current: dict, previous: dict) -> dict[str, set[str]]:
+    """Match unchanged declarations across snapshots without changing frozen records."""
+    def key(item):
+        attributes = item.get("attributes", {})
+        usage = dict(attributes.get("request_usage") or {})
+        usage.pop("id", None)
+        # Exact declarations only: evidence availability cannot establish semantic equivalence.
+        return json.dumps([item.get("target_id"), item.get("kind"), item.get("value"), usage,
+                           attributes.get("http_subject_kind"), attributes.get("interaction")], sort_keys=True)
+
+    by_key = {}
+    for item in current["items"]:
+        by_key.setdefault(key(item), set()).add(item["id"])
+    return {item["id"]: by_key.get(key(item), set()) for item in previous["items"]}
+
 def discovery_subject_state(key: str, tasks: list, phase: int) -> str:
     """Classify assignment and completion from controller-owned discovery task state."""
     related = [task for task in current_workflow_tasks(tasks) if task.phase == phase

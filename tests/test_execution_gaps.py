@@ -71,3 +71,17 @@ def test_unavailable_role_is_not_anonymous_coverage():
         validate_execution_gaps(task, [gap])
     gap.update(identity="role:user", reason="identity_unavailable")
     assert validate_execution_gaps(task, [gap]) == [gap]
+
+
+@pytest.mark.parametrize("subject", ["https://site.test/ui", "tcp://site.test:443", "/workspace/source"])
+def test_subject_only_limit_gap(subject):
+    task, gap = task_and_gap()
+    requirement = task.acceptance.criteria[0].execution_requirements[0]
+    requirement.item_ids = []
+    requirement.subject_ref = subject
+    gap.update(item_id=subject, reason="limit_exhausted")
+    task.recovery_context["execution_gaps"] = validate_execution_gaps(task, [gap])
+    assert subject in withheld_execution_reason(task)
+    gap["item_id"] = "invented"
+    with pytest.raises(ValueError, match="frozen requirement"):
+        validate_execution_gaps(task, [gap])

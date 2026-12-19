@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import argparse
+import asyncio
 import json
 import os
 import re
@@ -4579,3 +4580,24 @@ def test_phoenix_proxy_bypass_strips_collector_path(monkeypatch):
     assert "collector.example" in hosts
     assert "collector.example:6006" in hosts
     assert "/v1/traces" not in ",".join(hosts)
+
+
+@pytest.mark.parametrize("existing_reason", [None, "user_abort", "error"])
+def test_cli_cancellation_preserves_reason_and_finalizes(monkeypatch, tmp_path, existing_reason):
+    callback = CliCallback()
+    callback.termination_reason = existing_reason
+    config = _patch_cli_common(monkeypatch, tmp_path, CallableCliAgent(), callback)
+    config.workflow.run.side_effect = asyncio.CancelledError()
+    monkeypatch.setattr(cyberautoagent.sys, "argv", [
+        "cyberautoagent", "--target", "example.com", "--objective", "test",
+        "--max-duration", "60", "--provider", "ollama",
+    ])
+    with pytest.raises(asyncio.CancelledError):
+        cyberautoagent.main()
+    if existing_reason:
+        callback.emit_termination.assert_not_called()
+    else:
+        callback.emit_termination.assert_called_once_with(
+            "cancelled", "Operation execution was cancelled; the cancellation source is unknown.",
+        )
+    callback.ensure_report_generated.assert_called_once()

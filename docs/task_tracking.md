@@ -875,6 +875,21 @@ Authenticated discovery can invoke Katana through `authenticated_mapping_tool` w
 and pass its `material_ref` to `specialized_recon_orchestrator`. Authenticated calls bypass anonymous
 recon caching and use scoped Katana crawling. Query-based authentication remains unsupported by this
 crawler and must use another authentication-capable runtime tool.
+
+Feroxbuster and Gospider are also built-in `authenticated_mapping_tool` adapters. Both accept
+`depth`, `duration`, `output_file`, and `seed`; Feroxbuster additionally requires `wordlist`, a local
+file path. For example, invoke `authenticated_mapping_tool` with `tool_name="feroxbuster"`,
+`url="https://app.example/"`, the selected `credential_id`, and
+`inputs={"wordlist": "/usr/share/wordlists/common.txt", "depth": 2, "duration": 60}`.
+Use `tool_name="gospider"` with `inputs={"depth": 2, "duration": 60}` for linked navigation.
+These adapters reject `max_items` because their CLIs do not provide an equivalent item limit.
+They require origin-wide credentials: path-scoped credentials remain a coverage gap. Private raw
+request files carry authentication; a local origin gate prevents cross-origin requests and redirects,
+including HTTPS CONNECT tunnels. The gate requires permission to listen on loopback. Configured
+HTTP/HTTPS proxies are forwarded through the gate; authenticated or non-HTTP upstream proxies are
+currently unsupported and leave a coverage gap. Neither adapter supports query-based authentication.
+Output formats are `feroxbuster` and `gospider_text`, respectively, for inventory conversion.
+
 The authenticated orchestrator uses Katana without anonymous fallback or cached anonymous results.
 Its result retains `recon_result_v1`; the original JSONL is stored beside the requested result file
 with a `.katana.jsonl` suffix so inventory provenance is not overwritten by result serialization.
@@ -905,3 +920,75 @@ On controller session startup, active tasks in the resumed operation return to p
 transaction before task selection or authentication setup. Task contracts, evidence, acceptance
 records, and recovery state remain intact. The controller emits `interrupted_tasks_reset` with
 task IDs and phase IDs, and rejects activation while a different task remains active.
+
+Authenticated discovery commands must expose the crawler process outcome. A shell pipeline or trailing
+successful command can hide failure, so these commands do not establish authenticated crawl receipts.
+Run the crawler separately and inspect its durable output afterward. Structured request/response
+output is preferred (for Katana, `-jsonl`); distinguish discovered URLs from executed requests and
+retain available methods, response status, capture references, limits, and termination outcome.
+
+Before a web mapping phase completes, the controller checks completed supplemental publications for
+unassigned inventory subjects and invokes task creation for uncovered groups. If task creation cannot
+cover those groups, the phase remains partially failed. Assignment checks can recognize unchanged
+request declarations in earlier frozen snapshots; they do not rewrite those snapshots or task records.
+
+Concrete SPA routes in published client-bundle analysis create separate interactive exploration tasks
+in the same mapping phase. Validated inventory items can also declare login-dependent UI through
+`attributes.interactive_discovery = {"required": true, "evidence_refs": ["artifact:..."]}`.
+Assignments deduplicate by target, role and URL, preserving completed HTTP crawl tasks. Interactive
+attempts request depth 2, at most 500 surfaces and two minutes; missing identity or unexercised
+coverage remains incomplete. The built-in browser path establishes a fresh verified login for the
+assigned username/password identity; an HTTP-only context cannot satisfy its execution requirement.
+
+The controller bounds built-in browser exploration before tool dispatch. Navigation and action attempts
+share one surface counter; new navigations advance depth from the current surface, while returning to a
+known surface restores its recorded depth. Opaque actions conservatively advance depth. The exploration
+clock starts at the first admitted browser call. Fixed-duration contracts include subsequent thinking
+and tool execution. New contracts credit measured tool/model waits against the base allowance while
+enforcing their hard elapsed ceiling; in-flight tools are cancelled at that ceiling.
+These are task discovery limits, not reporting/evaluation budget
+reserves. Artifact readers, inventory publication and acceptance remain available after the limit.
+Limit and identity rejections return typed Strands error results, so the next model call can
+process the coverage gap and continue publishing evidence without terminating the operation.
+Duration-limit results describe the frozen timing policy and instruct the agent to stop exploration,
+read existing evidence, and publish verified discoveries with remaining coverage marked incomplete.
+The limit does not establish that a surface is absent, inaccessible, or unsupported.
+
+Runtime MCP interactive tools use `prepare_mapping_authentication` and `invoke_authenticated_tool`
+with the actual tool schema's URL and authentication bindings. Direct MCP dispatch is rejected in an
+interactive discovery task. The wrapper charges the invocation before forwarding it and bounds its
+elapsed execution; configure tool-internal crawl fan-out through that tool's runtime options. The
+controller correlates the resulting native tool outcome with task-owned material dispatch and durable
+publications. This establishes execution availability, not a semantic UI conclusion: the evaluator
+must inspect rendered-page, UI-state or browser-network evidence. No provider-specific adapter is
+required. Built-in browser tools establish or refresh their session identity immediately before use;
+HTTP context readiness alone does not establish that browser-session proof.
+
+Subject-only mapping execution requirements use their exact frozen subject reference as the
+execution-gap item identifier. Inventory requirements retain their frozen item identifiers.
+Use reason `limit_exhausted` for a controller limit, rather than claiming unavailable identity.
+
+
+New interactive tasks freeze max_duration_minutes=2 and max_elapsed_duration_minutes=10.
+The latter opts into latency credit: elapsed time minus the union of measured executor model
+and tool waits consumes the base allowance. The elapsed ceiling always applies, including to
+in-flight tools. Authentication setup precedes the initial clock. Contracts without an elapsed
+ceiling retain fixed timing. Actor repair cycles share timing state and become publication-only
+after exhaustion; retained controller limit artifacts document incomplete execution.
+Native browser navigation depth uses structured current URLs and observed links; sibling routes
+do not accumulate depth merely because they are visited sequentially. Unknown destinations remain
+conservatively bounded. Trace attributes under interactive record timing and exhaustion.
+
+### Accepted publication repair on continuation
+
+A resumed inventory-resolution task with existing acceptance is reviewed before an executor runs,
+including when the task is itself a publication repair. Accepted artifacts remain immutable. If the
+review requires a changed publication, the controller queues an idempotent successor with a fresh
+acceptance ledger and explicit replacement lineage. Parent evidence remains context; parent acceptance
+bindings and execution receipts do not become the successor's proof.
+
+The outcome journal retains absolute output-path candidates before truncating display text. The
+controller normalizes those paths, checks current-operation ownership, and requires subject-bound
+execution plus a validated linked inventory output. A readable artifact or successful page load alone
+cannot establish complete coverage. Cancellation without an already recorded reason is reported as
+`cancelled`; its source remains unknown, and cancellation still propagates after final cleanup.

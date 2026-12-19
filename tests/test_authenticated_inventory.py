@@ -178,3 +178,190 @@ def test_supplemental_target_resolution_rejects_unassigned_target():
     with pytest.raises(ValueError, match="unresolved or ambiguous"):
         _tasks(source(), ({"credential_id": "A", "target": "https://target.test"},), ("A",), [], "web",
                (SimpleNamespace(target_id="target-2", value="https://target.test"),))
+
+
+@pytest.mark.parametrize("module", ("web", "web_recon"))
+def test_discovery_task_instructions_require_attributable_rich_crawl_evidence(module):
+    task = supplemental_mapping_tasks(
+        source(), ({"credential_id": "A", "target": "https://target.test", "role": "user"},),
+        ("A",), [], module,
+    )[0]
+    assert "standalone commands" in task.objective
+    assert "-jsonl" in task.objective
+    assert "discovered URLs from requests actually executed" in task.objective
+    assert "inspect output in a separate tool call" in task.objective
+
+
+@pytest.mark.parametrize("module", ["web", "web_recon"])
+def test_interactive_discovery_is_separate_and_idempotent(module):
+    from modules.operation_plugins.web.authenticated_inventory import interactive_mapping_tasks
+
+    crawl = supplemental_mapping_tasks(
+        source(), ({"credential_id": "A", "target": "https://target.test", "role": "user"},),
+        ("A",), [], module,
+    )[0]
+    extraction = {"schema_version": "client_bundle_inventory_v2", "spa_routes": ["/account", "/account", "/x/:id"]}
+    tasks = interactive_mapping_tasks(crawl, extraction, "artifact:artifacts/extraction.json", [])
+    assert len(tasks) == 1
+    task = tasks[0]
+    assert task.phase == crawl.phase
+    assert task.auth_context == crawl.auth_context
+    assert task.acceptance.criteria[0].execution_requirements[0].subject_ref == "https://target.test/account"
+    assert task.acceptance.basis.procedure.limits == {
+        "max_depth": 2, "max_items": 500, "max_duration_minutes": 2, "max_elapsed_duration_minutes": 10,
+    }
+    assert interactive_mapping_tasks(crawl, extraction, "artifact:artifacts/extraction.json", tasks) == []
+    assert interactive_mapping_tasks(task, extraction, "artifact:artifacts/extraction.json", tasks) == []
+    assert not interactive_mapping_tasks(
+        crawl, {"spa_routes": ["/account"]}, "artifact:artifacts/extraction.json", [],
+    )
+
+
+@pytest.mark.parametrize("established,tool,expected", [
+    (True, "browser_goto_url", True), (False, "browser_goto_url", False),
+    (True, "authenticated_http_request", False), (True, "shell", False),
+])
+def test_interactive_execution_requires_browser_identity_and_navigation(established, tool, expected):
+    from modules.agents.multi_agent_workflow import AuthenticationSetupResult, MultiAgentWorkflowController
+    from modules.handlers.tool_recovery import ToolOutcomeJournal
+
+    controller = MultiAgentWorkflowController.__new__(MultiAgentWorkflowController)
+    controller.runtime = SimpleNamespace(config=SimpleNamespace(module="web"))
+    from modules.tools.browser import browser_identity_generation
+
+    controller._authentication_setup_results = {
+        "ui": AuthenticationSetupResult("established" if established else "reused", ("A",),
+                                        browser_identity_generation=browser_identity_generation()),
+    }
+    task = SimpleNamespace(task_uid="ui", auth_context={"credential_ids": ["A"]},
+                           recovery_context={"interactive_discovery": {"url": "https://site.test/a"}})
+    journal = ToolOutcomeJournal()
+    outcome = journal.append(tool_use_id="visit", tool_name=tool, success=True, correctable=False,
+                             tool_input={"url": "https://site.test/a"}, output="page")
+    result = controller._usage_execution_candidates(task, [(outcome, frozenset({"request"}))])
+    assert bool(result) is expected
+
+
+def test_controller_reconciles_published_spa_evidence_without_rewriting_crawl(tmp_path, monkeypatch):
+    import json
+
+    from modules.agents.multi_agent_workflow import MultiAgentWorkflowController
+
+    crawl = supplemental_mapping_tasks(
+        source(), ({"credential_id": "A", "target": "https://target.test", "role": "user"},),
+        ("A",), [], "web",
+    )[0]
+    extraction = tmp_path / "extraction.json"
+    extraction.write_text(json.dumps({"schema_version": "client_bundle_inventory_v2", "spa_routes": ["/profile"]}))
+    crawl = replace(crawl, status="done", evidence=["artifact:artifacts/extraction.json"])
+    tasks = [crawl]
+    controller = MultiAgentWorkflowController.__new__(MultiAgentWorkflowController)
+    controller.state = SimpleNamespace(list_tasks=lambda **_: list(tasks), store_task=tasks.append)
+    controller._phase_task_contract = lambda _: SimpleNamespace(module="web", mapping_workstreams=["mapping"])
+    monkeypatch.setattr("modules.tools.artifact.resolve_operation_artifact_path", lambda _: str(extraction))
+    phase = SimpleNamespace(id=3)
+    controller._reconcile_interactive_discovery(SimpleNamespace(), phase)
+    assert len(tasks) == 2
+    assert tasks[0] is crawl and crawl.status == "done"
+    assert tasks[1].recovery_context["interactive_discovery"]["url"] == "https://target.test/profile"
+    controller._reconcile_interactive_discovery(SimpleNamespace(), phase)
+    assert len(tasks) == 2
+
+
+def test_login_dependent_ui_requires_structured_evidence():
+    from modules.operation_plugins.web.authenticated_inventory import interactive_mapping_tasks
+
+    crawl = supplemental_mapping_tasks(
+        source(), ({"credential_id": "A", "target": "https://target.test", "role": "user"},),
+        ("A",), [], "web",
+    )[0]
+    declaration = {"required": True, "evidence_refs": ["artifact:artifacts/page.html"]}
+    manifest = {"schema_version": 1, "items": [{
+        "id": "profile", "target_id": "target-1", "kind": "endpoint", "value": "https://target.test/profile",
+        "attributes": {"interactive_discovery": declaration},
+    }]}
+    assert len(interactive_mapping_tasks(crawl, manifest, "artifact:artifacts/inventory.json", [])) == 1
+    declaration["evidence_refs"] = []
+    assert interactive_mapping_tasks(crawl, manifest, "artifact:artifacts/inventory.json", []) == []
+
+
+def test_browser_reset_invalidates_interactive_identity():
+    from modules.agents.multi_agent_workflow import AuthenticationSetupResult, MultiAgentWorkflowController
+    from modules.tools import browser
+
+    controller = MultiAgentWorkflowController.__new__(MultiAgentWorkflowController)
+    controller.runtime = SimpleNamespace(config=SimpleNamespace(module="web"))
+    controller._authentication_setup_results = {"ui": AuthenticationSetupResult(
+        "established", ("A",), browser_identity_generation=browser.browser_identity_generation(),
+    )}
+    browser._invalidate_browser_identity()
+    task = SimpleNamespace(task_uid="ui", auth_context={"credential_ids": ["A"]},
+                           recovery_context={"interactive_discovery": {"url": "https://site.test/a"}})
+    outcome = SimpleNamespace(tool_name="browser_goto_url")
+    assert controller._usage_execution_candidates(task, [(outcome, frozenset({"request"}))]) == []
+
+
+@pytest.mark.parametrize("routes,expected", [
+    (["/profile", None, 1], 1), (["//elsewhere.test/profile"], 0),
+    (["/profile/:id", "/profile/{id}", "/profile?x=1"], 0), (None, 0),
+])
+def test_interactive_route_selection_is_concrete_and_scoped(routes, expected):
+    from modules.operation_plugins.web.authenticated_inventory import interactive_mapping_tasks
+
+    crawl = supplemental_mapping_tasks(
+        source(), ({"credential_id": "A", "target": "https://target.test", "role": "user"},),
+        ("A",), [], "web",
+    )[0]
+    extraction = {"schema_version": "client_bundle_inventory_v2", "spa_routes": routes}
+    assert len(interactive_mapping_tasks(crawl, extraction, "artifact:artifacts/extraction.json", [])) == expected
+
+
+@pytest.mark.parametrize("credential,expected", [("A", True), ("other", False)])
+@pytest.mark.parametrize("capabilities", [frozenset(), frozenset({"request"})])
+def test_runtime_ui_proof_requires_actual_task_owned_material_dispatch(credential, expected, capabilities):
+    from modules.agents.multi_agent_workflow import MultiAgentWorkflowController
+    from modules.handlers.tool_recovery import ToolOutcomeJournal
+
+    controller = MultiAgentWorkflowController.__new__(MultiAgentWorkflowController)
+    controller.runtime = SimpleNamespace(config=SimpleNamespace(module="web"), operation_id="OP")
+    controller._authentication_setup_results = {}
+    task = SimpleNamespace(task_uid="ui", auth_context={"credential_ids": ["A"]},
+                           recovery_context={"interactive_discovery": {"url": "https://site.test/profile"}})
+    journal = ToolOutcomeJournal()
+    outcome = journal.append(tool_use_id="remote", tool_name="runtime-renderer", success=True, correctable=False,
+        tool_input={"url": "https://site.test/profile"}, output={"artifact_ref": "artifact:artifacts/rendered.json"},
+        invocation_context={"authentication": [{"operation_id": "OP", "task_uid": "ui",
+            "credential_id": credential, "target": "https://site.test",
+            "input": {"url": "https://site.test/profile"}}]})
+    result = controller._usage_execution_candidates(task, [(outcome, capabilities)])
+    assert bool(result) is expected
+    if result:
+        assert result[0][1] == frozenset({"request"})
+
+
+@pytest.mark.parametrize("module", ["web", "web_recon"])
+def test_interactive_producer_contract_accepts_subject_limit_gap(module):
+    from modules.operation_plugins.web.authenticated_inventory import interactive_mapping_tasks
+    from modules.tools.execution_gaps import validate_execution_gaps, withheld_execution_reason
+
+    crawl = supplemental_mapping_tasks(
+        source(), ({"credential_id": "A", "target": "https://target.test", "role": "user"},),
+        ("A",), [], module,
+    )[0]
+    task = interactive_mapping_tasks(
+        crawl, {"schema_version": "client_bundle_inventory_v2", "spa_routes": ["/account"]},
+        "artifact:artifacts/extraction.json", [],
+    )[0]
+    requirement = task.acceptance.criteria[0].execution_requirements[0]
+    gap = {
+        "requirement_id": requirement.id, "item_id": requirement.subject_ref,
+        "identity": "A", "reason": "limit_exhausted",
+        "explanation": "Controller elapsed ceiling reached.",
+        "evidence_ref": "artifact:artifacts/limit.json",
+    }
+    assert validate_execution_gaps(task, [gap]) == [gap]
+    task.recovery_context["execution_gaps"] = [gap]
+    assert "limit_exhausted" in withheld_execution_reason(task)
+    gap["item_id"] = "invented"
+    with pytest.raises(ValueError, match="frozen requirement"):
+        validate_execution_gaps(task, [gap])

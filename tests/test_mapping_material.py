@@ -447,6 +447,7 @@ def test_multiple_paths_retain_independent_handoffs_until_refresh(context):
 @pytest.mark.parametrize("command", [
     "katana -u https://target.test/account -H {headers}",
     "cd /tmp && timeout 30 katana -u https://target.test/account -H {headers} -o crawl.jsonl | tail -5",
+    "cd /tmp && timeout 30 katana -u https://target.test/account -H {headers} -o crawl.jsonl",
     "cd /tmp && katana -u https://target.test/account --headers={headers} | tail -5",
     "runtime-crawler --url https://target.test/account --request @{request_json}",
 ])
@@ -456,6 +457,9 @@ def test_controller_captures_prepared_material_dispatch(context, command):
     context[1].params.clear()
     prepared = prepare()
     proof = prepared_invocation_context("shell", {"command": command.format(**prepared["files"])})
+    if "|" in command:
+        assert proof["authentication"] == []
+        return
     (identity,) = proof["authentication"]
     assert identity["credential_id"] == "credential-A"
     assert identity["task_uid"] == "task-A"

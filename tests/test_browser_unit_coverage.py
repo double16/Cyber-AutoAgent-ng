@@ -1703,3 +1703,26 @@ def test_runtime_action_contract_explains_uncertain_recovery_and_tab_policy():
     schema = spec["inputSchema"]["json"]
     assert schema["properties"]["action"]["type"] == "string"
     assert schema["properties"]["wait_for_page_change"]["type"] == "boolean"
+
+
+@pytest.mark.asyncio
+async def test_interactive_navigation_snapshot_uses_structured_page_state(monkeypatch):
+    class Browser:
+        page = SimpleNamespace(url="https://target.test/ui", evaluate=AsyncMock(return_value=[
+            "https://target.test/account",
+        ]))
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return False
+
+        async def run_in_browser_loop(self, callback):
+            return await callback()
+
+    browser = Browser()
+    monkeypatch.setattr(mod, "get_browser", lambda: browser)
+    assert await mod.interactive_navigation_state() == {
+        "url": "https://target.test/ui", "links": ["https://target.test/account"],
+    }

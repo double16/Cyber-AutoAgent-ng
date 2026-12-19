@@ -108,13 +108,14 @@ def test_authenticated_orchestrator_bypasses_cache(monkeypatch, tmp_path):
 
 
 @pytest.mark.network
-def test_live_katana_discovers_protected_navigation_without_leaking_auth(monkeypatch):
+@pytest.mark.parametrize("tool_name", ["katana", "feroxbuster", "gospider"])
+def test_live_crawler_discovers_protected_navigation_without_leaking_auth(monkeypatch, tmp_path, tool_name):
     import shutil
     import threading
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-    if not shutil.which("katana"):
-        pytest.skip("Katana is not installed")
+    if not shutil.which(tool_name):
+        pytest.skip(f"{tool_name} is not installed")
     visited = []
     external = []
 
@@ -142,12 +143,18 @@ def test_live_katana_discovers_protected_navigation_without_leaking_auth(monkeyp
                 self.send_header("Location", external_url)
                 self.end_headers()
                 return
+            if self.path not in {"/", "/profile"}:
+                self.send_response(404)
+                self.end_headers()
+                return
             self.send_response(200)
             self.send_header("Content-Type", "text/html")
             self.end_headers()
             if self.path == "/":
                 self.wfile.write(f'<a href="/profile">Profile</a><a href="/redirect">Redirect</a>'
                                  f'<a href="{external_url}">External</a>'.encode())
+            else:
+                self.wfile.write(b"<html><body>Authenticated profile</body></html>")
 
         def log_message(self, *args):
             pass
@@ -159,9 +166,16 @@ def test_live_katana_discovers_protected_navigation_without_leaking_auth(monkeyp
         thread.start()
     monkeypatch.setattr(crawler, "resolve_request_proxies", dict)
     url = f"http://127.0.0.1:{server.server_port}/"
+    wordlist = tmp_path / "words"
+    wordlist.write_text("profile\nredirect\n")
+    options = {"duration": 5}
+    if tool_name == "katana":
+        options["max_items"] = 10
+    elif tool_name == "feroxbuster":
+        options["wordlist"] = str(wordlist)
     try:
         result = crawler.crawl({"url": url, "headers": {"Cookie": "session=local-test"}}, url,
-                               {"duration": 5, "max_items": 10})
+                               options, tool_name=tool_name)
         assert "/profile" in result["output"]
         assert all(cookie == "session=local-test" for _, cookie in visited)
         assert any(path == "/profile" for path, _ in visited)
@@ -206,7 +220,9 @@ def test_authenticated_orchestrator_keeps_raw_provenance(monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_builtin_katana_adapter_runs_with_controller_journal(monkeypatch, tmp_path):
+@pytest.mark.parametrize("tool_name", ["katana", "feroxbuster", "gospider"])
+@pytest.mark.parametrize("journaled", [False, True])
+async def test_builtin_adapter_runs_with_controller_journal(monkeypatch, tmp_path, tool_name, journaled):
     from modules.handlers.tool_recovery import ToolOutcomeJournal
     from modules.tools import mapping_authentication as mapping
 
@@ -222,11 +238,23 @@ async def test_builtin_katana_adapter_runs_with_controller_journal(monkeypatch, 
     monkeypatch.setattr(auth, "_operation_id", lambda: "OP")
     journal = ToolOutcomeJournal()
     context = SimpleNamespace(agent=SimpleNamespace(callback_handler=SimpleNamespace(tool_outcome_journal=journal)))
-    result = await mapping.authenticated_mapping_tool("katana", "https://site.test", "identity-A",
-                                                     tool_context=context)
+    from contextlib import nullcontext
+
+    from modules.tools import crawl_proxy
+
+    monkeypatch.setattr(crawl_proxy, "origin_proxy", lambda *args: nullcontext("http://localhost:1234"))
+    wordlist = tmp_path / "words"
+    wordlist.write_text("profile")
+    options = {"wordlist": str(wordlist)} if tool_name == "feroxbuster" else {}
+    result = await mapping.authenticated_mapping_tool(tool_name, "https://site.test", "identity-A",
+                                                     inputs=options, tool_context=context if journaled else None)
     assert result["status"] == "completed"
     assert result["credential_id"] == "identity-A"
-    assert len(journal.entries()) == 1
+    assert len(journal.entries()) == int(journaled)
+    if journaled:
+        from modules.agents.multi_agent_workflow import MultiAgentWorkflowController
+
+        assert "crawl" in MultiAgentWorkflowController._outcome_execution_capabilities(journal.entries()[0])
 
 
 def test_tool_runtime_schemas_hide_controller_context():
@@ -237,6 +265,9 @@ def test_tool_runtime_schemas_hide_controller_context():
     recon = specialized_recon_orchestrator.tool_spec["inputSchema"]["json"]["properties"]
     assert "tool_context" not in mapping and "tool_context" not in recon
     assert "material_ref" in recon
+    description = authenticated_mapping_tool.tool_spec["description"]
+    assert all(name in description for name in crawler.BUILTIN_CRAWLERS)
+    assert "origin-wide" in description and "wordlist" in description
 
 
 def test_authenticated_manifest_uses_raw_crawl_and_resolved_target(monkeypatch, tmp_path):
@@ -260,3 +291,70 @@ def test_authenticated_manifest_uses_raw_crawl_and_resolved_target(monkeypatch, 
     assert result["inventory_manifest"]["artifact_ref"] == "artifact:artifacts/inventory.json"
     assert calls[0]["source_artifact"] == f"{output}.katana.jsonl"
     assert calls[0]["target_id"] == "target-2"
+
+
+@pytest.mark.parametrize("tool_name", ["feroxbuster", "gospider"])
+def test_additional_crawlers_private_requests(monkeypatch, tmp_path, tool_name):
+    from contextlib import nullcontext
+    from pathlib import Path
+
+    from modules.tools import crawl_proxy
+
+    monkeypatch.setattr(crawl_proxy, "origin_proxy", lambda *args: nullcontext("http://localhost:1234"))
+    wordlist = tmp_path / "words"
+    wordlist.write_text("profile\nsettings\n")
+    files = []
+
+    def run(command, **kwargs):
+        flag = "--request-file" if tool_name == "feroxbuster" else "--burp"
+        path = Path(command[command.index(flag) + 1])
+        files.append(path)
+        assert path.stat().st_mode & 0o777 == 0o600
+        assert "Cookie: session=private" in path.read_text()
+        assert "GET / HTTP/1.1" in path.read_text()
+        assert "session=private" not in str(command)
+        assert "--proxy" in command
+        assert kwargs["check"] is True
+        assert kwargs["timeout"] == 135
+        if tool_name == "gospider":
+            assert "--no-redirect" in command
+            assert "--whitelist" in command
+        return SimpleNamespace(stdout="https://site.test/profile")
+
+    monkeypatch.setattr(crawler.subprocess, "run", run)
+    monkeypatch.setattr(crawler, "resolve_request_proxies", dict)
+    options = {"wordlist": str(wordlist)} if tool_name == "feroxbuster" else {}
+    result = crawler.crawl({"url": "https://site.test", "headers": {"Cookie": "session=private"}},
+                           "https://site.test", options, tool_name=tool_name)
+    assert result["format"] == ("feroxbuster" if tool_name == "feroxbuster" else "gospider_text")
+    assert "max_items" not in result["limits"]
+    assert not files[0].exists()
+
+
+@pytest.mark.parametrize("tool_name,material,options", [
+    ("other", {}, {}),
+    ("gospider", {"target": "https://site.test/app"}, {}),
+    ("gospider", {}, {"max_items": 10}),
+    ("feroxbuster", {}, {}),
+    ("feroxbuster", {}, {"wordlist": "missing-file"}),
+])
+def test_additional_crawlers_fail_closed(monkeypatch, tool_name, material, options):
+    monkeypatch.setattr(crawler.subprocess, "run", lambda *a, **k: pytest.fail("Must not launch"))
+    with pytest.raises(ValueError):
+        crawler.crawl({"url": "https://site.test/app", "headers": {}, **material},
+                      "https://site.test/app", options, tool_name=tool_name)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_name", ["feroxbuster", "gospider"])
+async def test_additional_adapter_invalid_input_is_coverage_gap(monkeypatch, tool_name):
+    from modules.tools import mapping_authentication as mapping
+
+    monkeypatch.setattr(mapping, "_ADAPTERS", {})
+    monkeypatch.setattr(mapping, "_request_material", lambda *args: {
+        "url": "https://site.test", "headers": {"Cookie": "session=private"}})
+    monkeypatch.setattr(crawler.subprocess, "run", lambda *a, **k: pytest.fail("Must not launch"))
+    result = await mapping.authenticated_mapping_tool(tool_name, "https://site.test", "identity-A",
+                                                     inputs={"max_items": 5})
+    assert result["status"] == "coverage_gap"
+    assert result["error_type"] == "ValueError"

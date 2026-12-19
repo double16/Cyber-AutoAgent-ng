@@ -10,7 +10,6 @@ brew "buildkit"
 # "cliPluginsExtraDirs": [ "/opt/homebrew/lib/docker/cli-plugins" ]
 
 brew "uv"
-brew "ollama"
 
 brew "nmap"
 brew "nikto"
@@ -53,3 +52,6 @@ brew "sqlite3"
 brew "openvpn"
 brew "testssl"
 #brew "wpscanteam/tap/wpscan"
+
+brew "go"
+go "github.com/jaeles-project/gospider"
