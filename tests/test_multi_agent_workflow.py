@@ -27577,10 +27577,18 @@ def test_generated_authenticated_crawl_contract_links_execution_and_publication(
         from modules.tools.browser import browser_identity_generation
 
         if case not in {"anonymous", "wrong_credential", "wrong_task", "wrong_operation"}:
-            controller._authentication_setup_results[task.task_uid] = SimpleNamespace(
-                status="established", browser_identity_generation=browser_identity_generation(),
-                credential_ids=task.auth_context.get("credential_ids", []),
+            controller._authentication_setup_results[task.task_uid] = (
+                workflow_mod.AuthenticationSetupResult(
+                    "established", tuple(task.auth_context.get("credential_ids", [])),
+                    browser_identity_generation=browser_identity_generation(),
+                    authentication_context_generations=(("A", 7),),
+                )
             )
+            monkeypatch.setattr(workflow_mod, "authentication_context_generation", lambda *_: 7)
+            monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: SimpleNamespace(
+                authorize_credential_for_task=Mock(),
+                credential_ids_authorized_by_task=lambda *_: list(task.auth_context.get("credential_ids", [])),
+            ))
     artifacts = tmp_path / "artifacts"
     artifacts.mkdir()
     recon_path = artifacts / "recon.json"
@@ -27699,6 +27707,7 @@ def test_interactive_setup_reuses_http_context_without_claiming_browser_identity
     worker.assert_not_called()
     assert result.status == "reused"
     assert result.browser_identity_generation is None
+    assert result.authentication_context_generations == ()
 
 
 @pytest.mark.parametrize("verified", [True, False])
@@ -27710,6 +27719,7 @@ def test_interactive_refresh_reestablishes_browser_even_with_valid_http_context(
     store = SimpleNamespace(credential_ids_authorized_by_task=lambda *_: ["first"])
     monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: store)
     monkeypatch.setattr(workflow_mod, "authentication_context_is_valid", lambda *_: True)
+    monkeypatch.setattr(workflow_mod, "authentication_context_generation", lambda *_: 7)
     worker = Mock(return_value=workflow_mod.AuthenticationWorkerResult(True, browser_identity_verified=verified))
     monkeypatch.setattr(controller, "_run_authentication_credential_worker", worker)
     record = Mock()
@@ -27718,6 +27728,780 @@ def test_interactive_refresh_reestablishes_browser_even_with_valid_http_context(
     worker.assert_called_once()
     assert result["status"] == ("ready" if verified else "unavailable")
     assert record.called is verified
+    if verified:
+        recorded = record.call_args.args[1]
+        assert recorded.authentication_context_generations == (("first", 7),)
+        assert recorded.browser_identity_generation is not None
+
+
+@pytest.mark.parametrize("verified", [True, False])
+def test_interactive_refresh_require_browser_identity_skips_reused_for_non_interactive_task(monkeypatch, verified):
+    """Direct: require_browser_identity=True must not take the reused early return.
+
+    A non-interactive task with a valid HTTP context would otherwise return
+    ``reused`` without running the worker. With the flag, the worker must
+    run and browser verification must be required for a ready result.
+    """
+    controller, plan, task = _refresh_setup_controller(monkeypatch, ("first",))
+    task = replace(task, auth_context={"mode": "authenticated", "credential_ids": ["first"]})
+    assert "interactive_discovery" not in task.recovery_context
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: SimpleNamespace(
+        credential_ids_authorized_by_task=lambda *_: ["first"],
+    ))
+    monkeypatch.setattr(workflow_mod, "authentication_context_is_valid", lambda *_: True)
+    monkeypatch.setattr(workflow_mod, "authentication_context_generation", lambda *_: 7)
+    worker = Mock(return_value=workflow_mod.AuthenticationWorkerResult(True, browser_identity_verified=verified))
+    monkeypatch.setattr(controller, "_run_authentication_credential_worker", worker)
+    record = Mock()
+    monkeypatch.setattr(controller, "_record_authentication_setup", record)
+    result = controller._perform_authenticated_context_refresh(
+        plan, task, "first", require_browser_identity=True,
+    )
+    worker.assert_called_once()
+    assert result["reason"] != "reused"
+    assert result["status"] == ("ready" if verified else "unavailable")
+    assert record.called is verified
+    if verified:
+        assert record.call_args.args[1].authentication_context_generations == (("first", 7),)
+
+
+def _browser_identity_task(task):
+    return replace(task, auth_context={"mode": "authenticated", "credential_ids": ["first"]})
+
+
+def _established_browser_setup(*, credential_ids=("first",), authentication_context_generations=None, **overrides):
+    from modules.tools.browser import browser_identity_generation
+
+    values = {
+        "status": "established", "credential_ids": credential_ids,
+        "browser_identity_generation": browser_identity_generation(),
+        # Distinct recorded generations per credential (7, 8, ...), so a
+        # live mock must be per-credential too; a constant live mock would
+        # mask the per-credential defect this helper replaces.
+        "authentication_context_generations": authentication_context_generations
+        if authentication_context_generations is not None
+        else tuple((credential_id, 7 + index) for index, credential_id in enumerate(credential_ids)),
+    }
+    values.update(overrides)
+    return workflow_mod.AuthenticationSetupResult(**values)
+
+
+@pytest.mark.parametrize("case", [
+    "current", "no_target", "http_only_reused", "stale_browser_generation",
+    "stale_context_generation", "unauthorized", "credential_mismatch",
+    "unauthenticated_mode", "no_setup", "missing_generation_entry",
+])
+def test_browser_identity_is_current_requires_generations_and_authorization(monkeypatch, case):
+    controller, _plan, task = _refresh_setup_controller(monkeypatch, ("first",))
+    task = _browser_identity_task(task)
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: SimpleNamespace(
+        authorize_credential_for_task=Mock(),
+        credential_ids_authorized_by_task=lambda *_: [] if case == "unauthorized" else ["first"],
+    ))
+    monkeypatch.setattr(workflow_mod, "authentication_context_generation", lambda *_: 7)
+    if case != "no_setup":
+        controller._authentication_setup_results[task.task_uid] = _established_browser_setup(
+            **({"status": "reused"} if case == "http_only_reused" else {}),
+            **({"browser_identity_generation": 999999} if case == "stale_browser_generation" else {}),
+            **({"credential_ids": ("second",)} if case == "credential_mismatch" else {}),
+            **({"authentication_context_generations": ()} if case == "missing_generation_entry" else {}),
+        )
+    if case == "unauthenticated_mode":
+        task = replace(task, auth_context={"mode": "unauthenticated"})
+    if case == "stale_context_generation":
+        monkeypatch.setattr(workflow_mod, "authentication_context_generation", lambda *_: 8)
+    # The no-target fallback still requires a recorded per-credential entry.
+    target = None if case in {"no_target", "missing_generation_entry"} else "https://target.test"
+    assert controller._browser_identity_is_current(task, "first", target) is (case in {"current", "no_target"})
+
+
+@pytest.mark.asyncio
+async def test_ensure_browser_identity_uses_bounded_refresh_and_rechecks(monkeypatch):
+    controller, plan, task = _refresh_setup_controller(monkeypatch, ("first",))
+    task = _browser_identity_task(task)
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: SimpleNamespace(
+        authorize_credential_for_task=Mock(),
+        credential_ids_authorized_by_task=lambda *_: ["first"],
+    ))
+    monkeypatch.setattr(workflow_mod, "authentication_context_generation", lambda *_: 7)
+    refresh = Mock(return_value={"status": "ready", "reason": "refreshed"})
+    monkeypatch.setattr(controller, "_perform_authenticated_context_refresh", refresh)
+    controller._authentication_setup_results[task.task_uid] = _established_browser_setup()
+    await controller._ensure_browser_identity(plan, task, "https://target.test")
+    refresh.assert_not_called()
+    controller._authentication_setup_results.clear()
+
+    def refresh_then_record(*_args, **_kwargs):
+        controller._authentication_setup_results[task.task_uid] = _established_browser_setup()
+        return {"status": "ready", "reason": "refreshed"}
+
+    monkeypatch.setattr(controller, "_perform_authenticated_context_refresh", refresh_then_record)
+    await controller._ensure_browser_identity(plan, task, "https://target.test")
+    monkeypatch.setattr(controller, "_perform_authenticated_context_refresh",
+                        Mock(return_value={"status": "unavailable", "reason": "context_validation_failed"}))
+    controller._authentication_setup_results.clear()
+    with pytest.raises(ValueError, match="browser_identity_unverified"):
+        await controller._ensure_browser_identity(plan, task, "https://target.test")
+
+
+@pytest.mark.asyncio
+async def test_ensure_browser_identity_rejects_ambiguous_binding(monkeypatch):
+    controller, plan, task = _refresh_setup_controller(monkeypatch, ("first", "second"))
+    task = replace(task, auth_context={"mode": "authenticated", "credential_ids": ["first", "second"]})
+    refresh = Mock()
+    monkeypatch.setattr(controller, "_perform_authenticated_context_refresh", refresh)
+    with pytest.raises(ValueError, match="browser_identity_unavailable"):
+        await controller._ensure_browser_identity(plan, task, "https://target.test")
+    refresh.assert_not_called()
+
+
+@pytest.mark.parametrize("verified", [True, False])
+def test_run_authentication_agent_stamps_browser_identity_only_when_browser_verified(monkeypatch, verified):
+    controller, plan, task = _refresh_setup_controller(monkeypatch, ("first",))
+    task = replace(task, recovery_context={**task.recovery_context, "interactive_discovery": {
+        "url": "https://target.test/account",
+    }})
+    worker = Mock(return_value=workflow_mod.AuthenticationWorkerResult(
+        True, browser_identity_verified=verified,
+    ))
+    monkeypatch.setattr(controller, "_run_authentication_credential_worker", worker)
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: SimpleNamespace(
+        authorize_credential_for_task=Mock(),
+    ))
+    # HTTP context becomes valid only after the worker runs; browser
+    # verification is reported separately by the worker result.
+    monkeypatch.setattr(workflow_mod, "authentication_context_is_valid", lambda *_: worker.call_count > 0)
+    monkeypatch.setattr(workflow_mod, "authentication_context_generation", lambda *_: 7)
+    result = controller._run_authentication_agent(plan, task)
+    worker.assert_called_once()
+    assert result.status == "established"
+    from modules.tools.browser import browser_identity_generation
+
+    assert result.browser_identity_generation == (browser_identity_generation() if verified else None)
+    assert result.authentication_context_generations == ((("first", 7),) if verified else ())
+
+
+def test_run_authentication_agent_stamps_browser_distinct_per_credential_generations(monkeypatch):
+    """Production stamping records each credential's own generation, not the first's."""
+    controller, plan, task = _refresh_setup_controller(monkeypatch, ("first", "second"))
+    task = replace(task, recovery_context={**task.recovery_context, "interactive_discovery": {
+        "url": "https://target.test/account",
+    }})
+    # HTTP validity is per-credential: only a credential whose own worker
+    # has run becomes valid, so both credentials exercise the worker.
+    refreshed_ids = set()
+
+    def worker_side_effect(_task, _setup, credential, *_args):
+        refreshed_ids.add(credential["credential_id"])
+        return workflow_mod.AuthenticationWorkerResult(True, browser_identity_verified=True)
+
+    worker = Mock(side_effect=worker_side_effect)
+    monkeypatch.setattr(controller, "_run_authentication_credential_worker", worker)
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: SimpleNamespace(
+        authorize_credential_for_task=Mock(),
+        credential_ids_authorized_by_task=lambda *_: ["first", "second"],
+    ))
+    monkeypatch.setattr(workflow_mod, "authentication_context_is_valid", lambda *_args: _args[-1] in refreshed_ids)
+    monkeypatch.setattr(workflow_mod, "authentication_context_generation",
+                        lambda *_args: 7 if _args[-1] == "first" else 12)
+    result = controller._run_authentication_agent(plan, task)
+    assert worker.call_count == 2
+    assert result.status == "established"
+    assert result.credential_ids == ("first", "second")
+    assert result.authentication_context_generations == (("first", 7), ("second", 12))
+    # The stamped setup is genuinely current for both credentials...
+    bound_task = replace(task, auth_context={"mode": "authenticated", "credential_ids": ["first", "second"]})
+    assert controller._browser_identity_is_current_for_all_bound(bound_task, "https://target.test")
+    # ...and one credential's stale live generation blocks the whole task.
+    monkeypatch.setattr(workflow_mod, "authentication_context_generation",
+                        lambda *_args: 7 if _args[-1] == "first" else 999)
+    assert not controller._browser_identity_is_current_for_all_bound(bound_task, "https://target.test")
+    assert controller._browser_identity_is_current(bound_task, "first", "https://target.test")
+    assert not controller._browser_identity_is_current(bound_task, "second", "https://target.test")
+
+
+def test_stamps_browser_identity_with_missing_http_generation_fails_closed(monkeypatch):
+    """A verified worker whose HTTP generation lookup returns None stamps no entry."""
+    controller, plan, task = _refresh_setup_controller(monkeypatch, ("first",))
+    task = replace(task, recovery_context={**task.recovery_context, "interactive_discovery": {
+        "url": "https://target.test/account",
+    }})
+    worker = Mock(return_value=workflow_mod.AuthenticationWorkerResult(
+        True, browser_identity_verified=True,
+    ))
+    monkeypatch.setattr(controller, "_run_authentication_credential_worker", worker)
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: SimpleNamespace(
+        authorize_credential_for_task=Mock(),
+        credential_ids_authorized_by_task=lambda *_: ["first"],
+    ))
+    monkeypatch.setattr(workflow_mod, "authentication_context_is_valid", lambda *_: worker.call_count > 0)
+    monkeypatch.setattr(workflow_mod, "authentication_context_generation", lambda *_: None)
+    result = controller._run_authentication_agent(plan, task)
+    assert result.status == "established"
+    assert result.browser_identity_generation is not None
+    assert result.authentication_context_generations == ()
+    bound_task = replace(task, auth_context={"mode": "authenticated", "credential_ids": ["first"]})
+    assert not controller._browser_identity_is_current(bound_task, "first", "https://target.test")
+
+
+def test_interactive_refresh_missing_http_generation_records_no_entry(monkeypatch):
+    controller, plan, task = _refresh_setup_controller(monkeypatch, ("first",))
+    task = replace(task, auth_context={"mode": "authenticated", "credential_ids": ["first"]})
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: SimpleNamespace(
+        credential_ids_authorized_by_task=lambda *_: ["first"],
+    ))
+    monkeypatch.setattr(workflow_mod, "authentication_context_is_valid", lambda *_: True)
+    monkeypatch.setattr(workflow_mod, "authentication_context_generation", lambda *_: None)
+    worker = Mock(return_value=workflow_mod.AuthenticationWorkerResult(True, browser_identity_verified=True))
+    monkeypatch.setattr(controller, "_run_authentication_credential_worker", worker)
+    record = Mock()
+    monkeypatch.setattr(controller, "_record_authentication_setup", record)
+    result = controller._perform_authenticated_context_refresh(
+        plan, task, "first", require_browser_identity=True,
+    )
+    assert result["status"] == "ready"
+    assert record.call_args.args[1].authentication_context_generations == ()
+    controller._authentication_setup_results[task.task_uid] = record.call_args.args[1]
+    assert not controller._browser_identity_is_current(task, "first", "https://target.test")
+
+
+def test_browser_identity_refresh_retains_attempt_when_http_generation_missing(monkeypatch):
+    """A browser-required record stamped with no generation cannot be current.
+
+    The first refresh returns ready, but the attempt marker must be retained
+    so a subsequent refresh returns unavailable instead of re-running the
+    worker unboundedly.
+    """
+    controller, plan, task = _refresh_setup_controller(monkeypatch, ("first",))
+    task = replace(task, auth_context={"mode": "authenticated", "credential_ids": ["first"]})
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: SimpleNamespace(
+        credential_ids_authorized_by_task=lambda *_: ["first"],
+    ))
+    monkeypatch.setattr(workflow_mod, "authentication_context_is_valid", lambda *_: True)
+    monkeypatch.setattr(workflow_mod, "authentication_context_generation", lambda *_: None)
+    worker = Mock(return_value=workflow_mod.AuthenticationWorkerResult(True, browser_identity_verified=True))
+    monkeypatch.setattr(controller, "_run_authentication_credential_worker", worker)
+    result = controller._perform_authenticated_context_refresh(
+        plan, task, "first", require_browser_identity=True,
+    )
+    assert result["status"] == "ready"
+    assert (task.task_uid, "first", True) in controller._authentication_refresh_attempts
+    second = controller._perform_authenticated_context_refresh(
+        plan, task, "first", require_browser_identity=True,
+    )
+    assert second == {
+        "credential_id": "first", "status": "unavailable", "reason": "refresh_already_attempted",
+    }
+    worker.assert_called_once()
+
+
+def test_browser_identity_refresh_discards_attempt_when_record_is_current(monkeypatch):
+    """A usable browser-required record releases the marker and passes recheck."""
+    controller, plan, task = _refresh_setup_controller(monkeypatch, ("first",))
+    task = replace(task, auth_context={"mode": "authenticated", "credential_ids": ["first"]})
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: SimpleNamespace(
+        credential_ids_authorized_by_task=lambda *_: ["first"],
+    ))
+    monkeypatch.setattr(workflow_mod, "authentication_context_is_valid", lambda *_: True)
+    monkeypatch.setattr(workflow_mod, "authentication_context_generation", lambda *_: 7)
+    worker = Mock(return_value=workflow_mod.AuthenticationWorkerResult(True, browser_identity_verified=True))
+    monkeypatch.setattr(controller, "_run_authentication_credential_worker", worker)
+    result = controller._perform_authenticated_context_refresh(
+        plan, task, "first", require_browser_identity=True,
+    )
+    assert result["status"] == "ready"
+    assert (task.task_uid, "first", True) not in controller._authentication_refresh_attempts
+    assert controller._browser_identity_is_current(task, "first", "https://target.test")
+    assert controller._browser_identity_is_current_for_all_bound(task, "https://target.test", plan=plan)
+    worker.assert_called_once()
+
+
+def test_browser_identity_refresh_retains_attempt_when_browser_generation_changes(monkeypatch):
+    """A browser generation change before recheck keeps the attempt marker."""
+    controller, plan, task = _refresh_setup_controller(monkeypatch, ("first",))
+    task = replace(task, auth_context={"mode": "authenticated", "credential_ids": ["first"]})
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: SimpleNamespace(
+        credential_ids_authorized_by_task=lambda *_: ["first"],
+    ))
+    monkeypatch.setattr(workflow_mod, "authentication_context_is_valid", lambda *_: True)
+    monkeypatch.setattr(workflow_mod, "authentication_context_generation", lambda *_: 7)
+    calls = {"count": 0}
+
+    def shifting_generation():
+        calls["count"] += 1
+        return 11 if calls["count"] == 1 else 22
+
+    monkeypatch.setattr("modules.tools.browser.browser_identity_generation", shifting_generation)
+    worker = Mock(return_value=workflow_mod.AuthenticationWorkerResult(True, browser_identity_verified=True))
+    monkeypatch.setattr(controller, "_run_authentication_credential_worker", worker)
+    result = controller._perform_authenticated_context_refresh(
+        plan, task, "first", require_browser_identity=True,
+    )
+    assert result["status"] == "ready"
+    assert (task.task_uid, "first", True) in controller._authentication_refresh_attempts
+    second = controller._perform_authenticated_context_refresh(
+        plan, task, "first", require_browser_identity=True,
+    )
+    assert second["reason"] == "refresh_already_attempted"
+    worker.assert_called_once()
+
+
+@pytest.mark.parametrize("case", ["unverified", "unusable_record"])
+def test_http_only_reused_does_not_clear_browser_attempt(monkeypatch, case):
+    """An HTTP-only `reused` refresh must not reset a retained browser attempt.
+
+    The agent-facing refresh runs without ``require_browser_identity``; if its
+    HTTP-only success discarded the shared attempt marker, the next browser
+    dispatch would re-run the worker indefinitely. Browser attempt state is
+    keyed separately, so the interleaved HTTP refresh leaves it intact.
+    """
+    controller, plan, task = _refresh_setup_controller(monkeypatch, ("first",))
+    task = replace(task, auth_context={"mode": "authenticated", "credential_ids": ["first"]})
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: SimpleNamespace(
+        credential_ids_authorized_by_task=lambda *_: ["first"],
+    ))
+    monkeypatch.setattr(workflow_mod, "authentication_context_is_valid", lambda *_: True)
+    monkeypatch.setattr(
+        workflow_mod, "authentication_context_generation",
+        lambda *_: None if case == "unusable_record" else 7,
+    )
+    worker = Mock(return_value=workflow_mod.AuthenticationWorkerResult(
+        True, browser_identity_verified=case == "unusable_record",
+    ))
+    monkeypatch.setattr(controller, "_run_authentication_credential_worker", worker)
+    first = controller._perform_authenticated_context_refresh(
+        plan, task, "first", require_browser_identity=True,
+    )
+    assert first["status"] == ("ready" if case == "unusable_record" else "unavailable")
+    assert (task.task_uid, "first", True) in controller._authentication_refresh_attempts
+    # HTTP-only refresh (agent-facing path) succeeds on HTTP context alone.
+    http_only = controller._perform_authenticated_context_refresh(plan, task, "first")
+    assert http_only == {"credential_id": "first", "status": "ready", "reason": "reused"}
+    worker.assert_called_once()
+    assert (task.task_uid, "first", True) in controller._authentication_refresh_attempts
+    assert (task.task_uid, "first", False) not in controller._authentication_refresh_attempts
+    second = controller._perform_authenticated_context_refresh(
+        plan, task, "first", require_browser_identity=True,
+    )
+    assert second == {
+        "credential_id": "first", "status": "unavailable", "reason": "refresh_already_attempted",
+    }
+    worker.assert_called_once()
+
+
+def test_http_only_refresh_then_usable_browser_refresh_allows_fresh_attempt(monkeypatch):
+    """HTTP-only reuse plus a usable browser record preserve normal refresh."""
+    controller, plan, task = _refresh_setup_controller(monkeypatch, ("first",))
+    task = replace(task, auth_context={"mode": "authenticated", "credential_ids": ["first"]})
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: SimpleNamespace(
+        credential_ids_authorized_by_task=lambda *_: ["first"],
+    ))
+    monkeypatch.setattr(workflow_mod, "authentication_context_is_valid", lambda *_: True)
+    monkeypatch.setattr(workflow_mod, "authentication_context_generation", lambda *_: 7)
+    worker = Mock(return_value=workflow_mod.AuthenticationWorkerResult(True, browser_identity_verified=True))
+    monkeypatch.setattr(controller, "_run_authentication_credential_worker", worker)
+    assert controller._perform_authenticated_context_refresh(plan, task, "first") == {
+        "credential_id": "first", "status": "ready", "reason": "reused",
+    }
+    worker.assert_not_called()
+    first = controller._perform_authenticated_context_refresh(
+        plan, task, "first", require_browser_identity=True,
+    )
+    assert first["status"] == "ready"
+    assert (task.task_uid, "first", True) not in controller._authentication_refresh_attempts
+    assert controller._browser_identity_is_current(task, "first", "https://target.test")
+    # HTTP-only reuse after a usable browser record does not disturb it.
+    assert controller._perform_authenticated_context_refresh(plan, task, "first")["reason"] == "reused"
+    worker.assert_called_once()
+    second = controller._perform_authenticated_context_refresh(
+        plan, task, "first", require_browser_identity=True,
+    )
+    assert second["status"] == "ready"
+    assert worker.call_count == 2
+
+
+@pytest.mark.parametrize("case", ["current", "stale_first", "stale_second", "missing_second"])
+def test_browser_identity_is_current_uses_distinct_per_credential_generations(monkeypatch, case):
+    controller, _plan, task = _refresh_setup_controller(monkeypatch, ("first", "second"))
+    task = replace(task, auth_context={
+        "mode": "authenticated", "credential_ids": ["first", "second"],
+    })
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: SimpleNamespace(
+        authorize_credential_for_task=Mock(),
+        credential_ids_authorized_by_task=lambda *_: ["first", "second"],
+    ))
+
+    def live_generation(*args):
+        if case == "stale_first" and args[-1] == "first":
+            return 999
+        if case == "stale_second" and args[-1] == "second":
+            return 999
+        return 7 if args[-1] == "first" else 9
+
+    monkeypatch.setattr(workflow_mod, "authentication_context_generation", live_generation)
+    generations = (("first", 7), ("second", 9)) if case != "missing_second" else (("first", 7),)
+    controller._authentication_setup_results[task.task_uid] = _established_browser_setup(
+        credential_ids=("first", "second"), authentication_context_generations=generations,
+    )
+    assert controller._browser_identity_is_current(task, "first", "https://target.test") is (
+        case in {"current", "stale_second", "missing_second"}
+    )
+    assert controller._browser_identity_is_current(task, "second", "https://target.test") is (
+        case in {"current", "stale_first"}
+    )
+    assert controller._browser_identity_is_current_for_all_bound(task, "https://target.test") is (
+        case == "current"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("identity_ready", [True, False])
+async def test_browser_identity_guard_blocks_normal_browser_dispatch(monkeypatch, identity_ready):
+    controller, plan, task = _refresh_setup_controller(monkeypatch, ("first",))
+    task = _browser_identity_task(task)
+    dispatched = []
+    async def stream(use, state, **kwargs):
+        dispatched.append(use)
+        yield {"tool_result": {"status": "success"}}
+    browser = SimpleNamespace(tool_name="browser_goto_url", stream=stream)
+    reader = SimpleNamespace(tool_name="read_artifact")
+    async def ensure(*_args, **_kwargs):
+        if not identity_ready:
+            raise ValueError("browser_identity_unverified")
+    monkeypatch.setattr(controller, "_ensure_browser_identity", ensure)
+    guarded = controller._wrap_browser_identity_guard([browser, reader], plan, task)
+    assert guarded[1] is reader
+    events = [event async for event in guarded[0].stream(
+        {"toolUseId": "visit", "input": {"url": "https://target.test/"}}, {},
+    )]
+    assert bool(dispatched) is identity_ready
+    assert events[0]["tool_result"]["status"] == ("success" if identity_ready else "error")
+    if not identity_ready:
+        assert "browser_identity_unverified" in events[0]["tool_result"]["content"][0]["text"]
+    unauthenticated = replace(task, auth_context={"mode": "unauthenticated"})
+    assert controller._wrap_browser_identity_guard([browser], plan, unauthenticated)[0] is browser
+
+
+@pytest.mark.parametrize("case", ["current", "unauthorized_second", "stale_http_generation", "setup_subset"])
+def test_browser_identity_is_current_requires_full_multi_credential_binding(monkeypatch, case):
+    controller, _plan, task = _refresh_setup_controller(monkeypatch, ("first", "second"))
+    task = replace(task, auth_context={
+        "mode": "authenticated", "credential_ids": ["first", "second"],
+    })
+    authorized = ["first", "second"] if case != "unauthorized_second" else ["first"]
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: SimpleNamespace(
+        authorize_credential_for_task=Mock(),
+        credential_ids_authorized_by_task=lambda *_: authorized,
+    ))
+
+    def live_generation(*args):
+        # Distinct live generations per credential: first=7, second=8.
+        if case == "stale_http_generation" and args[-1] == "second":
+            return 999
+        return 7 if args[-1] == "first" else 8
+
+    monkeypatch.setattr(workflow_mod, "authentication_context_generation", live_generation)
+    controller._authentication_setup_results[task.task_uid] = _established_browser_setup(
+        credential_ids=("first", "second") if case != "setup_subset" else ("first",),
+    )
+    assert controller._browser_identity_is_current(task, "first", "https://target.test") is (
+        case in {"current", "stale_http_generation"}
+    )
+    assert controller._browser_identity_is_current(task, "second", "https://target.test") is (case == "current")
+    assert controller._browser_identity_is_current_for_all_bound(task, "https://target.test") is (
+        case == "current"
+    )
+
+
+@pytest.mark.asyncio
+async def test_ensure_browser_identity_accepts_current_multi_credential_setup(monkeypatch):
+    controller, plan, task = _refresh_setup_controller(monkeypatch, ("first", "second"))
+    task = replace(task, auth_context={
+        "mode": "authenticated", "credential_ids": ["first", "second"],
+    })
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: SimpleNamespace(
+        authorize_credential_for_task=Mock(),
+        credential_ids_authorized_by_task=lambda *_: ["first", "second"],
+    ))
+    monkeypatch.setattr(workflow_mod, "authentication_context_generation",
+                        lambda *_args: 7 if _args[-1] == "first" else 8)
+    refresh = Mock()
+    monkeypatch.setattr(controller, "_perform_authenticated_context_refresh", refresh)
+    controller._authentication_setup_results[task.task_uid] = _established_browser_setup(
+        credential_ids=("first", "second"),
+    )
+    await controller._ensure_browser_identity(plan, task, "https://target.test")
+    refresh.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_ensure_browser_identity_blocks_stale_multi_credential_without_refresh(monkeypatch):
+    controller, plan, task = _refresh_setup_controller(monkeypatch, ("first", "second"))
+    task = replace(task, auth_context={
+        "mode": "authenticated", "credential_ids": ["first", "second"],
+    })
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: SimpleNamespace(
+        authorize_credential_for_task=Mock(),
+        credential_ids_authorized_by_task=lambda *_: ["first", "second"],
+    ))
+    monkeypatch.setattr(workflow_mod, "authentication_context_generation", lambda *_: 8)
+    refresh = Mock()
+    monkeypatch.setattr(controller, "_perform_authenticated_context_refresh", refresh)
+    controller._authentication_setup_results[task.task_uid] = _established_browser_setup(
+        credential_ids=("first", "second"),
+    )
+    with pytest.raises(ValueError, match="browser_identity_unavailable"):
+        await controller._ensure_browser_identity(plan, task, "https://target.test")
+    refresh.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("current", [True, False])
+async def test_browser_identity_guard_dispatches_only_current_multi_credential_setup(monkeypatch, current):
+    controller, plan, task = _refresh_setup_controller(monkeypatch, ("first", "second"))
+    task = replace(task, auth_context={
+        "mode": "authenticated", "credential_ids": ["first", "second"],
+    })
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: SimpleNamespace(
+        authorize_credential_for_task=Mock(),
+        credential_ids_authorized_by_task=lambda *_: ["first", "second"],
+    ))
+    monkeypatch.setattr(workflow_mod, "authentication_context_generation",
+                        lambda *_args: 7 if _args[-1] == "first" else 8)
+    refresh = Mock()
+    monkeypatch.setattr(controller, "_perform_authenticated_context_refresh", refresh)
+    controller._authentication_setup_results[task.task_uid] = _established_browser_setup(
+        credential_ids=("first", "second"),
+        **({"browser_identity_generation": 999999} if not current else {}),
+    )
+    dispatched = []
+    async def stream(use, state, **kwargs):
+        dispatched.append(use)
+        yield {"tool_result": {"status": "success"}}
+    browser = SimpleNamespace(tool_name="browser_goto_url", stream=stream)
+    guarded = controller._wrap_browser_identity_guard([browser], plan, task)
+    assert guarded[0] is not browser
+    events = [event async for event in guarded[0].stream(
+        {"toolUseId": "visit", "input": {"url": "https://target.test/"}}, {},
+    )]
+    assert bool(dispatched) is current
+    assert events[0]["tool_result"]["status"] == ("success" if current else "error")
+    refresh.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("identity_ready", [True, False])
+async def test_resolve_task_executor_base_tools_wraps_multi_credential_browser_tools(monkeypatch, identity_ready):
+    controller, plan, task = _refresh_setup_controller(monkeypatch, ("first", "second"))
+    task = replace(task, auth_context={
+        "mode": "authenticated", "credential_ids": ["first", "second"],
+    })
+    dispatched = []
+    async def stream(use, state, **kwargs):
+        dispatched.append(use)
+        yield {"tool_result": {"status": "success"}}
+    browser = SimpleNamespace(tool_name="browser_goto_url", stream=stream)
+    reader = SimpleNamespace(tool_name="read_artifact")
+    monkeypatch.setattr(workflow_mod, "build_role_tools", lambda *_args, **_kwargs: [browser, reader])
+    ensure_calls = []
+    async def ensure(*_args, **_kwargs):
+        ensure_calls.append(True)
+        if not identity_ready:
+            raise ValueError("browser_identity_unverified")
+    monkeypatch.setattr(controller, "_ensure_browser_identity", ensure)
+    tools = controller._resolve_task_executor_base_tools(plan, task, {"tools": []})
+    assert tools[0] is not browser
+    assert tools[1] is reader
+    events = [event async for event in tools[0].stream(
+        {"toolUseId": "visit", "input": {"url": "https://target.test/"}}, {},
+    )]
+    assert ensure_calls
+    assert bool(dispatched) is identity_ready
+    assert events[0]["tool_result"]["status"] == ("success" if identity_ready else "error")
+
+
+@pytest.mark.parametrize("case,expected", [
+    ("current", True), ("stale_http_generation", False), ("unauthorized", False),
+])
+def test_usage_execution_candidates_requires_current_browser_identity(monkeypatch, case, expected):
+    controller, _plan, task = _refresh_setup_controller(monkeypatch, ("first",))
+    controller.runtime.config.module = "web"
+    recovery_context = {**task.recovery_context, "interactive_discovery": {"url": "https://target.test/account"}}
+    if case == "current":
+        recovery_context["supplemental_inventory"] = {"target": "https://target.test"}
+    task = replace(task, auth_context={"mode": "authenticated", "credential_ids": ["first"]},
+                   recovery_context=recovery_context)
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: SimpleNamespace(
+        authorize_credential_for_task=Mock(),
+        credential_ids_authorized_by_task=lambda *_: [] if case == "unauthorized" else ["first"],
+    ))
+    monkeypatch.setattr(workflow_mod, "authentication_context_generation",
+                        lambda *_: 8 if case == "stale_http_generation" else 7)
+    controller._authentication_setup_results[task.task_uid] = _established_browser_setup()
+    outcome = ToolOutcome(sequence=1, tool_use_id="goto-1", tool_name="browser_goto_url",
+                          success=True, correctable=False, input_summary="", output_summary="")
+    candidates = controller._usage_execution_candidates(task, [(outcome, frozenset({"request"}))])
+    assert [item[0].tool_use_id for item in candidates] == (["goto-1"] if expected else [])
+
+
+@pytest.mark.parametrize("case,expected", [
+    ("current", True), ("stale_second", False), ("stale_first", False), ("missing_second_entry", False),
+])
+def test_usage_execution_candidates_requires_current_multi_credential_browser_identity(monkeypatch, case, expected):
+    """Multi-credential navigation counts only when every credential is current."""
+    controller, _plan, task = _refresh_setup_controller(monkeypatch, ("first", "second"))
+    controller.runtime.config.module = "web"
+    recovery_context = {
+        **task.recovery_context,
+        "interactive_discovery": {"url": "https://target.test/account"},
+        "supplemental_inventory": {"target": "https://target.test"},
+    }
+    task = replace(task, auth_context={"mode": "authenticated", "credential_ids": ["first", "second"]},
+                   recovery_context=recovery_context)
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: SimpleNamespace(
+        authorize_credential_for_task=Mock(),
+        credential_ids_authorized_by_task=lambda *_: ["first", "second"],
+    ))
+
+    def live_generation(*args):
+        if case == "stale_first" and args[-1] == "first":
+            return 999
+        if case == "stale_second" and args[-1] == "second":
+            return 999
+        return 7 if args[-1] == "first" else 9
+
+    monkeypatch.setattr(workflow_mod, "authentication_context_generation", live_generation)
+    generations = (("first", 7), ("second", 9)) if case != "missing_second_entry" else (("first", 7),)
+    controller._authentication_setup_results[task.task_uid] = _established_browser_setup(
+        credential_ids=("first", "second"), authentication_context_generations=generations,
+    )
+    outcome = ToolOutcome(sequence=1, tool_use_id="goto-1", tool_name="browser_goto_url",
+                          success=True, correctable=False, input_summary="", output_summary="")
+    candidates = controller._usage_execution_candidates(task, [(outcome, frozenset({"request"}))])
+    assert [item[0].tool_use_id for item in candidates] == (["goto-1"] if expected else [])
+
+
+def _distinct_target_setup_request(task):
+    return workflow_mod.AuthenticationSetupRequest(
+        task_uid=task.task_uid,
+        workstream="authenticated_credential_coverage",
+        targets=("https://first.test", "https://second.test"),
+        allowed_origins=("https://first.test", "https://second.test"),
+        credentials=(
+            {"credential_id": "first", "credential_type": "username_password",
+             "role": "member", "target": "https://first.test"},
+            {"credential_id": "second", "credential_type": "username_password",
+             "role": "member", "target": "https://second.test"},
+        ),
+    )
+
+
+def _distinct_target_live_generation(*args, stale_second_own=False):
+    """Live HTTP generation keyed by (target, credential_id)."""
+    live = {
+        ("https://first.test", "first"): 7,
+        ("https://second.test", "second"): 999 if stale_second_own else 9,
+        # The shared/first target would match second's recorded generation,
+        # so only a per-credential check blocks a stale own-target second.
+        ("https://first.test", "second"): 9,
+    }
+    return live.get((args[1], args[-1]), 999)
+
+
+@pytest.mark.parametrize("source", ["stored", "request"])
+@pytest.mark.parametrize("stale_second_own", [False, True])
+def test_browser_identity_for_all_bound_uses_each_credentials_own_target(monkeypatch, source, stale_second_own):
+    controller, plan, task = _refresh_setup_controller(monkeypatch, ("first", "second"))
+    task = replace(task, auth_context={
+        "mode": "authenticated", "credential_ids": ["first", "second"],
+    })
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: SimpleNamespace(
+        authorize_credential_for_task=Mock(),
+        credential_ids_authorized_by_task=lambda *_: ["first", "second"],
+    ))
+    monkeypatch.setattr(workflow_mod, "authentication_context_generation",
+                        lambda *args: _distinct_target_live_generation(*args, stale_second_own=stale_second_own))
+    setup_kwargs = {"credential_ids": ("first", "second"),
+                    "authentication_context_generations": (("first", 7), ("second", 9))}
+    if source == "stored":
+        setup_kwargs["credential_targets"] = (("first", "https://first.test"), ("second", "https://second.test"))
+    else:
+        monkeypatch.setattr(
+            controller, "_authentication_setup_request",
+            lambda *_args, **_kwargs: _distinct_target_setup_request(task),
+        )
+    controller._authentication_setup_results[task.task_uid] = _established_browser_setup(**setup_kwargs)
+    # Shared caller target is first's only; the old shared-target check
+    # could never pass second, and would wrongly pass its stale own target.
+    assert controller._browser_identity_is_current_for_all_bound(
+        task, "https://first.test", plan=plan,
+    ) is not stale_second_own
+    assert controller._browser_identity_is_current(task, "second", "https://second.test") is not stale_second_own
+    assert controller._browser_identity_is_current(task, "second", "https://first.test")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stale_second_own", [False, True])
+async def test_ensure_browser_identity_uses_each_credentials_own_target(monkeypatch, stale_second_own):
+    controller, plan, task = _refresh_setup_controller(monkeypatch, ("first", "second"))
+    task = replace(task, auth_context={
+        "mode": "authenticated", "credential_ids": ["first", "second"],
+    })
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: SimpleNamespace(
+        authorize_credential_for_task=Mock(),
+        credential_ids_authorized_by_task=lambda *_: ["first", "second"],
+    ))
+    monkeypatch.setattr(workflow_mod, "authentication_context_generation",
+                        lambda *args: _distinct_target_live_generation(*args, stale_second_own=stale_second_own))
+    controller._authentication_setup_results[task.task_uid] = _established_browser_setup(
+        credential_ids=("first", "second"),
+        authentication_context_generations=(("first", 7), ("second", 9)),
+        credential_targets=(("first", "https://first.test"), ("second", "https://second.test")),
+    )
+    refresh = Mock()
+    monkeypatch.setattr(controller, "_perform_authenticated_context_refresh", refresh)
+    if stale_second_own:
+        with pytest.raises(ValueError, match="browser_identity_unavailable"):
+            await controller._ensure_browser_identity(plan, task, "https://first.test")
+    else:
+        await controller._ensure_browser_identity(plan, task, "https://first.test")
+    refresh.assert_not_called()
+
+
+@pytest.mark.parametrize("source", ["stored", "request"])
+@pytest.mark.parametrize("stale_second_own", [False, True])
+def test_usage_execution_candidates_uses_each_credentials_own_target(monkeypatch, source, stale_second_own):
+    controller, _plan, task = _refresh_setup_controller(monkeypatch, ("first", "second"))
+    controller.runtime.config.module = "web"
+    task = replace(
+        task,
+        auth_context={"mode": "authenticated", "credential_ids": ["first", "second"]},
+        recovery_context={
+            **task.recovery_context,
+            "interactive_discovery": {"url": "https://first.test/account"},
+            "supplemental_inventory": {"target": "https://first.test"},
+        },
+    )
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: SimpleNamespace(
+        authorize_credential_for_task=Mock(),
+        credential_ids_authorized_by_task=lambda *_: ["first", "second"],
+    ))
+    monkeypatch.setattr(workflow_mod, "authentication_context_generation",
+                        lambda *args: _distinct_target_live_generation(*args, stale_second_own=stale_second_own))
+    setup_kwargs = {"credential_ids": ("first", "second"),
+                    "authentication_context_generations": (("first", 7), ("second", 9))}
+    if source == "stored":
+        setup_kwargs["credential_targets"] = (("first", "https://first.test"), ("second", "https://second.test"))
+    else:
+        monkeypatch.setattr(
+            controller, "_authentication_setup_request",
+            lambda *_args, **_kwargs: _distinct_target_setup_request(task),
+        )
+    controller._authentication_setup_results[task.task_uid] = _established_browser_setup(**setup_kwargs)
+    outcome = ToolOutcome(sequence=1, tool_use_id="goto-1", tool_name="browser_goto_url",
+                          success=True, correctable=False, input_summary="", output_summary="")
+    candidates = controller._usage_execution_candidates(task, [(outcome, frozenset({"request"}))])
+    assert [item[0].tool_use_id for item in candidates] == ([] if stale_second_own else ["goto-1"])
 
 
 @pytest.mark.parametrize("module", ["web", "web_recon"])
@@ -27790,7 +28574,13 @@ def test_discovered_ui_execution_publication_reaches_hypothesis_inputs(monkeypat
                                             state_store=FakeState(plan, tasks=[task]))
     controller._authentication_setup_results[task.task_uid] = workflow_mod.AuthenticationSetupResult(
         "established", ("A",), browser_identity_generation=browser_identity_generation(),
+        authentication_context_generations=(("A", 7),),
     )
+    monkeypatch.setattr(workflow_mod, "authentication_context_generation", lambda *_: 7)
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: SimpleNamespace(
+        authorize_credential_for_task=Mock(),
+        credential_ids_authorized_by_task=lambda *_: ["A"],
+    ))
     artifacts = tmp_path / "artifacts"
     artifacts.mkdir()
     for name in ("rendered.json", "inventory.json"):

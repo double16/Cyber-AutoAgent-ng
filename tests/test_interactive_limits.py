@@ -227,6 +227,58 @@ async def test_browser_identity_is_checked_before_dispatch(identity_ready):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("identity_ready", [True, False])
+async def test_browser_identity_is_checked_before_runtime_dispatch(monkeypatch, identity_ready):
+    calls = []
+    async def require_identity():
+        calls.append("identity")
+        if not identity_ready:
+            raise ValueError("browser_identity_unverified")
+    async def stream(use, state, **kwargs):
+        calls.append("dispatch")
+        yield {"tool_result": {"status": "success"}}
+    monkeypatch.setattr("modules.tools.mapping_material._resolve", lambda _: SimpleNamespace(
+        values={"url": "https://site.test/profile"},
+    ))
+    original = SimpleNamespace(tool_name="invoke_authenticated_tool", stream=stream)
+    wrapped = bound_interactive_tools([original], "https://site.test", "https://site.test/profile", {},
+                                       before_browser=require_identity)[0]
+    events = [event async for event in wrapped.stream({
+        "toolUseId": "remote", "input": {"material_ref": "private",
+                                         "bindings": {"/navigation/url": "/url"}},
+    }, {})]
+    assert calls == (["identity", "dispatch"] if identity_ready else ["identity"])
+    assert events[0]["tool_result"]["status"] == ("success" if identity_ready else "error")
+
+
+@pytest.mark.asyncio
+async def test_browser_identity_is_checked_before_remote_dispatch():
+    from mcp.types import Tool
+    from strands.tools.mcp import MCPAgentTool
+
+    from modules.tools.mapping_material import _invoking
+
+    calls = []
+    async def require_identity():
+        calls.append("identity")
+        raise ValueError("browser_identity_unverified")
+    original = MCPAgentTool(Tool(name="custom-renderer", inputSchema={"type": "object"}), SimpleNamespace())
+    async def stream(use, state, **kwargs):
+        calls.append("dispatch")
+        yield {"tool_result": {"status": "success"}}
+    original.stream = stream
+    wrapped = bound_interactive_tools([original], "https://site.test", "https://site.test/", {},
+                                       before_browser=require_identity)[0]
+    token = _invoking.set(True)
+    try:
+        events = [event async for event in wrapped.stream({"toolUseId": "remote", "input": {}}, {})]
+    finally:
+        _invoking.reset(token)
+    assert calls == ["identity"]
+    assert events[0]["tool_result"]["status"] == "error"
+
+
+@pytest.mark.asyncio
 async def test_runtime_navigation_requires_controller_bound_url():
     calls = []
     async def stream(use, state, **kwargs):

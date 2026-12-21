@@ -31,6 +31,7 @@ CLI can preserve its existing report generation and cleanup behavior.
 """
 
 import asyncio
+import copy
 import hashlib
 import inspect
 import ipaddress
@@ -1516,11 +1517,41 @@ class AuthenticationSetupResult:
     credential_ids: tuple[str, ...] = ()
     reason: str = ""
     browser_identity_generation: int | None = None
-    authentication_context_generation: int | None = None
+    # Per-credential HTTP context generations, keyed by credential_id.
+    # HTTP generations are validated independently per
+    # (operation, target, credential), so a single scalar cannot represent a
+    # multi-credential setup: browser-verified setups record one entry per
+    # browser-verified credential. A missing entry means no generation was
+    # stamped for that credential, and identity checks fail closed on it.
+    # No scalar fallback is kept: every consumer checks the credential's
+    # own entry via :meth:`authentication_context_generation_for`.
+    authentication_context_generations: tuple[tuple[str, int], ...] = ()
+    # Per-credential targets captured at stamping time from the setup
+    # request's credential records, so identity checks can compare each
+    # credential's live HTTP generation against its own target instead of
+    # a shared caller-supplied target. A missing entry falls back to the
+    # caller's target (or, when unknown, skips the live comparison).
+    credential_targets: tuple[tuple[str, str], ...] = ()
 
     @property
     def ready(self) -> bool:
         return self.status in {"reused", "established", "partial"}
+
+    def authentication_context_generation_for(self, credential_id: str) -> int | None:
+        """Return the recorded HTTP generation for one credential, if stamped."""
+
+        for recorded_id, generation in self.authentication_context_generations:
+            if recorded_id == credential_id:
+                return generation
+        return None
+
+    def credential_target_for(self, credential_id: str) -> str | None:
+        """Return the target stamped for one credential, if recorded."""
+
+        for recorded_id, target in self.credential_targets:
+            if recorded_id == credential_id and target:
+                return target
+        return None
 
 
 @dataclass(frozen=True)
@@ -1700,7 +1731,9 @@ class MultiAgentWorkflowController:
         self._last_assessment_health: dict[str, Any] | None = None
         self._last_operation_state_snapshot: dict[str, Any] = {}
         self._authentication_setup_results: dict[str, AuthenticationSetupResult] = {}
-        self._authentication_refresh_attempts: set[tuple[str, str]] = set()
+        # Keyed by (task_uid, credential_id, browser_required) so an HTTP-only
+        # success never discards a browser-required attempt (and vice versa).
+        self._authentication_refresh_attempts: set[tuple[str, str, bool]] = set()
         set_health_provider = getattr(self.runtime.callback_handler, "set_operation_health_provider", None)
         if callable(set_health_provider):
             set_health_provider(self._operation_health_snapshot)
@@ -5262,9 +5295,15 @@ class MultiAgentWorkflowController:
         return result
 
     def _perform_authenticated_context_refresh(
-        self, plan: OperationPlan, task: Task, credential_id: str
+        self, plan: OperationPlan, task: Task, credential_id: str, *, require_browser_identity: bool = False,
     ) -> dict[str, str]:
-        """Refresh one task-bound credential without returning authentication material."""
+        """Refresh one task-bound credential without returning authentication material.
+
+        HTTP context validity alone never satisfies a browser-identity requirement:
+        when the task explores through the browser (interactive discovery or an
+        explicit caller requirement) the worker must also report browser identity
+        verification, and the resulting setup records both generations.
+        """
 
         bound_ids = task.auth_context.get("credential_ids", ()) if isinstance(task.auth_context, dict) else ()
         try:
@@ -5274,7 +5313,6 @@ class MultiAgentWorkflowController:
             return {"status": "unavailable", "reason": "authorization_unavailable"}
         if credential_id not in bound_ids or credential_id not in authorized_ids:
             return {"status": "unavailable", "reason": "not_authorized"}
-        key = (task.task_uid, credential_id)
         try:
             setup = self._authentication_setup_request(plan, task)
             credential = next(
@@ -5283,8 +5321,14 @@ class MultiAgentWorkflowController:
             if credential is None:
                 return {"credential_id": credential_id, "status": "unavailable", "reason": "credential_unavailable"}
             target = credential["target"]
-            interactive = bool(task.recovery_context.get("interactive_discovery"))
-            if not interactive and authentication_context_is_valid(self.runtime.operation_id, target, credential_id):
+            browser_required = bool(task.recovery_context.get("interactive_discovery")) or require_browser_identity
+            # Separate attempt state per requirement: the HTTP-only `reused`
+            # early return below discards only the browser_required=False
+            # entry, so it cannot reset a retained browser-required attempt.
+            key = (task.task_uid, credential_id, browser_required)
+            if not browser_required and authentication_context_is_valid(
+                self.runtime.operation_id, target, credential_id,
+            ):
                 self._authentication_refresh_attempts.discard(key)
                 return {"credential_id": credential_id, "status": "ready", "reason": "reused"}
             if key in self._authentication_refresh_attempts:
@@ -5309,21 +5353,34 @@ class MultiAgentWorkflowController:
             ready = result.browser_session_ready and authentication_context_is_valid(
                 self.runtime.operation_id, target, credential_id
             )
-            if interactive:
+            browser_record_usable = False
+            if browser_required:
                 ready = ready and result.browser_identity_verified
                 if ready:
                     from modules.tools.browser import browser_identity_generation
 
-                    self._record_authentication_setup(
-                        task, AuthenticationSetupResult(
-                            "established", (credential_id,),
-                            browser_identity_generation=browser_identity_generation(),
-                            authentication_context_generation=authentication_context_generation(
-                                self.runtime.operation_id, target, credential_id,
-                            ),
-                        ), setup,
+                    generation = authentication_context_generation(
+                        self.runtime.operation_id, target, credential_id,
                     )
-            if ready:
+                    recorded = AuthenticationSetupResult(
+                        "established", (credential_id,),
+                        browser_identity_generation=browser_identity_generation(),
+                        authentication_context_generations=(
+                            ((credential_id, generation),) if generation is not None else ()
+                        ),
+                        credential_targets=((credential_id, target),),
+                    )
+                    self._record_authentication_setup(task, recorded, setup)
+                    # Release the bounded-recovery marker only when the
+                    # recorded setup actually yields a current identity. A
+                    # missing generation lookup (empty generations tuple) or
+                    # a browser generation that changed before recheck must
+                    # retain the attempt, so the next dispatch returns
+                    # unavailable instead of re-running the worker unboundedly.
+                    browser_record_usable = self._setup_result_is_current(
+                        recorded, task, credential_id, target,
+                    )
+            if ready and (not browser_required or browser_record_usable):
                 self._authentication_refresh_attempts.discard(key)
             return {
                 "credential_id": credential_id,
@@ -5338,6 +5395,234 @@ class MultiAgentWorkflowController:
                 self._task_label(task), credential_id, type(error).__name__,
             )
             return {"credential_id": credential_id, "status": "unavailable", "reason": "worker_error"}
+
+    def _task_authorized_credential_ids(self, task: Task) -> set[str]:
+        """Return credentials the durable authorization table grants this task, fail-closed."""
+        try:
+            store = _get_database_store()
+            return {str(item) for item in store.credential_ids_authorized_by_task(
+                self.runtime.operation_id, task.task_uid,
+            )}
+        except Exception:
+            return set()
+
+    def _setup_result_is_current(
+        self, setup: AuthenticationSetupResult | None, task: Task, credential_id: str,
+        target: str | None = None,
+    ) -> bool:
+        """Check one recorded setup against structured authorization and live generations."""
+        auth_context = task.auth_context if isinstance(task.auth_context, dict) else {}
+        if auth_context.get("mode") != "authenticated":
+            return False
+        bound_ids = {str(item) for item in auth_context.get("credential_ids", ())}
+        # The setup must cover the full bound set, so every bound credential
+        # must be durably authorized, not only the one being checked.
+        if credential_id not in bound_ids or not bound_ids <= self._task_authorized_credential_ids(task):
+            return False
+        if (
+            setup is None or setup.status != "established"
+            or setup.browser_identity_generation is None
+            or setup.authentication_context_generation_for(credential_id) is None
+            or set(setup.credential_ids) != bound_ids
+        ):
+            return False
+        from modules.tools.browser import browser_identity_generation
+
+        if setup.browser_identity_generation != browser_identity_generation():
+            return False
+        if not target:
+            return True
+        return setup.authentication_context_generation_for(credential_id) == authentication_context_generation(
+            self.runtime.operation_id, target, credential_id,
+        )
+
+    def _browser_identity_is_current(
+        self, task: Task, credential_id: str, target: str | None = None,
+    ) -> bool:
+        """Check browser generation and credential binding from structured authorization.
+
+        A recorded ``reused`` or HTTP-only ``established`` setup never counts:
+        the setup must have been recorded by a browser-verified refresh or
+        worker run, its credential set must equal the task's authenticated
+        ``auth_context`` binding, that credential must also be authorized in
+        ``credential_task_authorizations``, and both recorded generations
+        must match the live browser and HTTP context. The HTTP generation is
+        compared per credential: each bound credential must have its own
+        recorded generation matching its own live
+        ``authentication_context_generation`` for ``target``. A missing
+        per-credential entry fails closed. When ``target`` is unknown the
+        live HTTP generation comparison is skipped, but the recorded
+        per-credential entry, browser generation, and binding checks still
+        apply. Callers checking every bound credential should use
+        :meth:`_browser_identity_is_current_for_all_bound`, which resolves
+        each credential's own target; this single-credential check uses the
+        supplied ``target`` as given.
+        """
+        setup = self._authentication_setup_results.get(task.task_uid)
+        return self._setup_result_is_current(setup, task, credential_id, target)
+
+    def _bound_credential_targets(
+        self, task: Task, bound_ids: list[str], *, plan: OperationPlan | None = None,
+        fallback: str | None = None,
+    ) -> dict[str, str | None]:
+        """Resolve each bound credential's own target from structured setup data.
+
+        Stamping records a credential's target from its setup-request
+        credential record, so the check side resolves targets in the same
+        order: first the recorded setup's ``credential_targets`` captured at
+        stamping time, then the setup request rebuilt from the current plan
+        (falling back to the controller state's plan when no plan is given).
+        Only credentials still unresolved after both sources use the
+        caller-supplied ``fallback`` target, preserving the previous
+        single-target behaviour when per-credential targets genuinely cannot
+        be resolved. Resolution failures fail closed to the fallback rather
+        than raising, and never invent a target.
+        """
+        resolved: dict[str, str | None] = {credential_id: None for credential_id in bound_ids}
+        setup_results = getattr(self, "_authentication_setup_results", None)
+        setup = setup_results.get(task.task_uid) if isinstance(setup_results, dict) else None
+        if setup is not None:
+            for credential_id in bound_ids:
+                target = setup.credential_target_for(credential_id)
+                if target:
+                    resolved[credential_id] = target
+        if any(not resolved[credential_id] for credential_id in bound_ids):
+            effective_plan = plan
+            if effective_plan is None:
+                try:
+                    effective_plan = self.state.get_plan()
+                except Exception:
+                    effective_plan = None
+            setup_request = getattr(self, "_authentication_setup_request", None)
+            if effective_plan is not None and callable(setup_request):
+                try:
+                    request = setup_request(effective_plan, task)
+                except Exception:
+                    request = None
+                for credential in getattr(request, "credentials", ()) or ():
+                    if not isinstance(credential, dict):
+                        continue
+                    credential_id = str(credential.get("credential_id") or "")
+                    target = str(credential.get("target") or "")
+                    if credential_id in resolved and not resolved[credential_id] and target:
+                        resolved[credential_id] = target
+        return {credential_id: resolved[credential_id] or fallback for credential_id in bound_ids}
+
+    def _browser_identity_is_current_for_all_bound(
+        self, task: Task, target: str | None = None, *, plan: OperationPlan | None = None,
+    ) -> bool:
+        """Require a browser-verified setup covering every bound credential.
+
+        The browser session is single-valued, so a multi-credential task is
+        current only when one recorded setup matches the full bound set and
+        both generations check out for every bound credential. Checking only
+        one credential would let an unbound or stale credential ride on
+        another credential's verified setup. Each credential's live HTTP
+        generation is compared against that credential's own target (see
+        :meth:`_bound_credential_targets`), not the shared caller-supplied
+        ``target``; the shared target is only a fallback when a credential's
+        own target cannot be resolved.
+        """
+        auth_context = task.auth_context if isinstance(task.auth_context, dict) else {}
+        bound_ids = [str(item) for item in auth_context.get("credential_ids", ())] if (
+            auth_context.get("mode") == "authenticated"
+        ) else []
+        if not bound_ids:
+            return False
+        targets = self._bound_credential_targets(task, bound_ids, plan=plan, fallback=target)
+        return all(
+            self._browser_identity_is_current(task, credential_id, targets[credential_id])
+            for credential_id in bound_ids
+        )
+
+    async def _ensure_browser_identity(
+        self, plan: OperationPlan, task: Task, target: str | None = None,
+    ) -> None:
+        """Verify browser identity before exploration, reusing bounded refresh.
+
+        A currently verified setup for the full bound credential set passes
+        without a refresh. A single-credential task then reuses bounded
+        refresh for one credential. A multi-credential task with no such
+        verified setup is blocked instead of refreshing ambiguously by
+        picking one credential. HTTP-only context validity is not accepted
+        as a substitute for browser identity.
+        """
+        auth_context = task.auth_context if isinstance(task.auth_context, dict) else {}
+        bound_ids = [str(item) for item in auth_context.get("credential_ids", ())] if (
+            auth_context.get("mode") == "authenticated"
+        ) else []
+        if not bound_ids:
+            raise ValueError("browser_identity_unavailable")
+        if self._browser_identity_is_current_for_all_bound(task, target, plan=plan):
+            return
+        if len(bound_ids) != 1:
+            raise ValueError("browser_identity_unavailable")
+        credential_id = bound_ids[0]
+        refreshed = await asyncio.to_thread(
+            self._perform_authenticated_context_refresh,
+            plan, task, credential_id, require_browser_identity=True,
+        )
+        if refreshed.get("status") != "ready" or not self._browser_identity_is_current_for_all_bound(
+            task, target, plan=plan,
+        ):
+            raise ValueError("browser_identity_unverified")
+
+    def _wrap_browser_identity_guard(
+        self, tools: list[Any], plan: OperationPlan, task: Task,
+    ) -> list[Any]:
+        """Gate plain ``browser_*`` dispatch on verified identity for normal tasks.
+
+        Interactive discovery already gates dispatch through
+        ``bound_interactive_tools``; this applies the same controller-owned
+        check (without interactive limits) to authenticated tasks whose
+        prompt-selected tools include browser exploration. Recovery cycles
+        reuse the resolved tool list, so the guard re-checks on every
+        dispatch and publication-only cycles never reach it.
+        """
+        auth_context = task.auth_context if isinstance(task.auth_context, dict) else {}
+        bound_ids = [str(item) for item in auth_context.get("credential_ids", ())] if (
+            auth_context.get("mode") == "authenticated"
+        ) else []
+        # Multi-credential authenticated tasks are wrapped too: the guard
+        # passes only a verified setup covering the full bound set and
+        # otherwise blocks, rather than dispatching ungated or silently
+        # picking one credential.
+        if not bound_ids or not any(
+            get_tool_name(item).startswith("browser_") and callable(getattr(item, "stream", None))
+            for item in tools
+        ):
+            return tools
+        supplemental = task.recovery_context.get("supplemental_inventory")
+        target = supplemental.get("target") if isinstance(supplemental, dict) else None
+        if not target:
+            values = self._task_executable_target_values(plan, task)
+            target = values[0] if len(values) == 1 else None
+        guarded = []
+        for original in tools:
+            if not get_tool_name(original).startswith("browser_") or not callable(
+                getattr(original, "stream", None),
+            ):
+                guarded.append(original)
+                continue
+            wrapped = copy.copy(original)
+
+            def stream_for(tool):
+                async def stream(tool_use, invocation_state, **kwargs):
+                    try:
+                        await self._ensure_browser_identity(plan, task, target)
+                    except ValueError as error:
+                        yield ToolResultEvent({
+                            "toolUseId": str(tool_use.get("toolUseId", "")), "status": "error",
+                            "content": [{"text": str(error)}],
+                        }, exception=error)
+                        return
+                    async for event in tool.stream(tool_use, invocation_state, **kwargs):
+                        yield event
+                return stream
+
+            wrapped.stream = stream_for(original)
+            guarded.append(wrapped)
+        return guarded
 
     def _build_refresh_authenticated_context_tool(self, plan: OperationPlan, task: Task) -> Any:
         """Expose an opaque refresh request without granting executor credential checkout."""
@@ -5480,29 +5765,11 @@ class MultiAgentWorkflowController:
             from modules.operation_plugins.web.interactive_limits import bound_interactive_tools
 
             context = task.recovery_context["interactive_discovery"]
-            async def require_browser_identity():
-                from modules.tools.browser import browser_identity_generation
+            supplemental = task.recovery_context.get("supplemental_inventory")
+            browser_target = supplemental.get("target") if isinstance(supplemental, dict) else None
 
-                setup = self._authentication_setup_results.get(task.task_uid)
-                if (setup is not None and setup.status == "established"
-                        and setup.browser_identity_generation == browser_identity_generation()
-                        and (
-                            setup.authentication_context_generation is None
-                            or setup.authentication_context_generation == authentication_context_generation(
-                                self.runtime.operation_id,
-                                str(task.recovery_context["supplemental_inventory"]["target"]),
-                                str(bound_ids[0]),
-                            )
-                        )
-                        and set(setup.credential_ids) == set(bound_ids)):
-                    return
-                if len(bound_ids) != 1:
-                    raise ValueError("interactive_browser_identity_unavailable")
-                refreshed = await asyncio.to_thread(
-                    self._perform_authenticated_context_refresh, plan, task, str(bound_ids[0]),
-                )
-                if refreshed.get("status") != "ready":
-                    raise ValueError("interactive_browser_identity_unverified")
+            async def require_browser_identity():
+                await self._ensure_browser_identity(plan, task, browser_target)
 
             from modules.tools.browser import interactive_navigation_state
 
@@ -5512,6 +5779,8 @@ class MultiAgentWorkflowController:
                 on_limit=lambda: self._retain_interactive_limit(task),
                 navigation_state=interactive_navigation_state,
             )
+        elif any(get_tool_name(item).startswith("browser_") for item in tools):
+            tools = self._wrap_browser_identity_guard(tools, plan, task)
         return tools
 
     def _retain_interactive_limit(self, task: Task) -> None:
@@ -12278,8 +12547,11 @@ Return JSON exactly: {response_schema}.
                             "credential_ids": list(credential_ids),
                             **({"browser_identity_generation": result.browser_identity_generation}
                                if result.browser_identity_generation is not None else {}),
-                            **({"authentication_context_generation": result.authentication_context_generation}
-                               if result.authentication_context_generation is not None else {}),
+                            **({"authentication_context_generations":
+                                dict(result.authentication_context_generations)}
+                               if result.authentication_context_generations else {}),
+                            **({"credential_targets": dict(result.credential_targets)}
+                               if result.credential_targets else {}),
                         }
                     },
                 )
@@ -12312,7 +12584,7 @@ Return JSON exactly: {response_schema}.
             "credential_ids": list(credential_ids),
             "credential_count": len(credential_ids),
             "browser_identity_generation": result.browser_identity_generation,
-            "authentication_context_generation": result.authentication_context_generation,
+            "authentication_context_generations": dict(result.authentication_context_generations),
             "comparison": setup.comparison if setup else task.recovery_context.get(
                 "authentication_requirement", {},
             ).get("comparison", "none"),
@@ -14043,6 +14315,9 @@ expose session material or secret values in text, artifacts, observations, or ta
                     bindings_by_target[target] = bindings
                 worker_runs: dict[str, int] = {}
                 refreshable_ids = set(valid_ids)
+                # HTTP context validity alone never establishes browser identity;
+                # only a worker run that verified the browser session counts.
+                browser_verified_ids: set[str] = set()
                 worker_ran = False
                 for sweep in range(2):
                     for credential in setup.credentials:
@@ -14078,6 +14353,8 @@ expose session material or secret values in text, artifacts, observations, or ta
                                 )
                             if authentication_context_is_valid(self.runtime.operation_id, target, credential_id):
                                 refreshable_ids.add(credential_id)
+                                if worker_result.browser_identity_verified:
+                                    browser_verified_ids.add(credential_id)
                                 self._log_workflow(
                                     "authentication credential refresh task=%s credential=%s result=valid attempt=%s/2",
                                     self._task_label(task), credential_id, worker_runs[credential_id],
@@ -14181,22 +14458,44 @@ expose session material or secret values in text, artifacts, observations, or ta
                 task, AuthenticationSetupResult("failed", reason="task_authorization_failed"), setup,
             )
         interactive = bool(task.recovery_context.get("interactive_discovery"))
+        # Only browser-verified credentials may stamp browser generations.
+        # An HTTP-valid context recorded as "established" without generations
+        # lets the pre-exploration guard run bounded refresh instead of
+        # mistaking HTTP authentication for browser identity.
+        browser_verified = bool(interactive and credential_ids and set(credential_ids) <= browser_verified_ids)
         browser_generation = None
-        if interactive:
+        if browser_verified:
             from modules.tools.browser import browser_identity_generation
 
             browser_generation = browser_identity_generation()
-        context_generation = None
-        if valid_ids:
-            first = next(credential for credential in setup.credentials if credential["credential_id"] == valid_ids[0])
-            context_generation = authentication_context_generation(
-                self.runtime.operation_id, first["target"], valid_ids[0],
-            )
+        # Stamp each browser-verified credential's own live HTTP generation,
+        # using that credential's own target. A single first-credential value
+        # cannot represent credentials validated independently.
+        context_generations: tuple[tuple[str, int], ...] = ()
+        credential_targets: tuple[tuple[str, str], ...] = ()
+        if browser_verified and len(valid_ids) == len(credential_ids):
+            recorded: list[tuple[str, int]] = []
+            recorded_targets: list[tuple[str, str]] = []
+            for credential_id in valid_ids:
+                if credential_id not in browser_verified_ids:
+                    continue
+                credential = next(
+                    item for item in setup.credentials if item["credential_id"] == credential_id
+                )
+                recorded_targets.append((credential_id, credential["target"]))
+                generation = authentication_context_generation(
+                    self.runtime.operation_id, credential["target"], credential_id,
+                )
+                if generation is not None:
+                    recorded.append((credential_id, generation))
+            context_generations = tuple(recorded)
+            credential_targets = tuple(recorded_targets)
         result = (
             AuthenticationSetupResult(
                 "established", valid_ids,
                 browser_identity_generation=browser_generation,
-                authentication_context_generation=context_generation,
+                authentication_context_generations=context_generations,
+                credential_targets=credential_targets,
             )
             if len(valid_ids) == len(credential_ids)
             else AuthenticationSetupResult(
@@ -22982,12 +23281,18 @@ tools and durable evidence before relying on it."""
                 task, remote_candidates, self.runtime.operation_id,
             ) if remote_candidates else [])
             remote = [(outcome, frozenset({"request"})) for outcome, _capabilities in remote]
-            setup = self._authentication_setup_results.get(task.task_uid)
-            from modules.tools.browser import browser_identity_generation
-
-            if (setup is None or setup.status != "established"
-                    or setup.browser_identity_generation != browser_identity_generation()
-                    or set(setup.credential_ids) != set(task.auth_context.get("credential_ids", []))):
+            # Browser navigation counts as authenticated execution evidence
+            # only under the same identity check as pre-exploration dispatch:
+            # authenticated mode, durable authorization for every bound
+            # credential, a browser-verified setup matching the full bound
+            # set, and both live generations. HTTP-only validity is not enough.
+            supplemental = task.recovery_context.get("supplemental_inventory")
+            target = supplemental.get("target") if isinstance(supplemental, dict) else None
+            if not target:
+                discovery = task.recovery_context.get("interactive_discovery")
+                parsed = urlparse(str(discovery.get("url"))) if isinstance(discovery, dict) else None
+                target = f"{parsed.scheme}://{parsed.netloc}" if parsed and parsed.scheme and parsed.netloc else None
+            if not self._browser_identity_is_current_for_all_bound(task, target):
                 return remote
             return remote + [(outcome, capabilities) for outcome, capabilities in candidates
                     if outcome.tool_name == "browser_goto_url" and "request" in capabilities]

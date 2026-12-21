@@ -221,20 +221,30 @@ def test_interactive_discovery_is_separate_and_idempotent(module):
     (True, "browser_goto_url", True), (False, "browser_goto_url", False),
     (True, "authenticated_http_request", False), (True, "shell", False),
 ])
-def test_interactive_execution_requires_browser_identity_and_navigation(established, tool, expected):
+def test_interactive_execution_requires_browser_identity_and_navigation(monkeypatch, established, tool, expected):
     from modules.agents.multi_agent_workflow import AuthenticationSetupResult, MultiAgentWorkflowController
     from modules.handlers.tool_recovery import ToolOutcomeJournal
 
     controller = MultiAgentWorkflowController.__new__(MultiAgentWorkflowController)
-    controller.runtime = SimpleNamespace(config=SimpleNamespace(module="web"))
+    controller.runtime = SimpleNamespace(config=SimpleNamespace(module="web"), operation_id="OP")
     from modules.tools.browser import browser_identity_generation
 
     controller._authentication_setup_results = {
         "ui": AuthenticationSetupResult("established" if established else "reused", ("A",),
-                                        browser_identity_generation=browser_identity_generation()),
+                                        browser_identity_generation=browser_identity_generation(),
+                                        authentication_context_generations=(("A", 7),) if established else ()),
     }
-    task = SimpleNamespace(task_uid="ui", auth_context={"credential_ids": ["A"]},
+    task = SimpleNamespace(task_uid="ui", auth_context={"mode": "authenticated", "credential_ids": ["A"]},
                            recovery_context={"interactive_discovery": {"url": "https://site.test/a"}})
+    if established:
+        # Give the established case a genuinely current identity: durable
+        # authorization for "A" and a recorded HTTP generation matching the
+        # live generation for the resolved target (https://site.test).
+        monkeypatch.setattr("modules.agents.multi_agent_workflow.authentication_context_generation",
+                            lambda *_: 7)
+        monkeypatch.setattr("modules.agents.multi_agent_workflow._get_database_store", lambda: SimpleNamespace(
+            credential_ids_authorized_by_task=lambda *_: ["A"],
+        ))
     journal = ToolOutcomeJournal()
     outcome = journal.append(tool_use_id="visit", tool_name=tool, success=True, correctable=False,
                              tool_input={"url": "https://site.test/a"}, output="page")

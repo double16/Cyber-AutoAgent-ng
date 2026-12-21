@@ -145,6 +145,8 @@ def bound_interactive_tools(
                 try:
                     if budget.exhausted:
                         budget.remaining()
+                    if before_browser is not None:
+                        await before_browser()
                     if is_remote:
                         from modules.tools.mapping_material import _invoking
 
@@ -163,8 +165,6 @@ def bound_interactive_tools(
                         entry = _resolve(arguments["material_ref"])
                         arguments = {"url": entry.values["url"]}
                         charged_name = "browser_goto_url"
-                    elif before_browser is not None:
-                        await before_browser()
                     if navigation_state is not None and tool_name.startswith("browser_"):
                         budget.observe_navigation(await navigation_state())
                     remaining = budget.admit(charged_name, arguments)
