@@ -13,6 +13,13 @@ from urllib.parse import urljoin, urlparse, urlunparse
 from strands import tool
 
 from modules.tools.artifact import resolve_operation_artifact_path
+from modules.tools.artifact_lineage import (
+    BUNDLE_ANALYSIS,
+    INVENTORY_CONVERSION,
+    json_artifact_digest,
+    lineage_to_payload,
+    make_lineage_link,
+)
 from modules.tools.client_auth_extraction import extract_storage_header_bindings
 from modules.tools.client_request_extraction import extract_client_requests
 from modules.tools.memory import canonical_artifact_reference
@@ -350,8 +357,45 @@ def client_bundle_inventory(
     attach_client_bundle_evidence(manifest, extraction_payload)
     manifest["route_candidates"] = extracted["route_candidates"]
     manifest_result = write_inventory_manifest(inventory_manifest, manifest)
+    source_digest = hashlib.sha256(source_bytes).hexdigest()
+    extraction_digest = json_artifact_digest(extraction_payload)
+    lineage = [
+        link
+        for link in (
+            make_lineage_link(
+                input_ref=source_ref,
+                output_ref=extraction_ref,
+                producer_role=BUNDLE_ANALYSIS,
+                input_digest=source_digest,
+                output_digest=extraction_digest,
+                subject=canonical_target,
+            ),
+            *(
+                [make_lineage_link(
+                    input_ref=source_ref,
+                    output_ref=formatted_ref,
+                    producer_role=BUNDLE_ANALYSIS,
+                    input_digest=source_digest,
+                    output_digest=hashlib.sha256(formatted_bytes).hexdigest(),
+                    subject=canonical_target,
+                )]
+                if formatted_ref is not None and formatted_bytes is not None
+                else []
+            ),
+            make_lineage_link(
+                input_ref=extraction_ref,
+                output_ref=manifest_result["artifact_ref"],
+                producer_role=INVENTORY_CONVERSION,
+                input_digest=extraction_digest,
+                output_digest=manifest_result.get("sha256"),
+                subject=canonical_target,
+            ),
+        )
+        if link is not None
+    ]
     return json.dumps(
         {
+            "artifact_lineage": lineage_to_payload(lineage),
             "extraction_artifact": extraction_ref,
             "inventory_manifest": manifest_result,
             "formatted_artifact": formatted_ref,

@@ -39,6 +39,12 @@ from strands import tool
 from tldextract import tldextract
 
 from modules import __version__
+from modules.tools.artifact_lineage import (
+    BROWSER_CAPTURE,
+    artifact_lineage_marker,
+    file_digest,
+    make_lineage_link,
+)
 from modules.tools.browser_stagehand import REDIRECT_STATUSES, StagehandConfig
 from modules.tools.browser_stagehand import BrowserSession as Stagehand
 
@@ -62,6 +68,28 @@ _FORM_CONTROL_DIAGNOSTIC_LIMIT = 100
 _FORM_ACTION_EVENT_CAPTURE_KEY = "__cyber_autoagent_form_action_events__"
 _ACTION_RESULT_FIELD_MISSING = object()
 _LAST_INTERACTION_RECEIPTS: list[dict[str, Any]] = []
+_HAR_SAVED_PATTERN = re.compile(r"\[Full HAR saved to ([^\]]+)\]")
+
+
+def _browser_capture_marker(path: str, subject: str = "") -> str:
+    """Return a controller-only lineage marker for one browser-captured file."""
+
+    if not path or not os.path.isfile(path):
+        return ""
+    link = make_lineage_link(
+        output_ref=f"artifact:{path}",
+        producer_role=BROWSER_CAPTURE,
+        output_digest=file_digest(path),
+        subject=subject,
+    )
+    return artifact_lineage_marker([link]) if link is not None else ""
+
+
+def _har_lineage_marker(summary: str) -> str:
+    """Return lineage for a HAR file named in a capture summary, if present."""
+
+    match = _HAR_SAVED_PATTERN.search(summary or "")
+    return _browser_capture_marker(match.group(1)) if match else ""
 
 
 class BrowserTabAmbiguity(RuntimeError):
@@ -1785,7 +1813,7 @@ async def browser_goto_url(url: str):
                 ) as interaction_context:
                     async with browser.timeout():
                         await browser.page.goto(url)
-                    snapshot = await _save_rendered_page(browser)
+                    snapshot = await _save_rendered_page(browser, subject=url)
 
                     observations = "\n".join(
                         obs.description for obs in await browser.page.observe(
@@ -1795,7 +1823,10 @@ async def browser_goto_url(url: str):
                             )
                     )
                     summary = await interaction_context.summarize()
-                    return f"<observations>\n{observations}\n</observations>\n{snapshot}\n{summary}"
+                    har_marker = _har_lineage_marker(summary)
+                    return f"<observations>\n{observations}\n</observations>\n{snapshot}\n{summary}" + (
+                        f"\n{har_marker}" if har_marker else ""
+                    )
 
             return await browser.run_in_browser_loop(_impl)
 
@@ -1842,7 +1873,7 @@ async def browser_goto_url(url: str):
         return await _http_fallback("retry attempts exhausted")
 
 
-async def _save_rendered_page(browser: BrowserService) -> str:
+async def _save_rendered_page(browser: BrowserService, subject: str = "") -> str:
     """Save the current DOM before another interaction can replace it."""
 
     if not browser.artifacts_dir:
@@ -1852,7 +1883,8 @@ async def _save_rendered_page(browser: BrowserService) -> str:
     html_artifact_file = os.path.join(browser.artifacts_dir, f"browser_page_{time.time_ns()}.html")
     with open(html_artifact_file, "w", encoding="utf-8") as artifact:
         artifact.write(page_html)
-    return f"HTML content saved to artifact: {html_artifact_file}"
+    marker = _browser_capture_marker(html_artifact_file, subject)
+    return f"HTML content saved to artifact: {html_artifact_file}" + (f"\n{marker}" if marker else "")
 
 
 @tool
@@ -1906,7 +1938,12 @@ async def browser_take_screenshot() -> str:
             logger.warning("browser_take_screenshot: %s", message)
             return message
         logger.info("browser_take_screenshot: %s", screenshot_artifact_file)
-        return f"Screenshot saved to artifact: {screenshot_artifact_file}"
+        try:
+            subject = str(browser.page.url)
+        except Exception:
+            subject = ""
+        marker = _browser_capture_marker(screenshot_artifact_file, subject)
+        return f"Screenshot saved to artifact: {screenshot_artifact_file}" + (f"\n{marker}" if marker else "")
 
 
 @tool
@@ -2247,7 +2284,10 @@ async def browser_perform_action(
                 f"{json.dumps({'final_url': final_url, **page_change}, sort_keys=True)}\n"
                 "</page_change_result>"
             )
-        return f"<observations>\n{observations}\n</observations>\n{summary}{page_change_result}"
+        har_marker = _har_lineage_marker(summary)
+        return f"<observations>\n{observations}\n</observations>\n{summary}{page_change_result}" + (
+            f"\n{har_marker}" if har_marker else ""
+        )
 
 
 @tool

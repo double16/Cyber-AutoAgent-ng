@@ -14,6 +14,14 @@ from modules.tools.api_contract_inventory import (
     parse_api_document,
     parse_schema_document,
 )
+from modules.tools.artifact_lineage import (
+    API_ACQUISITION,
+    AUTHENTICATED_ACQUISITION,
+    INVENTORY_CONVERSION,
+    json_artifact_digest,
+    lineage_to_payload,
+    make_lineage_link,
+)
 from modules.tools.client_bundle_inventory import _write_json_artifact
 from modules.tools.http_request import http_request
 from modules.tools.mapping_http_retry import mapping_get_with_retry
@@ -99,6 +107,8 @@ async def api_manifest_inventory(
     candidates = manifest_candidates(target, endpoints or [], references or [])
     captures, documents, queue, visited = [], {}, list(candidates), set()
     reference_urls = set()
+    acquisition_role = AUTHENTICATED_ACQUISITION if context["mode"] == "authenticated" else API_ACQUISITION
+    lineage = []
 
     async def fetch(url):
         if context["mode"] == "authenticated":
@@ -147,6 +157,13 @@ async def api_manifest_inventory(
             document_key = hashlib.sha256((url + json.dumps(context, sort_keys=True)).encode()).hexdigest()
             document_ref = _write_json_artifact(f"artifacts/api_contracts/{document_key}.json", document)
             capture["artifact_ref"] = document_ref
+            if link := make_lineage_link(
+                output_ref=document_ref,
+                producer_role=acquisition_role,
+                output_digest=json_artifact_digest(document),
+                subject=url,
+            ):
+                lineage.append(link)
             documents[url] = document
             refs = [urljoin(url, ref) for ref in external_references(document)]
             reference_urls.update(refs)
@@ -210,6 +227,16 @@ async def api_manifest_inventory(
     manifest["acquisition_summary"] = summary
     result = write_inventory_manifest(output_file, manifest)
     result["acquisition_summary"] = summary
+    for source_ref, _source_manifest in sources:
+        if link := make_lineage_link(
+            input_ref=source_ref,
+            output_ref=result["artifact_ref"],
+            producer_role=INVENTORY_CONVERSION,
+            output_digest=result.get("sha256"),
+            subject=target,
+        ):
+            lineage.append(link)
+    result["artifact_lineage"] = lineage_to_payload(lineage)
     return json.dumps(result)
 
 
@@ -259,4 +286,31 @@ async def mapping_fetch_artifact(url: str, output_file: str, credential_id: str 
             "acquisition_attempts": response["acquisition_attempts"],
         },
     )
-    return json.dumps({"artifact_ref": source_ref, "context_ref": context_ref, "status": status})
+    role = AUTHENTICATED_ACQUISITION if context["mode"] == "authenticated" else API_ACQUISITION
+    lineage = [
+        link
+        for link in (
+            make_lineage_link(
+                output_ref=source_ref,
+                producer_role=role,
+                output_digest=hashlib.sha256(body).hexdigest(),
+                subject=url,
+            ),
+            make_lineage_link(
+                input_ref=source_ref,
+                output_ref=context_ref,
+                producer_role=role,
+                input_digest=hashlib.sha256(body).hexdigest(),
+                subject=url,
+            ),
+        )
+        if link is not None
+    ]
+    return json.dumps(
+        {
+            "artifact_ref": source_ref,
+            "context_ref": context_ref,
+            "status": status,
+            "artifact_lineage": lineage_to_payload(lineage),
+        }
+    )

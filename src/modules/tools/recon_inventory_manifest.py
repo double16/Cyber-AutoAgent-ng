@@ -16,6 +16,12 @@ from urllib.parse import parse_qsl, urljoin, urlparse, urlunparse
 from strands import tool
 
 from modules.tools.api_contract_inventory import api_document_records, contract_inventory
+from modules.tools.artifact_lineage import (
+    INVENTORY_CONVERSION,
+    file_digest,
+    lineage_to_payload,
+    make_lineage_link,
+)
 from modules.tools.inventory_provenance import merge_operation_provenance, set_operation_provenance
 
 SUPPORTED_RECON_FORMATS = (
@@ -917,6 +923,25 @@ def write_inventory_manifest(path: str, manifest: dict[str, Any]) -> dict[str, A
     }
 
 
+def _conversion_lineage(source_artifact: str, source_ref: str, result: dict[str, Any]) -> list[dict[str, Any]]:
+    """Record one explicit conversion link for a written inventory manifest."""
+
+    try:
+        from modules.tools.artifact import resolve_operation_artifact_path
+
+        input_digest = file_digest(resolve_operation_artifact_path(source_artifact))
+    except (OSError, TypeError, ValueError):
+        input_digest = None
+    link = make_lineage_link(
+        input_ref=source_ref,
+        output_ref=str(result.get("artifact_ref") or ""),
+        producer_role=INVENTORY_CONVERSION,
+        input_digest=input_digest,
+        output_digest=result.get("sha256"),
+    )
+    return lineage_to_payload([link]) if link is not None else []
+
+
 def _inventory_manifest_output_path(path: str) -> str:
     """Resolve one manifest output path inside the current operation root."""
 
@@ -1338,6 +1363,13 @@ def consolidate_recon_artifacts(
             "source_artifacts": [reference for reference, _manifest in processed],
             "processed_artifacts": processed_details,
             "skipped_artifacts": skipped,
+            "artifact_lineage": [
+                entry
+                for detail in processed_details
+                for entry in _conversion_lineage(
+                    detail["source_artifact"], detail["source_artifact"], result
+                )
+            ],
         }
     )
     return result
@@ -1403,8 +1435,20 @@ def recon_output_to_inventory_manifest(
         if output_path == os.path.realpath(resolve_operation_artifact_path(source_artifact)):
             raise ValueError("inventory manifest output_file must differ from source_artifact")
         result = write_inventory_manifest(output_file, manifest)
-        result.update({"source_artifact": source_ref, "source_format": normalized_format})
+        result.update(
+            {
+                "source_artifact": source_ref,
+                "source_format": normalized_format,
+                "artifact_lineage": _conversion_lineage(source_artifact, source_ref, result),
+            }
+        )
         return json.dumps(result, sort_keys=True)
     result = write_inventory_manifest(output_file, manifest)
-    result.update({"source_artifact": source_ref, "source_format": normalized_format})
+    result.update(
+        {
+            "source_artifact": source_ref,
+            "source_format": normalized_format,
+            "artifact_lineage": _conversion_lineage(source_artifact, source_ref, result),
+        }
+    )
     return json.dumps(result, sort_keys=True)

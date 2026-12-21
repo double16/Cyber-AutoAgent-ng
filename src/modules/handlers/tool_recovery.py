@@ -23,6 +23,12 @@ from strands.hooks import (
     HookRegistry,
 )
 
+from modules.tools.artifact_lineage import (
+    ArtifactLineageLink,
+    extract_artifact_lineage,
+    normalize_artifact_lineage,
+    strip_lineage_markers,
+)
 from modules.tools.artifact_references import extract_absolute_artifact_paths, extract_artifact_references
 from modules.tools.shell_provenance import shell_execution_provenance
 from modules.utils.redaction import redact
@@ -435,6 +441,7 @@ class ToolOutcome:
     inspected_source_ranges: tuple[dict[str, Any], ...] = ()
     inspection_result_ref: str = ""
     artifact_digest: tuple[str, str] | None = None
+    artifact_lineage: tuple[ArtifactLineageLink, ...] = ()
     invocation_context: dict[str, Any] | None = None
 
 
@@ -463,6 +470,7 @@ class ToolOutcomeJournal:
         raw_output: Any = None,
         recovery_role: str = "normal",
         invocation_context: dict[str, Any] | None = None,
+        artifact_lineage: Iterable[ArtifactLineageLink | dict[str, Any]] | None = None,
     ) -> ToolOutcome:
         self._sequence += 1
         internal_input = tool_input
@@ -486,6 +494,17 @@ class ToolOutcomeJournal:
             if isinstance(reference, str) and reference and isinstance(digest, str) and digest:
                 artifact_digest = (reference, digest)
         execution_receipts = _execution_receipts(tool_name, internal_input, output)
+        # Lineage is producer-recorded only: accept an explicit link set or a
+        # structured payload/marker in the result, never filename/URL matches.
+        # Failed invocations produced no durable output to link.
+        if success:
+            artifact_lineage_links = (
+                normalize_artifact_lineage(artifact_lineage)
+                if artifact_lineage is not None
+                else extract_artifact_lineage(raw_output if raw_output is not None else output)
+            )
+        else:
+            artifact_lineage_links = ()
         inspected_source_ranges = ()
         inspection_result_ref = ""
         if success:
@@ -506,11 +525,12 @@ class ToolOutcomeJournal:
             success=success,
             correctable=correctable,
             input_summary=_bounded_text(input_summary, 6000 if tool_name == "create_tasks" else 500),
-            output_summary=_bounded_text(output),
+            output_summary=_bounded_text(strip_lineage_markers(output) if isinstance(output, str) else output),
             recovery_role=recovery_role,
             input_fingerprint=_value_fingerprint(internal_input),
             output_fingerprint=_value_fingerprint(output),
             raw_output_summary=_bounded_text(raw_output if raw_output is not None else output),
+            artifact_lineage=artifact_lineage_links,
             artifact_refs=artifact_refs,
             input_artifact_refs=input_artifact_refs,
             artifact_refs_complete=True,
@@ -546,7 +566,9 @@ def _normalized_tool_outcome(event: AfterToolCallEvent, recovery_role: str = "no
     tool_name = str(tool_use.get("name", "unknown"))
     tool_input = tool_use.get("input", {})
     raw_output = _result_text(event.result)
-    output = raw_output
+    # Keep controller-only lineage markers out of agent-visible text; the
+    # journal still extracts them from raw_output.
+    output = strip_lineage_markers(raw_output)
     success = _result_success(event.result, event.exception)
     if not success and _is_interpretable_curl_http_result(tool_name, tool_input, output):
         success = True

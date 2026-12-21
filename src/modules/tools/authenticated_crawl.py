@@ -1,5 +1,6 @@
 """Bounded authenticated crawler execution shared by discovery entry points."""
 
+import hashlib
 import json
 import os
 import re
@@ -13,6 +14,7 @@ from urllib.parse import urlsplit
 
 import requests
 
+from modules.tools.artifact_lineage import AUTHENTICATED_ACQUISITION, make_lineage_link
 from modules.utils.proxy import resolve_request_proxies
 
 BUILTIN_CRAWLERS = frozenset({"katana", "feroxbuster", "gospider"})
@@ -101,9 +103,24 @@ def crawl(material: dict, url: str, inputs: dict, journal=None, authentication: 
         with open(output_file, "w", encoding="utf-8") as stream:
             stream.write(result.stdout)
     if journal is not None:
+        output_ref = f"artifact:{Path(output_file).resolve()}"
+        lineage = [
+            link
+            for link in (
+                make_lineage_link(
+                    output_ref=output_ref,
+                    producer_role=AUTHENTICATED_ACQUISITION,
+                    output_digest=hashlib.sha256(result.stdout.encode("utf-8")).hexdigest(),
+                    subject=url,
+                ),
+            )
+            if link is not None
+        ]
         journal.append(tool_use_id=uuid.uuid4().hex, tool_name="shell", success=True, correctable=False,
                        tool_input={"command": shlex.join(command), "url": url},
-                       output={"artifact_ref": f"artifact:{Path(output_file).resolve()}"},
+                       output={"artifact_ref": output_ref,
+                               "sha256": hashlib.sha256(result.stdout.encode("utf-8")).hexdigest()},
+                       artifact_lineage=lineage,
                        invocation_context={"authentication": [{**authentication, "input": {
                            "command": shlex.join(command), "url": url,
                        }}]} if authentication else None)
