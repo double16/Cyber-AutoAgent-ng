@@ -7203,6 +7203,9 @@ def test_resolution_acceptance_replay_rejects_changed_publication(fake_memory_cl
     with pytest.raises(ValueError, match="included in evidence_refs"):
         tool(**{**arguments, "evidence_refs": [f"artifact:{other}"]})
     store.store_task("op1", replace(task, recovery_context={}))
+    generic_tool = mod.build_record_task_acceptance_tool(task.task_uid)
+    generic_schema = get_tool_spec(generic_tool)["inputSchema"]["json"]
+    assert "publication_ref" not in generic_schema["properties"]
     with pytest.raises(ValueError, match="only for inventory resolution"):
         tool(**arguments)
     store.store_task("op1", task)

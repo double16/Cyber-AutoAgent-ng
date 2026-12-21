@@ -2035,6 +2035,10 @@ def test_context_keeps_exact_runtime_url_and_only_validated_query_free_mapping(r
     )
     assert "view=required" not in result
     context = authentication._CONTEXTS[("OP_QUERY", target, "credential")]
+    assert authentication.authentication_context_generation("OP_QUERY", target, "credential") == (
+        context.context_generation
+    )
+    assert context.context_generation > 0
     assert context.validation_url == exact
     assert authentication.authentication_context_validation_url("OP_QUERY", target, "credential") == (
         f"{target}/private" if reusable else ""

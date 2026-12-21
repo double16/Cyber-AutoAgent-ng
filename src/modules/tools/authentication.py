@@ -57,10 +57,12 @@ class _AuthenticationContext:
     validation_marker: str = ""
     validation_proof: dict[str, Any] = field(default_factory=dict)
     validation_evidence_ref: str = ""
+    context_generation: int = 0
 
 
 _CONTEXTS: dict[tuple[str, str, str], _AuthenticationContext] = {}
 _AUTHENTICATION_ATTEMPTS: dict[tuple[str, str, str], dict[str, Any]] = {}
+_AUTHENTICATION_CONTEXT_GENERATION = 0
 
 AUTHENTICATION_FLOW_KINDS = frozenset({
     "browser_form",
@@ -645,6 +647,13 @@ def authentication_context_is_valid(operation_id: str, target: str, credential_i
     return validated and _prove_authenticated_context(context)
 
 
+def authentication_context_generation(operation_id: str, target: str, credential_id: str) -> int | None:
+    """Return the generation of the validated HTTP context, if one exists."""
+
+    context = _CONTEXTS.get(_context_key(operation_id, target, credential_id))
+    return context.context_generation if context is not None else None
+
+
 def authentication_context_validation_url(operation_id: str, target: str, credential_id: str) -> str:
     """Return the secret-free route used to validate an opaque context."""
 
@@ -748,6 +757,8 @@ def _store_context(
 ) -> str:
     """Validate and retain sensitive session state without returning it to an agent."""
 
+    global _AUTHENTICATION_CONTEXT_GENERATION
+
     target = str(record["target"]).rstrip("/")
     context = _AuthenticationContext(
         target, credential_id, session, headers, params, validation_url,
@@ -789,6 +800,8 @@ def _store_context(
     from modules.tools.mapping_material import invalidate_mapping_material
 
     invalidate_mapping_material(credential_id)
+    _AUTHENTICATION_CONTEXT_GENERATION += 1
+    context.context_generation = _AUTHENTICATION_CONTEXT_GENERATION
     _CONTEXTS[_context_key(operation_id, target, credential_id)] = context
     _get_database_store().record_credential_usage(
         operation_id, credential_id, task_uid=task.task_uid, outcome="succeeded"

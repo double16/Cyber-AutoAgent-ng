@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from modules.operation_plugins.web.mapping import assess_mapping
+from modules.operation_plugins.web.mapping import assess_mapping, classify_mapping_response
 from modules.tools.http_request_usages import request_usage
 
 
@@ -54,6 +54,17 @@ def test_mapping_preserves_differences_and_truncated_body_uncertainty(mapping_ca
         ("artifact:first", capture("first")), ("artifact:second", other),
     ])
     assert result.differences[0]["body_equal"] is None
+
+
+@pytest.mark.parametrize(("status", "classification"), [
+    (200, "accessible_response"),
+    (401, "explicit_denial"),
+    (403, "explicit_denial"),
+    (429, "rate_limited"),
+    (500, "server_error"),
+])
+def test_mapping_response_classification_is_protocol_deterministic(status, classification):
+    assert classify_mapping_response(status, "observed") == classification
 
 
 @pytest.mark.parametrize("change", ["task", "identity", "request", "response", "status", "bool", "body", "shape"])

@@ -28005,6 +28005,29 @@ def test_complete_provenance_ignores_clipped_display_reference(monkeypatch, comp
     assert ("artifact:/a" in refs) is (not complete)
 
 
+def test_execution_proof_uses_structured_refs_and_recorded_digest(monkeypatch, tmp_path):
+    operation_root = tmp_path / "operation"
+    artifact_dir = operation_root / "artifacts"
+    artifact_dir.mkdir(parents=True)
+    artifact = artifact_dir / "capture.json"
+    artifact.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(workflow_mod, "_operation_output_root", lambda: str(operation_root))
+    monkeypatch.setattr(memory_mod, "_operation_output_root", lambda: str(operation_root))
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(), budget=BudgetConfig(max_duration_minutes=60),
+        state_store=FakeState(_plan()),
+    )
+    reference = "artifact:artifacts/capture.json"
+    outcome = ToolOutcome(
+        1, "capture", "browser_goto_url", True, False, "", "model prose artifact:/api/auth",
+        artifact_refs=(reference,), artifact_refs_complete=True,
+        artifact_digest=(reference, "0" * 64),
+    )
+    assert controller._execution_output_refs(outcome) == set()
+    outcome = replace(outcome, artifact_digest=(reference, hashlib.sha256(b"{}").hexdigest()))
+    assert controller._execution_output_refs(outcome) == {reference}
+
+
 @pytest.mark.parametrize("status", ["failed", "unavailable"])
 def test_required_authentication_failure_survives_context_clearing(monkeypatch, status):
     task = Task(task_uid="auth-stop", title="Explore", objective="Explore", phase=1, status="active",

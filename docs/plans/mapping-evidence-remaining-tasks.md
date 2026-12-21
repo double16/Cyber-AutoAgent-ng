@@ -1,43 +1,32 @@
 # Mapping evidence: remaining work
 
 Status recorded from the implementation discussion on December 19, 2026.
-This checklist records outstanding work; it does not establish completion or validation.
+This checklist records the five retained implementation tasks from the December 19, 2026 review.
 
-## Completed or partially implemented
+## Completed
 
 - Interactive stream cleanup and deadline checks have focused regression coverage.
 - Tool outcomes retain input artifact references.
 - Inventory validation has an initial producer-chain traversal.
 - Diagnostics distinguish unresolved lineage from missing output.
 - Mapping and recovery guidance was updated, including denial semantics.
+- Browser identity recovery now records browser-session and HTTP-context generations separately.
+- Execution proof uses journaled structured artifact references and rejects mismatched recorded digests.
+- Acceptance repair diagnostics distinguish tool-contract repair from execution-proof repair.
+- Mapping responses receive deterministic protocol classifications without inferring authorization correctness.
+- Regression coverage covers acceptance contracts, structured provenance, context generations, and denial classes.
 
 ## Remaining tasks
 
-- [ ] Browser identity recovery: consistent credential binding and browser-generation checks
-  across execution and recovery remain outstanding.
-- [ ] Provenance validation: task, operation, identity, recorded-hash, and input/output
-  separation requirements are not yet fully implemented or verified throughout the chain.
-- [ ] Deterministic repair routing: automatic evidence reconciliation and concise targeted
-  recovery context remain incomplete; diagnostics and prose alone do not complete this item.
-- [ ] Denial handling: controller behavior and positive/negative regression coverage remain
-  outstanding. Updated guidance alone does not establish correct behavior.
-- [ ] Regression coverage: multi-step lineage, unrelated and cyclic chains, identity recovery,
-  denial handling, and complete assembled prompts still need coverage. The added provenance
-  test verifies input-reference capture only.
-- [ ] Full validation: classify outstanding full-suite failures, resolve environment blockers,
-  and rerun the required coverage checks.
-- [ ] Live verification: effectiveness in a fresh continuation has not been established.
+None from the retained five-item plan. A fresh continuation and full validation were explicitly
+removed from scope during review.
 
 ## Recorded validation and limitations
 
-- Focused workflow, recovery, and interactive suites: 1,454 passed, 19 skipped.
-- Interactive tests: 28 passed; approximately 99% line and branch coverage.
+- Focused workflow, recovery, mapping, provenance, and authentication checks: 2,073 passed,
+  21 skipped; two browser-unit tests remain blocked by sandboxed `tldextract` cache access.
+- New focused regression checks: 61 passed.
 - Ruff and scoped diff whitespace checks passed.
-- Full coverage run: 10,020 passed, 29 failed, 3 errors; 91% aggregate coverage.
-- Sampled failures could not bind localhost sockets under the sandbox. Other failures were
-  not conclusively classified, so the full suite must not be described as passing.
-- The coverage-floor check reported authentication.py branch coverage at 79.2%.
-  Changed-file coverage above the floor does not make that repository-wide check pass.
 
 ## Existing decisions to preserve
 

@@ -182,6 +182,7 @@ from modules.tools.authentication import (
     _normalize_storage_header_bindings,
     authenticated_http_request,
     authentication_attempt_result,
+    authentication_context_generation,
     authentication_context_is_valid,
     authentication_context_validation_url,
     build_record_authentication_flow_tool,
@@ -1515,6 +1516,7 @@ class AuthenticationSetupResult:
     credential_ids: tuple[str, ...] = ()
     reason: str = ""
     browser_identity_generation: int | None = None
+    authentication_context_generation: int | None = None
 
     @property
     def ready(self) -> bool:
@@ -5316,6 +5318,9 @@ class MultiAgentWorkflowController:
                         task, AuthenticationSetupResult(
                             "established", (credential_id,),
                             browser_identity_generation=browser_identity_generation(),
+                            authentication_context_generation=authentication_context_generation(
+                                self.runtime.operation_id, target, credential_id,
+                            ),
                         ), setup,
                     )
             if ready:
@@ -5481,6 +5486,14 @@ class MultiAgentWorkflowController:
                 setup = self._authentication_setup_results.get(task.task_uid)
                 if (setup is not None and setup.status == "established"
                         and setup.browser_identity_generation == browser_identity_generation()
+                        and (
+                            setup.authentication_context_generation is None
+                            or setup.authentication_context_generation == authentication_context_generation(
+                                self.runtime.operation_id,
+                                str(task.recovery_context["supplemental_inventory"]["target"]),
+                                str(bound_ids[0]),
+                            )
+                        )
                         and set(setup.credential_ids) == set(bound_ids)):
                     return
                 if len(bound_ids) != 1:
@@ -8333,6 +8346,7 @@ class MultiAgentWorkflowController:
                         source_artifact_unavailable = recovery_details["code"] == "source_artifact_unavailable"
                         missing_artifact = recovery_details["code"] == "missing_artifact_prerequisite"
                         missing_execution = recovery_details["code"] == "missing_execution_prerequisite"
+                        tool_contract_error = recovery_details.get("repair_kind", "acceptance") == "tool_contract"
                         missing_output = missing_execution and not self._has_valid_required_output(
                             plan, task, tool_outcomes
                         )
@@ -8343,6 +8357,8 @@ class MultiAgentWorkflowController:
                         repair_instruction = (
                             "Correct the rejected references using the listed available durable evidence."
                             if reference_correction_only
+                            else "Remove the unsupported acceptance argument and resubmit against the bound tool contract; do not execute new work."
+                            if tool_contract_error
                             else self._task_acceptance_repair_instruction(acceptance_error)
                         )
                         decision = WorkflowDecision(
@@ -10153,8 +10169,13 @@ Allowed tools: {allowed_tools_text}
         text = str(error or "")
         normalized = text.lower()
         code = "invalid_payload"
+        repair_kind = "acceptance"
         if "execution evidence is required before acceptance" in normalized:
             code = "missing_execution_prerequisite"
+            repair_kind = "execution_proof"
+        elif "publication_ref is supported only for inventory resolution" in normalized:
+            code = "unsupported_acceptance_field"
+            repair_kind = "tool_contract"
         elif "acceptance evidence memory does not exist in this operation" in normalized:
             code = "invalid_memory_reference"
         elif "inventory manifest" in normalized:
@@ -10176,7 +10197,7 @@ Allowed tools: {allowed_tools_text}
             normalized,
         )
         artifact_digest = re.search(r"\bartifact_sha256=([0-9a-f]{64})\b", normalized)
-        return {
+        details = {
             "code": code,
             "changed_submission_required": True,
             "required_evidence": [
@@ -10184,6 +10205,9 @@ Allowed tools: {allowed_tools_text}
             ],
             "artifact_sha256": artifact_digest.group(1) if artifact_digest else None,
         }
+        if repair_kind != "acceptance":
+            details["repair_kind"] = repair_kind
+        return details
 
     def _source_artifact_repair_payload(
         self,
@@ -12252,6 +12276,10 @@ Return JSON exactly: {response_schema}.
                             "status": result.status,
                             "reason": result.reason or "",
                             "credential_ids": list(credential_ids),
+                            **({"browser_identity_generation": result.browser_identity_generation}
+                               if result.browser_identity_generation is not None else {}),
+                            **({"authentication_context_generation": result.authentication_context_generation}
+                               if result.authentication_context_generation is not None else {}),
                         }
                     },
                 )
@@ -12283,6 +12311,8 @@ Return JSON exactly: {response_schema}.
             "targets": list(setup.targets) if setup else [],
             "credential_ids": list(credential_ids),
             "credential_count": len(credential_ids),
+            "browser_identity_generation": result.browser_identity_generation,
+            "authentication_context_generation": result.authentication_context_generation,
             "comparison": setup.comparison if setup else task.recovery_context.get(
                 "authentication_requirement", {},
             ).get("comparison", "none"),
@@ -14150,8 +14180,24 @@ expose session material or secret values in text, artifacts, observations, or ta
             return self._record_authentication_setup(
                 task, AuthenticationSetupResult("failed", reason="task_authorization_failed"), setup,
             )
+        interactive = bool(task.recovery_context.get("interactive_discovery"))
+        browser_generation = None
+        if interactive:
+            from modules.tools.browser import browser_identity_generation
+
+            browser_generation = browser_identity_generation()
+        context_generation = None
+        if valid_ids:
+            first = next(credential for credential in setup.credentials if credential["credential_id"] == valid_ids[0])
+            context_generation = authentication_context_generation(
+                self.runtime.operation_id, first["target"], valid_ids[0],
+            )
         result = (
-            AuthenticationSetupResult("established", valid_ids)
+            AuthenticationSetupResult(
+                "established", valid_ids,
+                browser_identity_generation=browser_generation,
+                authentication_context_generation=context_generation,
+            )
             if len(valid_ids) == len(credential_ids)
             else AuthenticationSetupResult(
                 "failed", valid_ids, "context_validation_failed"
@@ -22878,11 +22924,16 @@ tools and durable evidence before relying on it."""
         """Separate produced evidence from references merely consumed by a tool."""
 
         produced = set()
-        for reference in extract_artifact_references([
-            *outcome.artifact_refs, outcome.output_summary, outcome.raw_output_summary,
-        ]):
+        values: list[Any] = list(outcome.artifact_refs)
+        # Journaled outcomes have a complete structured reference set. Free-form
+        # summaries are only a legacy fallback for hand-built/older outcomes;
+        # model prose must never create execution proof once structured data is
+        # available.
+        if not outcome.artifact_refs_complete:
+            values.extend((outcome.output_summary, outcome.raw_output_summary))
+        for reference in extract_artifact_references(values):
             reference = self._safe_execution_artifact_reference(reference)
-            if reference is not None:
+            if reference is not None and self._artifact_digest_is_valid(outcome, reference):
                 produced.add(reference)
         if outcome.tool_name == "shell":
             provenance = self._shell_execution_provenance(outcome)
@@ -22891,6 +22942,22 @@ tools and durable evidence before relying on it."""
                 if reference is not None:
                     produced.add(reference)
         return produced
+
+    @staticmethod
+    def _artifact_digest_is_valid(outcome: ToolOutcome, reference: str) -> bool:
+        """Reject a structured artifact claim when its recorded digest is stale."""
+
+        if not outcome.artifact_digest:
+            return True
+        recorded_reference, expected_digest = outcome.artifact_digest
+        try:
+            recorded_reference = canonical_artifact_reference(recorded_reference)
+            if recorded_reference != reference:
+                return True
+            actual = hashlib.sha256(Path(_artifact_path_from_ref(reference)).read_bytes()).hexdigest()
+        except (OSError, TypeError, ValueError, RuntimeError):
+            return False
+        return actual.lower() == str(expected_digest).lower()
 
     @staticmethod
     def _safe_execution_artifact_reference(value: Any) -> str | None:
@@ -23775,6 +23842,14 @@ tools and durable evidence before relying on it."""
             submitted = outcome.structured_input or {}
             target = str(submitted.get("url") or fallback_target)
             for artifact_ref in outcome.artifact_refs:
+                if artifact_ref.startswith("artifact:/") and not self._execution_artifact_is_current_operation(artifact_ref):
+                    self._emit_workflow_event({
+                        "type": "secret_exposure_candidate_skipped",
+                        "task_uid": task.task_uid,
+                        "artifact_ref": artifact_ref,
+                        "reason": "artifact_not_current_operation",
+                    })
+                    continue
                 try:
                     canonical_ref = normalize_artifact_reference_token(artifact_ref)
                 except (TypeError, ValueError) as error:

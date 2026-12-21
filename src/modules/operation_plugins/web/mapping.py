@@ -9,6 +9,25 @@ from modules.operation_plugins.web.inventory_assignment import execution_usage
 from modules.operation_plugins.web.usage_evidence import request_bindings
 
 
+def classify_mapping_response(status: int, body: str, headers: dict[str, Any] | None = None) -> str:
+    """Classify an observed mapping response without inferring authorization policy.
+
+    Only protocol-level outcomes are classified. A denial is an observation tied
+    to a verified execution identity; it is never treated as proof that access
+    control is correct.
+    """
+
+    if status in {401, 403}:
+        return "explicit_denial"
+    if status == 429:
+        return "rate_limited"
+    if 500 <= status <= 599:
+        return "server_error"
+    if 200 <= status <= 399:
+        return "accessible_response"
+    return "application_response"
+
+
 @dataclass(frozen=True)
 class MappingObservation:
     item_id: str
@@ -19,6 +38,7 @@ class MappingObservation:
     body_sha256: str
     body_complete: bool
     evidence_ref: str
+    response_classification: str
 
 
 @dataclass
@@ -71,6 +91,7 @@ def assess_mapping(task, items: list[dict], identities: list[str], captures: lis
             result.observations.append(MappingObservation(
                 item_id, identity, request["method"].upper(), status, headers.get("content-type", ""),
                 hashlib.sha256(body.encode()).hexdigest(), response.get("body_complete", True) is True, reference,
+                classify_mapping_response(status, body, headers),
             ))
     for item_id in assigned:
         for identity in result.assigned_identities:

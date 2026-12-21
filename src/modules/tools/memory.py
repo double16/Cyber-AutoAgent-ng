@@ -11159,71 +11159,73 @@ references that the acceptance represents.
 
     Valid payload example for this bound task: {json.dumps(task_specific_example, sort_keys=True)}
     """
+    properties = {
+        "status": {
+            "type": "string",
+            "enum": [
+                "satisfied",
+                "assessed_negative",
+                "inaccessible",
+                "excluded",
+                "duplicate",
+            ],
+            "description": (
+                f"Terminal result for frozen criterion {criterion.id}. "
+                "Use only a canonical advertised value."
+            ),
+        },
+        "disposition": {
+            "type": "string",
+            "enum": [
+                "no_vulnerability",
+                "observation",
+                "finding_candidate",
+                "existing_finding",
+            ],
+            "description": (
+                "Security disposition. Confirmed security behavior requires finding_candidate or "
+                "existing_finding; negative and informational results use no_vulnerability or observation."
+            ),
+        },
+        "summary": {
+            "type": "string",
+            "description": f"Concrete observed result for: {criterion.description}",
+        },
+        "execution_gaps": {
+            "type": "array", "items": {
+                "type": "object", "additionalProperties": False,
+                "properties": {key: {"type": "string"} for key in (
+                    "requirement_id", "item_id", "identity", "reason", "explanation", "evidence_ref"
+                )},
+                "required": ["requirement_id", "item_id", "identity", "reason", "explanation", "evidence_ref"],
+            },
+            "description": (
+                "Mapping only: record unsafe_to_execute, identity_unavailable, or limit_exhausted "
+                "with evidence; use disposition observation. For a requirement without item_ids, "
+                "use its exact subject_ref as item_id. This leaves execution incomplete."
+            ),
+        },
+        "evidence_refs": {
+            "type": "array",
+            "items": {"type": "string"},
+            "minItems": 1,
+            "description": (
+                f"Durable references satisfying {required_evidence}. Use artifact:, memory:, or finding:; "
+                "raw commands, URLs, tool IDs, and inline output are invalid."
+            ),
+        },
+    }
+    if task.recovery_context.get("inventory_resolution"):
+        properties["publication_ref"] = {
+            "type": "string",
+            "description": "Exact inventory-resolution publication from evidence_refs; omit only when unambiguous.",
+        }
     return tool(
         record_task_acceptance,
         inputSchema={
             "json": {
                 "type": "object",
-                "properties": {
-                    "status": {
-                        "type": "string",
-                        "enum": [
-                            "satisfied",
-                            "assessed_negative",
-                            "inaccessible",
-                            "excluded",
-                            "duplicate",
-                        ],
-                        "description": (
-                            f"Terminal result for frozen criterion {criterion.id}. "
-                            "Use only a canonical advertised value."
-                        ),
-                    },
-                    "disposition": {
-                        "type": "string",
-                        "enum": [
-                            "no_vulnerability",
-                            "observation",
-                            "finding_candidate",
-                            "existing_finding",
-                        ],
-                        "description": (
-                            "Security disposition. Confirmed security behavior requires finding_candidate or "
-                            "existing_finding; negative and informational results use no_vulnerability or observation."
-                        ),
-                    },
-                    "summary": {
-                        "type": "string",
-                        "description": f"Concrete observed result for: {criterion.description}",
-                    },
-                    "execution_gaps": {
-                        "type": "array", "items": {
-                            "type": "object", "additionalProperties": False,
-                            "properties": {key: {"type": "string"} for key in (
-                                "requirement_id", "item_id", "identity", "reason", "explanation", "evidence_ref"
-                            )},
-                            "required": ["requirement_id", "item_id", "identity", "reason", "explanation", "evidence_ref"],
-                        },
-                        "description": (
-                            "Mapping only: record unsafe_to_execute, identity_unavailable, or limit_exhausted "
-                            "with evidence; use disposition observation. For a requirement without item_ids, "
-                            "use its exact subject_ref as item_id. This leaves execution incomplete."
-                        ),
-                    },
-                    "publication_ref": {
-                        "type": "string",
-                        "description": "Exact inventory-resolution publication from evidence_refs; omit only when unambiguous.",
-                    },
-                    "evidence_refs": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "minItems": 1,
-                        "description": (
-                            f"Durable references satisfying {required_evidence}. Use artifact:, memory:, or finding:; "
-                            "raw commands, URLs, tool IDs, and inline output are invalid."
-                        ),
-                    },
-                },
+                "properties": properties,
                 "required": ["status", "disposition", "summary", "evidence_refs"],
             }
         },
