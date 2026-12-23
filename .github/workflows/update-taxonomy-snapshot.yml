@@ -27,7 +27,7 @@ jobs:
           python-version-file: '.python-version'
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v7
+        uses: astral-sh/setup-uv@v10.4.2
 
       - name: Refresh bundled taxonomy snapshot
         run: uv run python -m modules.config.taxonomy_refresh --write-snapshot
