@@ -660,6 +660,45 @@ def test_controller_runs_privileged_authentication_worker_with_separate_tool_bun
     assert setup_events[-1]["credential_ids"] == ["credential-1"]
 
 
+def test_run_authentication_agent_worker_tools_exclude_technique_lookup(monkeypatch):
+    controller, plan, task = _refresh_setup_controller(monkeypatch, ("first",))
+    # Restore the real selection: the helper stubs it to checkout only, which
+    # would mask whether technique lookup is selected in the first place.
+    monkeypatch.setattr(
+        controller,
+        "_authentication_agent_tool_names",
+        lambda task: MultiAgentWorkflowController._authentication_agent_tool_names(controller, task),
+    )
+    technique_tool = _tool("get_technique")
+    technique_tool._cyber_technique_context = object()
+    controller.runtime.optional_tools_list = [
+        technique_tool, _tool("checkout_credential"), _tool("browser_goto_url"),
+    ]
+    assert "get_technique" not in controller._authentication_agent_tool_names(task)
+    captured = []
+    valid = set()
+
+    def worker(_task, _setup, credential, _flows, tools):
+        captured.extend(tools)
+        valid.add(credential["credential_id"])
+        return workflow_mod.AuthenticationWorkerResult(True)
+
+    monkeypatch.setattr(controller, "_run_authentication_credential_worker", worker)
+    # The worker marks the context valid only after it has run.
+    monkeypatch.setattr(
+        workflow_mod, "authentication_context_is_valid", lambda _op, _target, name: name in valid,
+    )
+
+    result = controller._run_authentication_agent(plan, task)
+
+    assert result.ready
+    assert captured
+    names = {workflow_mod.get_tool_name(tool) for tool in captured}
+    assert "checkout_credential" in names
+    assert "get_technique" not in names
+    assert all(not hasattr(tool, "_cyber_technique_context") for tool in captured)
+
+
 def test_authentication_browser_reset_failure_prevents_credential_worker(monkeypatch):
     plan = replace(_plan(), targets=[OperationTarget(target_id="target-1", value="https://target.test", type="network")])
     runner = Mock()
