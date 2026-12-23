@@ -35,9 +35,9 @@ reliable signal.
 
 **Step 1: Resolve the host(s).** Read the env var specifying the host when present, otherwise the default:
 
-- Langfuse: `LANGFUSE_HOST`, else `http://localhost:3000`.
+- Langfuse: `LANGFUSE_HOST`, else ~/.cyber-autoagent/config.json, else `http://localhost:3000`.
 - Phoenix: `PHOENIX_HOST`, else `PHOENIX_COLLECTOR_ENDPOINT` with any trailing `/v1/traces` stripped, else
-  `http://localhost:6006`.
+  else ~/.cyber-autoagent/config.json, else `http://localhost:6006`.
 
 (Inside the Docker stack the service name is `http://phoenix:6006` / `http://langfuse-web:3000`; the app
 defaults to that when it runs in a container. Use the host reachable from your own shell.)
