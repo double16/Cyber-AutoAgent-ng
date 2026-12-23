@@ -64,6 +64,7 @@ _BROWSER_RETRIABLE_ERRORS = (
     "Target crashed",
 )
 _PAGE_CHANGE_POLL_INTERVAL_SECONDS = 0.25
+_NEW_ACTION_PAGES_SETTLE_SECONDS = 1.0
 _MAX_PAGE_CHANGE_TIMEOUT_SECONDS = 60
 _FORM_CONTROL_DIAGNOSTIC_LIMIT = 100
 _FORM_ACTION_EVENT_CAPTURE_KEY = "__cyber_autoagent_form_action_events__"
@@ -331,13 +332,38 @@ def _browser_action_category(action: str) -> str:
     return "other"
 
 
-async def _new_action_pages(context, previous_pages):
+async def _new_action_pages(
+    context, previous_pages, *, settle_delay_seconds: float = _NEW_ACTION_PAGES_SETTLE_SECONDS
+):
     """Allow cross-client target notifications to settle before selecting a tab."""
-    await asyncio.sleep(1)
+    if settle_delay_seconds > 0:
+        await asyncio.sleep(settle_delay_seconds)
     return [
         page for page in context.pages
         if page not in previous_pages and not page.is_closed()
     ]
+
+
+async def _wait_for_page_change(
+    page: Any,
+    before_content: str,
+    *,
+    timeout_seconds: float = 10,
+    poll_interval_seconds: float = _PAGE_CHANGE_POLL_INTERVAL_SECONDS,
+) -> dict[str, Any]:
+    """Poll ``page`` until its rendered content changes or the timeout elapses."""
+    deadline = asyncio.get_running_loop().time() + timeout_seconds
+    while True:
+        latest_content = await page.content()
+        summary = _page_change_summary(before_content, latest_content)
+        if summary["changed"]:
+            summary["timed_out"] = False
+            return summary
+        if asyncio.get_running_loop().time() >= deadline:
+            summary["timed_out"] = True
+            return summary
+        if poll_interval_seconds > 0:
+            await asyncio.sleep(poll_interval_seconds)
 
 
 def _stagehand_action_failure_reason(message: str) -> str:
@@ -2193,6 +2219,9 @@ async def browser_perform_action(
     action: str,
     wait_for_page_change: bool = False,
     page_change_timeout_seconds: int = 10,
+    *,
+    settle_delay_seconds: float = _NEW_ACTION_PAGES_SETTLE_SECONDS,
+    page_change_poll_interval_seconds: float = _PAGE_CHANGE_POLL_INTERVAL_SECONDS,
 ):
     """
     Perform one atomic interaction on the current page in the shared browser
@@ -2243,6 +2272,8 @@ async def browser_perform_action(
         raise ValueError(
             f"page_change_timeout_seconds must be between 1 and {_MAX_PAGE_CHANGE_TIMEOUT_SECONDS}"
         )
+    if settle_delay_seconds < 0 or page_change_poll_interval_seconds < 0:
+        raise ValueError("settle_delay_seconds and page_change_poll_interval_seconds must be >= 0")
     action_category = _browser_action_category(action)
     logger.info("browser_perform_action: %s action", action_category)
     async with get_browser() as browser:
@@ -2269,7 +2300,9 @@ async def browser_perform_action(
                         recovery_url = str(browser.page.url)
                         previous_pages = set(browser.context.pages)
                         act_result = await browser.page.act(action_instruction)
-                        new_pages = await _new_action_pages(browser.context, previous_pages)
+                        new_pages = await _new_action_pages(
+                            browser.context, previous_pages, settle_delay_seconds=settle_delay_seconds
+                        )
                         if len(new_pages) == 1:
                             await browser.stagehand.select_page(new_pages[0])
                             browser._bind_page()
@@ -2383,21 +2416,14 @@ async def browser_perform_action(
                     raise RuntimeError(f"Stagehand browser action failed: {failure_reason}")
                 page_change = None
                 if wait_for_page_change:
-                    async def _wait_for_page_change() -> dict[str, Any]:
-                        deadline = asyncio.get_running_loop().time() + page_change_timeout_seconds
-                        latest_content = before_content
-                        while True:
-                            latest_content = await browser.page.content()
-                            summary = _page_change_summary(before_content, latest_content)
-                            if summary["changed"]:
-                                summary["timed_out"] = False
-                                return summary
-                            if asyncio.get_running_loop().time() >= deadline:
-                                summary["timed_out"] = True
-                                return summary
-                            await asyncio.sleep(_PAGE_CHANGE_POLL_INTERVAL_SECONDS)
-
-                    page_change_task = asyncio.create_task(_wait_for_page_change())
+                    page_change_task = asyncio.create_task(
+                        _wait_for_page_change(
+                            browser.page,
+                            before_content,
+                            timeout_seconds=page_change_timeout_seconds,
+                            poll_interval_seconds=page_change_poll_interval_seconds,
+                        )
+                    )
                     try:
                         await browser.page.wait_for_load_state(
                             "networkidle", timeout=page_change_timeout_seconds * 1000
