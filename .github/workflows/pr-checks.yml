@@ -22,15 +22,19 @@ jobs:
       with:
         python-version-file: '.python-version'
     
-    - name: Install UV
-      run: curl -LsSf https://astral.sh/uv/install.sh | sh
-    
+    - name: Set up uv
+      uses: astral-sh/setup-uv@v10
+      with:
+        enable-cache: true
+
     - name: Install dependencies
       run: |
         export PATH="$HOME/.local/bin:$PATH"
         export PYTHONPATH="${PWD}/src:${PYTHONPATH}"
-        uv sync
-        uv add --dev pylint pytest pytest-mock
+        # Install from the frozen lock file only (never mutate pyproject.toml
+        # or uv.lock in CI). The dev group provides pylint, pytest,
+        # pytest-mock, and pytest-xdist.
+        uv sync --all-extras --frozen --group dev
         # Install package in editable mode
         uv pip install -e .
     
@@ -39,17 +43,21 @@ jobs:
       run: |
         export PATH="$HOME/.local/bin:$PATH"
         export PYTHONPATH="${PWD}/src:${PYTHONPATH}"
-        output=$(PYTHONPATH="${PWD}/src:${PYTHONPATH}" uv run pylint src/ --exit-zero --score=y)
-        score=$(echo "$output" | grep "Your code has been rated at" | sed -E 's/.*rated at ([0-9.]+).*/\1/')
+        set +e
+        output=$(PYTHONPATH="${PWD}/src:${PYTHONPATH}" uv run pylint src/ --fail-under=9.5 --score=y)
+        status=$?
+        set -e
+        echo "$output"
+        score=$(echo "$output" | grep "Your code has been rated at" | sed -E 's/.*rated at (-?[0-9.]+).*/\1/')
         echo "score=$score" >> $GITHUB_OUTPUT
         echo "Pylint score: $score/10"
-        PYTHONPATH="${PWD}/src:${PYTHONPATH}" uv run pylint src/ --fail-under=9.5
+        exit "$status"
     
     - name: Run Tests
       run: |
         export PATH="$HOME/.local/bin:$PATH"
         export PYTHONPATH="${PWD}/src:${PYTHONPATH}"
-        PYTHONPATH="${PWD}/src:${PYTHONPATH}" uv run pytest tests/ -v --tb=short
+        PYTHONPATH="${PWD}/src:${PYTHONPATH}" uv run pytest tests/ -n auto --dist loadfile -p no:cacheprovider -q --tb=short
     
     - name: Display Results Summary
       if: always()
