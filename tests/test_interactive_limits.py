@@ -529,3 +529,301 @@ async def test_external_cancellation_closes_stream_without_exhausting_budget():
     assert closed
     assert wrapped._interactive_timing_hook.budget.waiters == 0
     assert not wrapped._interactive_timing_hook.budget.exhausted
+
+
+@pytest.mark.asyncio
+async def test_terminal_yield_waits_for_close_final_navigation_and_end_wait():
+    closed = []
+    navigations = []
+    states = iter([
+        {"url": "https://site.test/", "links": []},
+        {"url": "https://site.test/child", "links": []},
+    ])
+
+    async def snapshot():
+        navigations.append(len(navigations))
+        return next(states)
+
+    async def stream(use, state, **kwargs):
+        try:
+            yield {"progress": True}
+            yield {"tool_result": {"status": "success"}}
+        finally:
+            closed.append(True)
+
+    wrapped = bound_interactive_tools(
+        [SimpleNamespace(tool_name="browser_goto_url", stream=stream)],
+        "https://site.test", "https://site.test/", {}, navigation_state=snapshot,
+    )[0]
+    iterator = wrapped.stream({"toolUseId": "visit", "input": {"url": "https://site.test/child"}}, {})
+    assert await anext(iterator) == {"progress": True}
+    assert not closed and navigations == [0]
+    assert wrapped._interactive_timing_hook.budget.waiters == 1
+    assert await anext(iterator) == {"tool_result": {"status": "success"}}
+    assert closed and navigations == [0, 1]
+    assert wrapped._interactive_timing_hook.budget.waiters == 0
+    await iterator.aclose()
+
+
+@pytest.mark.asyncio
+async def test_timeout_closes_and_observes_final_navigation_before_error_yield(monkeypatch):
+    import asyncio
+
+    closed = []
+    navigations = []
+
+    async def snapshot():
+        navigations.append(len(navigations))
+        return {"url": "https://site.test/", "links": []}
+
+    async def stream(use, state, **kwargs):
+        try:
+            await asyncio.Future()
+            yield {}
+        finally:
+            closed.append(True)
+
+    monkeypatch.setattr(InteractiveLimits, "admit", lambda *args: 0.001)
+    wrapped = bound_interactive_tools(
+        [SimpleNamespace(tool_name="browser_observe_page", stream=stream)],
+        "https://site.test", "https://site.test/", {}, navigation_state=snapshot,
+    )[0]
+    iterator = wrapped.stream({"toolUseId": "observe", "input": {}}, {})
+    event = await anext(iterator)
+    assert event["tool_result"]["status"] == "error"
+    assert "duration_exhausted" in event["tool_result"]["content"][0]["text"]
+    assert closed and navigations == [0, 1]
+    assert wrapped._interactive_timing_hook.budget.waiters == 0
+    assert wrapped._interactive_timing_hook.budget.exhausted
+    await iterator.aclose()
+
+
+@pytest.mark.asyncio
+async def test_external_cancellation_closes_and_observes_final_navigation_before_propagating():
+    import asyncio
+
+    started = asyncio.Event()
+    closed = []
+    navigations = []
+
+    async def snapshot():
+        navigations.append(len(navigations))
+        return {"url": "https://site.test/", "links": []}
+
+    async def stream(use, state, **kwargs):
+        try:
+            started.set()
+            await asyncio.Future()
+            yield {"tool_result": {"status": "success"}}
+        finally:
+            closed.append(True)
+
+    wrapped = bound_interactive_tools(
+        [SimpleNamespace(tool_name="browser_observe_page", stream=stream)],
+        "https://site.test", "https://site.test/", {}, navigation_state=snapshot,
+    )[0]
+
+    async def consume():
+        return [event async for event in wrapped.stream({"toolUseId": "visit", "input": {}}, {})]
+
+    task = asyncio.create_task(consume())
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert closed and navigations == [0, 1]
+    assert wrapped._interactive_timing_hook.budget.waiters == 0
+    assert not wrapped._interactive_timing_hook.budget.exhausted
+
+
+@pytest.mark.asyncio
+async def test_final_navigation_error_replaces_terminal_result_after_cleanup():
+    closed = []
+    states = iter([
+        {"url": "https://site.test/", "links": []},
+        {"url": "https://outside.test/", "links": []},
+    ])
+
+    async def snapshot():
+        return next(states)
+
+    async def stream(use, state, **kwargs):
+        try:
+            yield {"tool_result": {"status": "success"}}
+        finally:
+            closed.append(True)
+
+    wrapped = bound_interactive_tools(
+        [SimpleNamespace(tool_name="browser_goto_url", stream=stream)],
+        "https://site.test", "https://site.test/", {}, navigation_state=snapshot,
+    )[0]
+    events = [event async for event in wrapped.stream(
+        {"toolUseId": "visit", "input": {"url": "https://site.test/"}}, {})]
+    assert events[0]["tool_result"]["status"] == "error"
+    assert "outside_target" in events[0]["tool_result"]["content"][0]["text"]
+    assert closed
+    assert wrapped._interactive_timing_hook.budget.waiters == 0
+
+
+@pytest.mark.asyncio
+async def test_final_navigation_error_does_not_mask_deadline_timeout(monkeypatch):
+    import asyncio
+
+    closed = []
+    states = iter([
+        {"url": "https://site.test/", "links": []},
+        {"url": "https://outside.test/", "links": []},
+    ])
+
+    async def snapshot():
+        return next(states)
+
+    async def stream(use, state, **kwargs):
+        try:
+            await asyncio.Future()
+            yield {}
+        finally:
+            closed.append(True)
+
+    monkeypatch.setattr(InteractiveLimits, "admit", lambda *args: 0.001)
+    wrapped = bound_interactive_tools(
+        [SimpleNamespace(tool_name="browser_observe_page", stream=stream)],
+        "https://site.test", "https://site.test/", {}, navigation_state=snapshot,
+    )[0]
+    events = [event async for event in wrapped.stream({"toolUseId": "observe", "input": {}}, {})]
+    assert events[0]["tool_result"]["status"] == "error"
+    assert "duration_exhausted" in events[0]["tool_result"]["content"][0]["text"]
+    assert "outside_target" not in events[0]["tool_result"]["content"][0]["text"]
+    assert closed
+    assert wrapped._interactive_timing_hook.budget.waiters == 0
+
+
+def _remote_tool(stream):
+    from mcp.types import Tool
+    from strands.tools.mcp import MCPAgentTool
+
+    original = MCPAgentTool(Tool(name="custom-renderer", inputSchema={"type": "object"}), SimpleNamespace())
+    original.stream = stream
+    return original
+
+
+@pytest.mark.asyncio
+async def test_remote_stream_terminal_yield_waits_for_close_and_end_wait():
+    from modules.tools.mapping_material import _invoking
+
+    closed = []
+
+    async def stream(use, state, **kwargs):
+        try:
+            yield {"progress": True}
+            yield {"tool_result": {"status": "success"}}
+        finally:
+            closed.append(True)
+
+    wrapped = bound_interactive_tools([_remote_tool(stream)], "https://site.test", "https://site.test/", {})[0]
+    token = _invoking.set(True)
+    try:
+        iterator = wrapped.stream({"toolUseId": "remote", "input": {}}, {})
+        assert await anext(iterator) == {"progress": True}
+        assert not closed
+        assert wrapped._interactive_timing_hook.budget.waiters == 1
+        assert await anext(iterator) == {"tool_result": {"status": "success"}}
+    finally:
+        _invoking.reset(token)
+    assert closed
+    assert wrapped._interactive_timing_hook.budget.waiters == 0
+    await iterator.aclose()
+
+
+@pytest.mark.asyncio
+async def test_remote_stream_times_out_and_cancels_with_cleanup(monkeypatch):
+    import asyncio
+
+    from modules.tools.mapping_material import _invoking
+
+    started = asyncio.Event()
+    closed = []
+
+    async def stream(use, state, **kwargs):
+        try:
+            started.set()
+            await asyncio.Future()
+            yield {}
+        finally:
+            closed.append(True)
+
+    monkeypatch.setattr(InteractiveLimits, "admit", lambda *args: 0.001)
+    wrapped = bound_interactive_tools([_remote_tool(stream)], "https://site.test", "https://site.test/", {})[0]
+    token = _invoking.set(True)
+    try:
+        events = [event async for event in wrapped.stream({"toolUseId": "remote", "input": {}}, {})]
+    finally:
+        _invoking.reset(token)
+    assert events[0]["tool_result"]["status"] == "error"
+    assert "duration_exhausted" in events[0]["tool_result"]["content"][0]["text"]
+    assert closed
+    assert wrapped._interactive_timing_hook.budget.waiters == 0
+    assert wrapped._interactive_timing_hook.budget.exhausted
+
+
+@pytest.mark.asyncio
+async def test_stream_close_error_replaces_terminal_result_after_end_wait():
+    class FakeIterator:
+        def __init__(self):
+            self.events = [{"tool_result": {"status": "success"}}]
+
+        async def __anext__(self):
+            if not self.events:
+                raise StopAsyncIteration
+            return self.events.pop(0)
+
+        async def aclose(self):
+            raise ValueError("close failed")
+
+    def stream(use, state, **kwargs):
+        return FakeIterator()
+
+    wrapped = bound_interactive_tools(
+        [SimpleNamespace(tool_name="browser_observe_page", stream=stream)],
+        "https://site.test", "https://site.test/", {},
+    )[0]
+    events = [event async for event in wrapped.stream({"toolUseId": "visit", "input": {}}, {})]
+    assert events[0]["tool_result"]["status"] == "error"
+    assert "close failed" in events[0]["tool_result"]["content"][0]["text"]
+    assert wrapped._interactive_timing_hook.budget.waiters == 0
+
+
+@pytest.mark.asyncio
+async def test_remote_external_cancellation_propagates_with_cleanup():
+    import asyncio
+
+    from modules.tools.mapping_material import _invoking
+
+    started = asyncio.Event()
+    closed = []
+
+    async def stream(use, state, **kwargs):
+        try:
+            started.set()
+            await asyncio.Future()
+            yield {}
+        finally:
+            closed.append(True)
+
+    wrapped = bound_interactive_tools([_remote_tool(stream)], "https://site.test", "https://site.test/", {})[0]
+
+    async def consume():
+        token = _invoking.set(True)
+        try:
+            return [event async for event in wrapped.stream({"toolUseId": "remote", "input": {}}, {})]
+        finally:
+            _invoking.reset(token)
+
+    task = asyncio.create_task(consume())
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert closed
+    assert wrapped._interactive_timing_hook.budget.waiters == 0
+    assert not wrapped._interactive_timing_hook.budget.exhausted

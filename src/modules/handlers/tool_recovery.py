@@ -186,6 +186,35 @@ def _artifact_references(*values: Any) -> tuple[str, ...]:
     return tuple(references)
 
 
+def _parse_structured_output(value: Any) -> Any | None:
+    """Parse one full, untruncated tool result into structured data, if possible.
+
+    Only strict JSON is accepted, after removing controller-only lineage
+    markers. A bounded summary is never passed here, so a cut-off payload
+    cannot be repaired or guessed from.
+    """
+
+    if isinstance(value, (dict, list)):
+        return copy.deepcopy(value)
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = json.loads(strip_lineage_markers(value))
+    except (TypeError, ValueError):
+        return None
+    return parsed if isinstance(parsed, (dict, list)) else None
+
+
+def _structured_output(*values: Any) -> Any | None:
+    """Return the first structured parse from full (unbounded) tool results."""
+
+    for value in values:
+        parsed = _parse_structured_output(value)
+        if parsed is not None:
+            return parsed
+    return None
+
+
 def _shell_executable(tool_input: dict[str, Any]) -> str:
     command = tool_input.get("command", "")
     if isinstance(command, list):
@@ -443,6 +472,10 @@ class ToolOutcome:
     artifact_digest: tuple[str, str] | None = None
     artifact_lineage: tuple[ArtifactLineageLink, ...] = ()
     invocation_context: dict[str, Any] | None = None
+    # Full structured result parsed from the untruncated raw/output at
+    # construction. Controller decisions parse this, never the bounded
+    # ``output_summary``/``raw_output_summary`` display texts.
+    structured_output: Any | None = None
 
 
 class ToolOutcomeJournal:
@@ -484,13 +517,12 @@ class ToolOutcomeJournal:
         artifact_refs = _artifact_references(output, raw_output)
         input_artifact_refs = _artifact_references(internal_input)
         # Preserve controller correlation fields before display summaries are truncated.
+        # Parse the structured result once, from the full untruncated
+        # raw/output; bounded summaries below are display-only.
+        structured_output = _structured_output(raw_output, output)
         artifact_digest = None
-        try:
-            result = json.loads(raw_output if raw_output is not None else output)
-        except (TypeError, ValueError):
-            result = None
-        if isinstance(result, dict):
-            reference, digest = result.get("artifact_ref"), result.get("sha256")
+        if isinstance(structured_output, dict):
+            reference, digest = structured_output.get("artifact_ref"), structured_output.get("sha256")
             if isinstance(reference, str) and reference and isinstance(digest, str) and digest:
                 artifact_digest = (reference, digest)
         execution_receipts = _execution_receipts(tool_name, internal_input, output)
@@ -544,6 +576,7 @@ class ToolOutcomeJournal:
             execution_receipts=execution_receipts,
             inspected_source_ranges=inspected_source_ranges,
             inspection_result_ref=inspection_result_ref,
+            structured_output=structured_output,
         )
         self._entries.append(outcome)
         return outcome

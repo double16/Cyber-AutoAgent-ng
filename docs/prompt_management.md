@@ -124,6 +124,32 @@ keep their frozen limits.
 
 Mapping publication validation follows controller-recorded input and output artifact links through
 successful producer chains. Recovery receives only the unresolved lineage or output requirement and
-the relevant artifact references. A verified identity that receives an explicit denial on a surface
-with no accessible controls may close that surface as an observation; this does not establish correct
-authorization.
+the relevant artifact references.
+
+Lineage, execution receipts, acceptance reconciliation, and browser identity are controller-owned.
+Producers record structured artifact lineage on task-local tool outcomes; the controller re-validates
+subject, identity, schema, and digests. Assembled builder, critic, revision, executor, continuation,
+recovery, closure, and evaluator prompts carry one canonical statement of these rules from a
+single helper (`_controller_owned_lineage_identity_guidance` in
+`src/modules/agents/multi_agent_workflow.py`), except the `decision_only` second-stage evaluator
+prompt, which relies on the preceding investigation prompt's helper and restates the distinct
+reason routing in its decision contract instead of re-appending the helper. Frozen
+interactive-task objective/criterion text likewise cannot be rewritten and may restate related
+rules; role prompts do not duplicate the helper. Agents are not asked to reconstruct lineage,
+call a receipt tool (none exists), infer lineage from filenames or URLs, or infer browser identity
+from HTTP authentication. Failure reasons stay distinct:
+
+| Controller reason | Meaning | Repair |
+|---|---|---|
+| `missing_output` | Execution matched; output not persisted | Publish only, from retained references |
+| `unresolved_lineage` | Execution matched; producer chain not validated | Publish only a new output from retained source references |
+| `missing_execution` | No qualifying task-local execution for the frozen subject | Execute only the frozen method and subject |
+| `missing_identity` | Unavailable identity | Exercise only the named missing identities, reusing verified acquisitions |
+| `contract_inconsistent` / `source_error` | Frozen source unavailable or inconsistent | Blocked; leave incomplete, do not guess |
+
+Publication-only turns are tool-restricted to retained-evidence inspection
+(`read_artifact`, `search_artifact`, `get_inventory_item`) plus publication actions, and scope the
+agent to the missing requirement only. A verified identity that receives an explicit denial on a
+surface with no accessible controls may close that surface as a satisfied observation only via the
+structured `attributes.interactive_denial` marker, re-verified by Python; prose alone never completes
+it, and denial does not establish correct authorization.

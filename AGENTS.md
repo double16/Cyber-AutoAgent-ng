@@ -1,6 +1,9 @@
 ## Critical rules the agent must follow before doing anything
 - Read `README.md` before acting.
-- Update `CHANGELOG.md` for user-facing changes. Categorize using `### Features` and `### Fixes`.
+- Update `CHANGELOG.md` for user-facing changes. Categorize using `### Features` and `### Fixes`. Each entry should be
+  terse, describing at a high level the added feature or bug fixed. Implementation details should be avoided. Bug fixes
+  for features added without a release version (with no version heading above) should not be added, they are assumed
+  in the feature addition.
 
 ## Testing and contribution
 - Always write unit tests and check that they pass for new and changed business logic.
@@ -103,6 +106,12 @@
   by structured metadata, task IDs, artifact references, and frozen snapshot hashes, never by prose references.
 - Keep evidence availability separate from semantic conclusions. Readability, non-empty content, status codes, and
   successful tool execution establish availability only; they do not independently prove support or contradiction.
+- When the controller parses a tool outcome, always parse the full, untruncated output — never a
+  bounded summary (such as a 500-character `output_summary`/`raw_output_summary`). Bounded summaries
+  are for prompt and diagnostic display only; structured results must be retained and parsed from the
+  untruncated source at outcome construction. A truncated JSON string is a defect, not a fallback:
+  do not repair or guess from a cut-off payload, and do not raise the bound instead of using the
+  full output.
 - Available tools are not limited to those available at the time of coding. Tools may be added, such as through MCP, during runtime.
 - Tool-schema changes should be additive where practical. Normalize supported legacy inputs at the boundary, use
   canonical forms internally, and reject unknown values.

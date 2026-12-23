@@ -28,6 +28,79 @@ def classify_mapping_response(status: int, body: str, headers: dict[str, Any] | 
     return "application_response"
 
 
+DENIAL_OBSERVATION_ATTRIBUTE = "interactive_denial"
+
+
+def interactive_denial_observations(
+    manifest: Any, *, assigned_url: str, bound_credential_ids: Any,
+) -> list[dict[str, Any]]:
+    """Return every structured denial claim for the assigned surface, in order.
+
+    A claim is an inventory item for ``assigned_url`` carrying
+    ``attributes.interactive_denial`` with ``status``, ``identity``,
+    ``accessible_controls_remaining`` and ``evidence_ref``. Only 401/403
+    (``explicit_denial``) statuses count; any other value, an unbound identity,
+    a non-boolean control flag, or a non-artifact evidence reference makes the
+    claim structurally invalid. Every URL-matching claim is evaluated, not
+    just the first: callers must fail closed on any invalid or conflicting
+    claim instead of treating presence alone as a denial. Each returned dict
+    always carries ``valid`` and ``reason``. A denial is an observation only:
+    it never establishes authorization correctness.
+    """
+    if not isinstance(manifest, dict) or not isinstance(assigned_url, str) or not assigned_url:
+        return []
+    bound = {str(item) for item in bound_credential_ids or () if str(item)}
+    claims: list[dict[str, Any]] = []
+    for item in manifest.get("items", []) or []:
+        if not isinstance(item, dict):
+            continue
+        attributes = item.get("attributes") if isinstance(item.get("attributes"), dict) else {}
+        if DENIAL_OBSERVATION_ATTRIBUTE not in attributes:
+            continue
+        usage = attributes.get("request_usage") if isinstance(attributes.get("request_usage"), dict) else {}
+        if item.get("value") != assigned_url and usage.get("url") != assigned_url:
+            continue
+        raw = attributes[DENIAL_OBSERVATION_ATTRIBUTE]
+        claim: dict[str, Any] = {"item_id": str(item.get("id") or ""), "valid": True, "reason": ""}
+        if not isinstance(raw, dict):
+            claims.append({**claim, "valid": False, "reason": "interactive_denial must be an object"})
+            continue
+        status = raw.get("status")
+        if isinstance(status, bool) or not isinstance(status, int) or classify_mapping_response(status, "") != "explicit_denial":
+            claims.append({**claim, "valid": False, "reason": "interactive_denial status must be 401 or 403"})
+            continue
+        identity = raw.get("identity")
+        if not isinstance(identity, str) or identity not in bound:
+            claims.append({**claim, "valid": False, "reason": "interactive_denial identity is not a bound credential"})
+            continue
+        remaining = raw.get("accessible_controls_remaining")
+        if not isinstance(remaining, bool):
+            claims.append({**claim, "valid": False, "reason": "interactive_denial accessible_controls_remaining must be a boolean"})
+            continue
+        evidence_ref = raw.get("evidence_ref")
+        if not isinstance(evidence_ref, str) or not evidence_ref.startswith(("artifact:", "artifact_id:")):
+            claims.append({**claim, "valid": False, "reason": "interactive_denial evidence_ref must be an artifact reference"})
+            continue
+        claims.append({**claim, "status": status, "identity": identity,
+                       "accessible_controls_remaining": remaining, "evidence_ref": evidence_ref})
+    return claims
+
+
+def interactive_denial_observation(
+    manifest: Any, *, assigned_url: str, bound_credential_ids: Any,
+) -> dict[str, Any] | None:
+    """Return the first structured denial claim for the assigned surface, if any.
+
+    Retained for callers that only need one claim; gate logic must use
+    :func:`interactive_denial_observations` so a later conflicting claim in
+    the same manifest cannot hide behind an earlier valid one.
+    """
+    claims = interactive_denial_observations(
+        manifest, assigned_url=assigned_url, bound_credential_ids=bound_credential_ids,
+    )
+    return claims[0] if claims else None
+
+
 @dataclass(frozen=True)
 class MappingObservation:
     item_id: str

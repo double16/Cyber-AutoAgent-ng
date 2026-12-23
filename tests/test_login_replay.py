@@ -183,6 +183,91 @@ def test_login_tool_handles_incomplete_context_and_preserves_artifact_access(act
     assert attempt["replay_actions"] == [{"action": "click", "locator": "#next"}]
 
 
+def test_login_action_classifies_current_batch_before_capture_and_blocks_resubmission(action_case, monkeypatch):
+    from modules.tools import browser as browser_module
+
+    _tool, attempt, capture, _page, _control, _payload = action_case
+    monkeypatch.setattr(
+        mod,
+        "_interaction_response_receipts",
+        AsyncMock(return_value=[{
+            "url": "https://target.test/api/auth/login", "method": "POST", "status": 500,
+            "error_marker": "user not found",
+        }]),
+    )
+    order = []
+
+    async def rejecting_capture():
+        order.append("capture")
+        assert attempt["login_outcome"]["outcome"] == "credential_rejected"
+        raise ValueError("not logged in")
+
+    capture.side_effect = rejecting_capture
+
+    def classify():
+        order.append("classify")
+        return {"outcome": "credential_rejected", "status": 500, "error_marker": "user not found",
+                "login_url": "https://target.test/login"}
+
+    bound = mod.build_login_action_tool("selected", ("https://target.test",), attempt, capture,
+                                        attempt_classifier=classify)
+    result = json.loads(asyncio.run(bound(action="click", locator="#submit")))
+    assert order == ["classify", "capture"]
+    assert result["login_outcome"] == {
+        "outcome": "credential_rejected", "status": 500, "error_marker": "user not found",
+        "login_url": "https://target.test/login",
+    }
+    assert attempt["login_outcome"] == result["login_outcome"]
+    assert browser_module._LAST_INTERACTION_RECEIPTS[0]["status"] == 500
+    with pytest.raises(ValueError, match="rejected"):
+        asyncio.run(bound(action="fill", locator="#email", credential_field="email"))
+
+
+def test_login_action_classifier_failure_is_visible_and_fail_closed_on_click(action_case):
+    _tool, attempt, capture, _page, control, _payload = action_case
+
+    def failing_classifier():
+        raise RuntimeError("receipt store unavailable")
+
+    bound = mod.build_login_action_tool("selected", ("https://target.test",), attempt, capture,
+                                        attempt_classifier=failing_classifier)
+    with pytest.raises(ValueError, match="classification failed"):
+        asyncio.run(bound(action="click", locator="#submit"))
+    control.click.assert_awaited_once()
+    capture.assert_not_awaited()
+    assert attempt["classification_error"] == "receipt store unavailable"
+    assert "login_outcome" not in attempt
+
+
+def test_login_action_classifier_failure_is_fail_open_for_fill_and_visible(action_case):
+    _tool, attempt, capture, _page, _control, _payload = action_case
+
+    def failing_classifier():
+        raise RuntimeError("receipt store unavailable")
+
+    bound = mod.build_login_action_tool("selected", ("https://target.test",), attempt, capture,
+                                        attempt_classifier=failing_classifier)
+    result = json.loads(asyncio.run(bound(action="fill", locator="#email", credential_field="email")))
+    capture.assert_awaited_once()
+    assert result["status"] == "performed"
+    assert result["classification_error"] == "receipt store unavailable"
+    assert attempt["classification_error"] == "receipt store unavailable"
+    assert len(attempt["replay_actions"]) == 1
+
+
+def test_login_action_classifier_completed_allows_next_action(action_case):
+    _tool, attempt, capture, _page, _control, _payload = action_case
+    bound = mod.build_login_action_tool(
+        "selected", ("https://target.test",), attempt, capture,
+        attempt_classifier=lambda: {"outcome": "completed", "status": 500, "error_marker": "",
+                                    "login_url": "https://target.test/login"},
+    )
+    asyncio.run(bound(action="click", locator="#submit"))
+    assert attempt["login_outcome"]["outcome"] == "completed"
+    asyncio.run(bound(action="fill", locator="#email", credential_field="email"))
+    assert len(attempt["replay_actions"]) == 2
+
+
 def test_login_tool_schema_advertises_canonical_actions(action_case):
     tool, *_rest = action_case
     schema = get_tool_spec(tool)["inputSchema"]["json"]
@@ -689,3 +774,35 @@ def test_controller_resolver_bypasses_executor_checkout_for_bound_tools(action_c
         asyncio.run(bound(action="navigate", url="https://target.test/login"))
     resolver.assert_called_once_with()
     assert "credential_resolver" not in get_tool_spec(bound)["inputSchema"]["json"]["properties"]
+
+
+def test_login_action_annotates_200_receipt_with_rendered_page_state(action_case, monkeypatch):
+    from modules.tools import browser as browser_module
+
+    tool, _attempt, _capture, page, _control, payload = action_case
+    monkeypatch.setattr(
+        mod,
+        "_interaction_response_receipts",
+        AsyncMock(return_value=[{"method": "POST", "url": "https://target.test/login", "status": 200}]),
+    )
+
+    async def evaluate(script, *args, **kwargs):
+        if isinstance(script, str) and "innerText" in script:
+            return {"text": "Invalid credentials", "login_form_present": True}
+        return True
+
+    page.evaluate.side_effect = evaluate
+
+    asyncio.run(tool(action="click", locator="#submit"))
+
+    receipts = browser_module._LAST_INTERACTION_RECEIPTS
+    assert receipts == [{
+        "method": "POST",
+        "url": "https://target.test/login",
+        "status": 200,
+        "final_url": "https://target.test/login",
+        "login_form_present": True,
+        "rendered_error_marker": "invalid credentials",
+        "evidence_ref": "/tmp/network.har",
+    }]
+    assert all(value not in json.dumps(receipts) for value in payload.values())

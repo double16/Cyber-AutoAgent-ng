@@ -1343,6 +1343,22 @@ async def test_interaction_context_capture_filters_and_unhooks(monkeypatch):
     assert len(removed) == 7
 
 
+@pytest.fixture
+def isolated_proxy_env(monkeypatch):
+    """Remove ambient proxy variables so proxy resolution uses only test-controlled env."""
+    for name in (
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+
 def test_resolve_browser_proxy_from_env_vars():
     # Test HTTP_PROXY
     proxy = mod.resolve_browser_proxy(environ={"HTTP_PROXY": "http://192.168.1.100:8080"})
@@ -1376,7 +1392,7 @@ def test_resolve_browser_proxy_from_env_vars():
     }
 
 
-def test_resolve_browser_proxy_auth_and_schemes():
+def test_resolve_browser_proxy_auth_and_schemes(isolated_proxy_env):
     # Proxy with credentials
     proxy = mod.resolve_browser_proxy("http://admin:secret123@127.0.0.1:8080")
     assert proxy == {
@@ -1402,7 +1418,7 @@ def test_resolve_browser_proxy_auth_and_schemes():
     assert proxy == {"server": "http://[::1]:8080"}
 
 
-def test_resolve_browser_proxy_dict_and_empty():
+def test_resolve_browser_proxy_dict_and_empty(isolated_proxy_env):
     # Explicit dict
     proxy_dict = {"server": "http://burp:8080", "username": "u", "password": "p"}
     res = mod.resolve_browser_proxy(proxy_dict)
@@ -1422,7 +1438,7 @@ def test_resolve_browser_proxy_dict_and_empty():
     assert mod.resolve_browser_proxy("   ", environ={}) is None
 
 
-def test_browser_service_configures_proxy_launch_options(monkeypatch):
+def test_browser_service_configures_proxy_launch_options(monkeypatch, isolated_proxy_env):
     monkeypatch.setenv("http_proxy", "http://127.0.0.1:8080")
 
     # Mock Stagehand to avoid actual browser/network initialization
@@ -1444,7 +1460,7 @@ def test_browser_service_configures_proxy_launch_options(monkeypatch):
             service._loop.call_soon_threadsafe(service._loop.stop)
 
 
-def test_browser_service_explicit_proxy_override(monkeypatch):
+def test_browser_service_explicit_proxy_override(monkeypatch, isolated_proxy_env):
     monkeypatch.setenv("HTTP_PROXY", "http://env-proxy:8080")
     monkeypatch.setattr(mod, "Stagehand", lambda config: SimpleNamespace(llm=None))
 

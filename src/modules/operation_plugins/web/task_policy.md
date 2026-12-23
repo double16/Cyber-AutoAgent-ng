@@ -215,3 +215,5 @@ base exploration time plus measured tool/model latency with a hard elapsed ceili
 After controller exhaustion, stop exploration and publish retained evidence with incomplete coverage.
 For execution requirements without item_ids, the gap item_id is the exact frozen subject_ref.
 Controller limit gaps do not establish missing identity, denial, or absence of a surface.
+Verified-identity denial completion is stated once, for every role, by the controller-owned
+interactive-denial guidance appended to assembled prompts; prose alone never completes a surface.

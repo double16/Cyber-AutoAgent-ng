@@ -783,6 +783,18 @@ even when acceptance is missing. Acceptance repair uses retained evidence; execu
 requirements against frozen subjects. Artifacts alone do not resolve execution proof. Recovery sections require an
 explicit controller recovery trigger rather than unrelated planning metadata.
 
+Controller-reported execution diagnostics carry distinct reasons, and prompts route on the reason rather
+than collapsing them: `missing_output` and `unresolved_lineage` mean execution matched and only
+publication remains (publication-only, tool-restricted to retained-evidence inspection and publication
+actions); `missing_execution` (resolver reasons `missing_request_execution`,
+`subject_or_request_mismatch`, `missing_capability`, `request_mismatch`) means execute only the frozen
+method and subject; `missing_identity` means exercise only the named missing identities, reusing verified
+acquisitions. `contract_inconsistent` and `source_error` are blocked and must not be repaired by guessing.
+Lineage is producer-recorded structured data on task-local tool outcomes, re-validated by the controller
+for subject, identity, schema, and digests; agents never reconstruct lineage, call a receipt tool, or
+infer browser identity from HTTP authentication. Browser identity is verified per bound credential from
+structured task authorization.
+
 
 ### Worker authentication and registration completion
 

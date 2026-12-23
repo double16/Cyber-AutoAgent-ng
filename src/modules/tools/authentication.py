@@ -673,33 +673,137 @@ def authentication_attempt_result(operation_id: str, target: str, credential_id:
     return {key: value for key, value in result.items() if key != "capture_failure"} if result is not None else None
 
 
+def _is_login_like_path(path: str) -> bool:
+    """Return whether a URL path names a login / sign-in / authenticate endpoint."""
+
+    normalized = path.lower().replace("_", "-").replace("-", "")
+    return "login" in normalized or "signin" in normalized or "authenticate" in normalized
+
+
+def _is_login_api_receipt(receipt: dict[str, Any], expected_origin: tuple[str, str]) -> bool:
+    """Return whether a non-page receipt looks like a login-API submission.
+
+    A login form often submits to an API endpoint (for example
+    ``POST /api/auth/login``) instead of the login page itself, so the page
+    URL alone misses those rejections. Non-page acceptance is deliberately
+    narrower than same-origin alone: the receipt must be on the login page's
+    origin, use a login-like path, and be submission-shaped. Production
+    receipts built by ``_interaction_response_receipts`` always carry a
+    method, so in production the effective gate is POST; a missing method is
+    tolerated only for hand-built receipts. This scoping also applies to
+    401: a bare same-origin 401 is not treated as path-agnostic, because
+    unrelated session or API probes in the same action batch can return
+    401 without saying anything about the submitted credential.
+    """
+
+    receipt_url = receipt.get("url")
+    if not isinstance(receipt_url, str) or not receipt_url:
+        return False
+    parsed = urlsplit(receipt_url)
+    if (parsed.scheme.lower(), parsed.netloc.lower()) != expected_origin:
+        return False
+    if not _is_login_like_path(parsed.path):
+        return False
+    method = receipt.get("method")
+    return method is None or (isinstance(method, str) and method.strip().upper() == "POST")
+
+
 def record_browser_authentication_attempt(
     operation_id: str,
     target: str,
     credential_id: str,
     login_url: str,
 ) -> dict[str, Any] | None:
-    """Classify the latest mapped browser login request without trusting agent prose."""
+    """Classify the latest mapped browser login request without trusting agent prose.
 
-    from modules.tools.browser import latest_browser_interaction_receipts
+    Matches the login page itself, or a login-API submission on the same
+    origin (see ``_is_login_api_receipt``). A rejection wins over later
+    receipts that are not themselves successful submissions: a trailing
+    page-URL 200 re-render does not mask a rejecting API receipt, but a
+    later POST 2xx submission or a 200 whose final URL moved off the login
+    page is genuine later success and supersedes an earlier rejection. If
+    no rejection survives, the latest matching receipt is returned. The
+    rendered-200 gate below is unchanged: it still requires status 200, a
+    final URL equal to the login page, a visible login form, and an
+    allowlisted rendered marker.
+    """
+
+    from modules.tools.browser import _LOGIN_ERROR_MARKERS, latest_browser_interaction_receipts
 
     expected = urlsplit(login_url)
     expected_url = f"{expected.scheme}://{expected.netloc}{expected.path}"
-    for receipt in reversed(latest_browser_interaction_receipts()):
-        if receipt.get("url") != expected_url:
+    expected_origin = (expected.scheme.lower(), expected.netloc.lower())
+
+    def _is_successful_submission(receipt: dict[str, Any], status: int, final_url: str) -> bool:
+        """Return whether a non-rejected receipt proves later login success.
+
+        A 200 whose final URL moved off the login page is a rendered
+        success. A POST 2xx on a matching (login page or login-API) receipt
+        is a successful submission. A missing method is tolerated only for
+        hand-built receipts, mirroring ``_is_login_api_receipt``.
+        """
+        if final_url and final_url != expected_url and status == 200:
+            return True
+        if not 200 <= status < 300:
+            return False
+        method = receipt.get("method")
+        return method is None or (isinstance(method, str) and method.strip().upper() == "POST")
+
+    latest_result: dict[str, Any] | None = None
+    pending_rejected: dict[str, Any] | None = None
+    for receipt in latest_browser_interaction_receipts():
+        receipt_url = receipt.get("url")
+        normalized_url = ""
+        if isinstance(receipt_url, str) and receipt_url:
+            parsed_receipt = urlsplit(receipt_url)
+            normalized_url = f"{parsed_receipt.scheme}://{parsed_receipt.netloc}{parsed_receipt.path}"
+        if normalized_url != expected_url and not _is_login_api_receipt(receipt, expected_origin):
             continue
         status = receipt.get("status")
-        if not isinstance(status, int):
+        if isinstance(status, bool) or not isinstance(status, int):
             continue
+        raw_marker = receipt.get("error_marker")
+        marker = raw_marker.strip().lower() if isinstance(raw_marker, str) else ""
+        if marker not in _LOGIN_ERROR_MARKERS:
+            marker = ""
+        raw_rendered = receipt.get("rendered_error_marker")
+        rendered_marker = raw_rendered.strip().lower() if isinstance(raw_rendered, str) else ""
+        if rendered_marker not in _LOGIN_ERROR_MARKERS:
+            rendered_marker = ""
+        final_url = ""
+        if isinstance(receipt.get("final_url"), str) and receipt["final_url"]:
+            parsed_final = urlsplit(receipt["final_url"])
+            final_url = f"{parsed_final.scheme}://{parsed_final.netloc}{parsed_final.path}"
+        rendered_rejected = (
+            status == 200
+            and final_url == expected_url
+            and receipt.get("login_form_present") is True
+            and bool(rendered_marker)
+        )
+        rejected = status == 401 or (400 <= status <= 599 and bool(marker)) or rendered_rejected
         result = {
-            "outcome": "credential_rejected" if status == 401 else "completed",
+            "outcome": "credential_rejected" if rejected else "completed",
             "transport": "browser",
             "login_url": expected_url,
             "status": status,
+            "error_marker": rendered_marker if rendered_rejected else marker,
             "evidence_refs": [receipt["evidence_ref"]] if receipt.get("evidence_ref") else [],
         }
-        _AUTHENTICATION_ATTEMPTS.setdefault(_context_key(operation_id, target, credential_id), {}).update(result)
-        return dict(result)
+        latest_result = result
+        if rejected:
+            if pending_rejected is None:
+                pending_rejected = result
+        elif _is_successful_submission(receipt, status, final_url):
+            # Later genuine success supersedes an earlier rejection in the
+            # same batch; a non-successful re-render does not.
+            pending_rejected = None
+    # A surviving rejection takes priority over a later non-successful
+    # receipt (for example a trailing page-URL 200 after a rejecting API
+    # 500); otherwise the latest matching receipt describes the action.
+    chosen = pending_rejected if pending_rejected is not None else latest_result
+    if chosen is not None:
+        _AUTHENTICATION_ATTEMPTS.setdefault(_context_key(operation_id, target, credential_id), {}).update(chosen)
+        return dict(chosen)
     return None
 
 
@@ -992,7 +1096,7 @@ def _record_authentication_flow(
     required_fields: list[str] | None = None,
     optional_fields: list[str] | None = None,
     steps: list[dict[str, Any]] | None = None,
-    candidate_sink: Callable[[dict[str, Any]], None] | None = None,
+    candidate_sink: Callable[[dict[str, Any]], Any] | None = None,
     task_uid: str = "",
     operation_id: str = "",
 ) -> str:
@@ -1091,7 +1195,12 @@ def _record_authentication_flow(
                 descriptor[key] = normalized_fields
     if candidate_sink is not None:
         descriptor["provenance"] = "observed_worker_flow"
-        candidate_sink(descriptor)
+        # A sink returning False reports an identical re-record that was
+        # deduplicated; other return values (including None) mean staged.
+        if candidate_sink(descriptor) is False:
+            return json.dumps(
+                {"recorded": True, "staged": False, "duplicate": True, "flow": descriptor}, sort_keys=True
+            )
         return json.dumps({"recorded": True, "staged": True, "flow": descriptor}, sort_keys=True)
     stored = _get_database_store().upsert_authentication_flow(_operation_id(), descriptor)
     return json.dumps({"recorded": True, "credential_id": credential_id, "flow": stored}, sort_keys=True)
@@ -1106,7 +1215,7 @@ def build_record_authentication_flow_tool(
     credential_id: str = "",
     roles: Iterable[str] = (),
     name: str = "record_authentication_flow",
-    candidate_sink: Callable[[dict[str, Any]], None] | None = None,
+    candidate_sink: Callable[[dict[str, Any]], Any] | None = None,
     task_uid: str = "",
     operation_id: str = "",
 ) -> Any:

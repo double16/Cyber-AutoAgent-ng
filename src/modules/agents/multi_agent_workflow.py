@@ -166,6 +166,7 @@ from modules.tools.artifact import (
     resolve_tool_result_max_chars,
 )
 from modules.tools.artifact_journal import ReturnedArtifactJournal, capture_inspections
+from modules.tools.artifact_lineage import INVENTORY_CONVERSION
 from modules.tools.artifact_references import (
     extract_absolute_artifact_paths,
     extract_artifact_references,
@@ -559,6 +560,30 @@ _NON_EVIDENCE_RECOVERY_TOOLS = frozenset(
         "get_tool_help",
     }
 )
+# Publication-only repair may inspect retained evidence and publish a new
+# artifact from it. Target execution, navigation, shell, and acceptance
+# recording stay controller- or execution-recovery-owned.
+_PUBLICATION_ONLY_RECOVERY_TOOL_NAMES = frozenset(
+    {
+        "read_artifact",
+        "search_artifact",
+        "get_inventory_item",
+        "editor",
+        "recon_output_to_inventory_manifest",
+        "client_bundle_inventory",
+        "api_manifest_inventory",
+        "store_observation",
+        "store_knowledge",
+    }
+)
+# Concrete resolver source failures normalized to the canonical ``source_error``
+# reason by the resolver; legacy persisted diagnostics may still carry them.
+_SOURCE_ERROR_REASONS = frozenset({
+    "source_error",
+    "frozen_source_unavailable",
+    "frozen_snapshot_mismatch",
+    "assigned_http_subject_has_no_usable_execution_contract",
+})
 _SHELL_URL_LITERAL_PATTERN = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s'\"<>`]+")
 _EXECUTION_METHOD_ALIASES = {
     "analysis": "analyze",
@@ -1672,6 +1697,14 @@ def _bind_single_choice_tool(
     decorated.stream = strict_stream
     return decorated
 
+_AUTHENTICATION_REJECTION_GUIDANCE = (
+    "A controller-detected rejection of a mapped login (any HTTP status or rejection marker) ends this worker "
+    "for every authentication type and every `op` value. Do not retry the submission under a different "
+    "authentication type, `op` value, observed option, or method; after a rejection, only capture and "
+    "flow-recording actions remain."
+)
+
+
 class MultiAgentWorkflowController:
     """Run the assessment as many short-lived role agents coordinated by Python."""
 
@@ -1948,6 +1981,202 @@ class MultiAgentWorkflowController:
                 return {"validated": True, "evidence_refs": [reference], "manifest_sha256": digest,
                         "subject_outcomes": outcomes}
         return discovery_exhaustion(task)
+
+    @staticmethod
+    def _cited_artifact_should_block_on_load_failure(reference: str) -> bool:
+        """Decide whether an inventory-load failure for a cited ref must block.
+
+        Acceptance results cite capture documents and extraction artifacts as
+        well as inventory manifests, and ``_load_inventory_manifest`` raises
+        ``ValueError`` for every non-manifest JSON document, so a load failure
+        alone does not prove a manifest is missing or corrupt. The raw file is
+        re-inspected and the failure blocks unless it is demonstrably a
+        legitimate non-manifest artifact:
+
+        * missing, outside the operation root, or otherwise unresolvable
+          references block, because no claim in them can be verified;
+        * basenames containing ``inventory`` or ``manifest`` block, mirroring
+          the filename signal in ``_is_inventory_manifest_candidate``;
+        * an unparsable file (``JSONDecodeError``/``UnicodeDecodeError``)
+          blocks when its filename suggests JSON content (a ``.json``,
+          ``.jsonl`` or ``.ndjson`` suffix) or the path is otherwise
+          manifest-like (``inventory`` or ``manifest`` anywhere in the path);
+          unparsable HTML/text evidence with a non-JSON extension is skipped;
+        * a parseable JSON document whose root is not an object blocks, since
+          the loader rejects non-object roots;
+        * a parseable JSON object blocks when it carries any inventory key:
+          ``items`` or ``unassessed_gaps`` present in any form or type, or
+          ``schema_version`` present with any value other than the exact
+          string extraction marker ``client_bundle_inventory_v2``. Presence
+          alone suffices: neither both keys, nor a list type, nor well-formed
+          items, nor an integer schema version is required, because the
+          loader rejects every such document that failed to load;
+        * any other existing parseable JSON object -- no ``items`` or
+          ``unassessed_gaps`` key and either no ``schema_version`` or exactly
+          the ``client_bundle_inventory_v2`` extraction marker -- is a
+          legitimate non-manifest artifact (capture document, extraction) and
+          is skipped when scanning for denial claims.
+        """
+        try:
+            path = _artifact_path_from_ref(reference)
+        except (OSError, TypeError, ValueError):
+            return True
+        if "inventory" in os.path.basename(path).lower() or "manifest" in os.path.basename(path).lower():
+            return True
+        try:
+            with open(path, encoding="utf-8") as artifact_file:
+                payload = json.load(artifact_file)
+        except OSError:
+            return True
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            lowered_path = path.lower()
+            return (
+                os.path.splitext(path)[1].lower() in {".json", ".jsonl", ".ndjson"}
+                or "inventory" in lowered_path
+                or "manifest" in lowered_path
+            )
+        if not isinstance(payload, dict):
+            return True
+        if "items" in payload or "unassessed_gaps" in payload:
+            return True
+        return "schema_version" in payload and payload["schema_version"] != "client_bundle_inventory_v2"
+
+    @staticmethod
+    def _raw_inventory_manifest_for_denial_scan(reference: str) -> dict[str, Any] | None:
+        """Return the on-disk manifest before loader deduplication, or ``None``.
+
+        The validated load in :meth:`_interactive_denial_gate` must run first so
+        a schema-invalid manifest still blocks through
+        ``_cited_artifact_should_block_on_load_failure``. The validated view
+        collapses endpoint items sharing ``(target_id, route, semantic_key)``,
+        which can hide a conflicting ``interactive_denial`` claim behind an
+        earlier valid one. Re-reading the raw JSON restores every claim for
+        scanning without changing ``_load_inventory_manifest`` semantics for
+        other consumers. ``None`` (unresolvable or non-manifest-shaped raw
+        content) falls back to the validated manifest alone.
+        """
+
+        try:
+            path = _artifact_path_from_ref(reference)
+            # Parse bytes like _load_inventory_manifest so UTF-8 BOM and
+            # UTF-16 manifests the validated load accepts are scanned raw too.
+            raw_manifest = json.loads(Path(path).read_bytes())
+        except (OSError, TypeError, ValueError):
+            return None
+        if not isinstance(raw_manifest, dict) or not isinstance(raw_manifest.get("items"), list):
+            return None
+        return raw_manifest
+
+    def _interactive_denial_gate(
+        self, plan: OperationPlan, task: Task, acceptance_results: list[Any],
+    ) -> str | None:
+        """Block denial-based completion unless Python-verified prerequisites hold.
+
+        Only interactive-discovery tasks whose satisfied acceptance publishes a
+        structured ``interactive_denial`` claim are gated; ordinary explored
+        surfaces keep the existing evaluator path. A denial may complete the
+        assigned surface only as an observation (status ``satisfied``,
+        disposition ``observation``) when the request was executed, browser
+        identity is currently verified for every bound credential, the denial
+        evidence is cited, no accessible controls remain, and exploration was
+        not exhausted. Denial never establishes authorization correctness.
+        Every cited result and every claim in every cited manifest is
+        scanned: any invalid or conflicting claim blocks, while a
+        non-satisfying result does not block when another result carries a
+        satisfying claim. Cited refs that are not inventory manifests
+        (capture documents, extraction artifacts) are skipped; a load
+        failure blocks only for missing or inventory-shaped refs, per
+        ``_cited_artifact_should_block_on_load_failure``. After a validated
+        load, claims are scanned in both the raw pre-deduplication manifest
+        (via ``_raw_inventory_manifest_for_denial_scan``) and the validated
+        manifest, so loader deduplication cannot hide a conflicting claim
+        behind an earlier valid one while canonicalized values still match.
+        Returns a blocking reason, or ``None`` when no claim exists or all
+        prerequisites hold.
+        """
+        discovery = task.recovery_context.get("interactive_discovery")
+        if not isinstance(discovery, dict) or not discovery.get("url"):
+            return None
+        if str(getattr(self.runtime.config, "module", "") or "") not in {"web", "web_recon"}:
+            return None
+        from modules.operation_plugins.web.mapping import interactive_denial_observations
+
+        auth_context = task.auth_context if isinstance(task.auth_context, dict) else {}
+        bound_ids = [str(item) for item in auth_context.get("credential_ids", ())] if (
+            auth_context.get("mode") == "authenticated"
+        ) else []
+        # Scan every cited result; any claim found is gated, and a claim only
+        # counts as satisfying when its own result is a satisfied observation.
+        # The bound-identity check runs after claim detection so interactive
+        # tasks without a denial claim fall through as before.
+        saw_claim = False
+        saw_satisfying_claim = False
+        for result in acceptance_results:
+            if getattr(result, "status", "") not in {"satisfied", "assessed_negative"}:
+                continue
+            result_refs = [reference for reference in getattr(result, "evidence_refs", ()) or ()
+                           if isinstance(reference, str)]
+            for reference in result_refs:
+                if not reference.startswith(("artifact:", "artifact_id:")):
+                    continue
+                try:
+                    manifest, _digest = self._load_controller_inventory_manifest(plan, reference)
+                except (OSError, TypeError, ValueError):
+                    if self._cited_artifact_should_block_on_load_failure(reference):
+                        return (f"Interactive denial prerequisite unavailable: cited manifest "
+                                f"{reference} could not be loaded.")
+                    continue
+                # Scan raw items first so a duplicate claim collapsed by the
+                # validated loader's deduplication cannot hide behind the
+                # first occurrence; the validated view is scanned as well so
+                # canonicalized values are not missed.
+                scan_manifests = []
+                raw_manifest = self._raw_inventory_manifest_for_denial_scan(reference)
+                if raw_manifest is not None:
+                    scan_manifests.append(raw_manifest)
+                scan_manifests.append(manifest)
+                for scan_manifest in scan_manifests:
+                    claims = interactive_denial_observations(
+                        scan_manifest, assigned_url=str(discovery["url"]), bound_credential_ids=bound_ids,
+                    )
+                    for claim in claims:
+                        saw_claim = True
+                        if not bound_ids:
+                            return "Interactive denial requires a bound authenticated identity."
+                        if not claim["valid"]:
+                            return f"Interactive denial observation is structurally invalid: {claim['reason']}."
+                        if claim["accessible_controls_remaining"]:
+                            return "Interactive denial retains accessible controls; assigned surface remains incomplete."
+                        if claim["evidence_ref"] not in result_refs:
+                            return "Interactive denial evidence_ref is not cited in acceptance evidence_refs."
+                        if not self._execution_artifact_is_current_operation(claim["evidence_ref"]):
+                            return "Interactive denial evidence_ref does not resolve to a current-operation artifact."
+                        if getattr(result, "status", "") == "satisfied" and getattr(result, "disposition", "") == "observation":
+                            saw_satisfying_claim = True
+        if not saw_claim:
+            return None
+        if not saw_satisfying_claim:
+            return (
+                "Interactive denial must complete as a satisfied observation; denial does not "
+                "establish authorization correctness."
+            )
+        execution_state = self._controller_execution_state(task)
+        if execution_state["unresolved_requirement_ids"]:
+            return "Interactive denial requires an executed request; execution receipts are unresolved."
+        if task.recovery_context.get("interactive_limit_evidence") or any(
+            gap.get("reason") == "limit_exhausted"
+            for gap in task.recovery_context.get("execution_gaps", []) or []
+            if isinstance(gap, dict)
+        ):
+            return "Interactive exploration was exhausted; denial alone retains incomplete coverage."
+        supplemental = task.recovery_context.get("supplemental_inventory")
+        target = supplemental.get("target") if isinstance(supplemental, dict) else None
+        if not target:
+            parsed = urlparse(str(discovery["url"]))
+            target = f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else None
+        if not self._browser_identity_is_current_for_all_bound(task, target, plan=plan):
+            return "Interactive denial requires browser identity verified for every bound credential."
+        return None
 
     @staticmethod
     def _inventory_source_endpoint_id(item: Any) -> str:
@@ -5326,6 +5555,28 @@ class MultiAgentWorkflowController:
             # early return below discards only the browser_required=False
             # entry, so it cannot reset a retained browser-required attempt.
             key = (task.task_uid, credential_id, browser_required)
+            # Durable rejection guard: HTTP validity alone must not
+            # short-circuit to ``ready``/``reused`` for a credential whose
+            # rejection is already persisted. Route through the same
+            # invalidation/replacement handling as a fresh rejection,
+            # preferring a process-local attempt's truthful status/marker
+            # and falling back to the persisted record.
+            persisted_rejection = self._persisted_credential_rejection(task, credential)
+            if persisted_rejection is not None:
+                rejection_attempt = (
+                    self._current_rejection_attempt(task, credential) or persisted_rejection
+                )
+                handled = self._handle_rejected_credential(
+                    plan, task, credential, rejection_attempt, (), 0, setup,
+                )
+                if handled.ready and credential_id in handled.credential_ids:
+                    return {
+                        "credential_id": credential_id, "status": "ready", "reason": "refreshed",
+                    }
+                return {
+                    "credential_id": credential_id, "status": "unavailable",
+                    "reason": handled.reason or "credential_rejected",
+                }
             if not browser_required and authentication_context_is_valid(
                 self.runtime.operation_id, target, credential_id,
             ):
@@ -5350,6 +5601,29 @@ class MultiAgentWorkflowController:
             core_tools = self.runtime.core_tools_list or self.runtime.tools_list
             tools.extend(item for item in core_tools if get_tool_name(item) == "shell")
             result = self._run_authentication_credential_worker(task, setup, credential, flows, tools)
+            if result.terminal_reason == "credential_rejected":
+                # A fresh rejection and a persisted rejection (whose worker
+                # entry returns ``credential_rejected`` without replaying)
+                # both reach invalidation/replacement here, mirroring
+                # ``_run_authentication_agent``; the worker-entry guard alone
+                # would only block the replay, not retire the credential.
+                # The refresh attempt marker is retained, so a handled
+                # rejection is not retried by a subsequent refresh.
+                rejection_attempt = self._current_rejection_attempt(
+                    task, credential, flows=flows,
+                )
+                if rejection_attempt is not None:
+                    handled = self._handle_rejected_credential(
+                        plan, task, credential, rejection_attempt, (), 0, setup,
+                    )
+                    if handled.ready and credential_id in handled.credential_ids:
+                        return {
+                            "credential_id": credential_id, "status": "ready", "reason": "refreshed",
+                        }
+                    return {
+                        "credential_id": credential_id, "status": "unavailable",
+                        "reason": handled.reason or "credential_rejected",
+                    }
             ready = result.browser_session_ready and authentication_context_is_valid(
                 self.runtime.operation_id, target, credential_id
             )
@@ -6210,7 +6484,15 @@ class MultiAgentWorkflowController:
                 tools.append(acceptance_tool)
         execution_prompt = str(prompt_spec.get("prompt") or task.objective)
         controller_repair = task.recovery_context.get("controller_comparison_repair", {})
-        if controller_repair:
+        controller_publication_only_instructions = ""
+        if isinstance(controller_repair, dict) and isinstance(
+            controller_repair.get("instructions"), str
+        ) and controller_repair["instructions"].strip().startswith("## Publication-Only Evidence Repair"):
+            # Retained publication-only instructions already carry the scoped
+            # prompt; keep them verbatim and restrict the first cycle below
+            # instead of embedding their dict repr in an unrestricted prompt.
+            controller_publication_only_instructions = controller_repair["instructions"].strip()
+        elif controller_repair:
             execution_prompt += "\n\nRepair the retained comparison evidence: " + str(controller_repair)
         if "refresh_authenticated_context" in {get_tool_name(item) for item in tools}:
             execution_prompt += (
@@ -6641,6 +6923,8 @@ class MultiAgentWorkflowController:
         execution_prerequisite_recovery_used = False
         output_prerequisite_recovery_active = False
         output_prerequisite_recovery_used = False
+        publication_only_recovery_active = False
+        repair_blocked = False
         source_artifact_repair_active = False
         source_artifact_repair_used = False
         pending_acceptance_payload: dict[str, Any] = {}
@@ -6951,7 +7235,10 @@ class MultiAgentWorkflowController:
                         task = next(item for item in self.state.list_tasks() if item.task_uid == task.task_uid)
 
             actor_prompt = execution_prompt
-            if publication_repair_context:
+            if controller_publication_only_instructions:
+                publication_only_recovery_active = True
+                actor_prompt = controller_publication_only_instructions
+            elif publication_repair_context:
                 actor_prompt = self._evaluator_synthesis_recovery_prompt(
                     plan, task, publication_repair_context.get("evidence", []),
                     publication_repair_context["instructions"], next_cycle=1,
@@ -7031,6 +7318,7 @@ class MultiAgentWorkflowController:
                     max_token_synthesis_recovery_active = False
                     execution_prerequisite_recovery_active = False
                     output_prerequisite_recovery_active = False
+                    publication_only_recovery_active = False
                     output_truncation_recovery_active = False
                 execution_state = self._controller_execution_state(task)
                 hypothesis_production = self._hypothesis_production_state(task)
@@ -7047,6 +7335,7 @@ class MultiAgentWorkflowController:
                     evidence_prerequisite_recovery_active = False
                     manifest_prerequisite_recovery_active = False
                     output_prerequisite_recovery_active = False
+                    publication_only_recovery_active = False
                     execution_prerequisite_recovery_active = False
                     evaluator_synthesis_repair_active = False
                     max_token_synthesis_recovery_active = False
@@ -7088,7 +7377,12 @@ class MultiAgentWorkflowController:
                         for tool in tools
                         if get_tool_name(tool) in current_policy.recovery_allowed_tool_names
                     ]
-                if execution_prerequisite_recovery_active or output_prerequisite_recovery_active:
+                if publication_only_recovery_active:
+                    closure_tools = [
+                        tool for tool in tools
+                        if get_tool_name(tool) in _PUBLICATION_ONLY_RECOVERY_TOOL_NAMES
+                    ]
+                elif execution_prerequisite_recovery_active or output_prerequisite_recovery_active:
                     closure_tools = self._execution_recovery_tools(plan, task, tools)
                 if max_token_synthesis_recovery_active:
                     closure_tools = [
@@ -7302,6 +7596,8 @@ class MultiAgentWorkflowController:
                     ))
                 if synthesis_repair_cycle:
                     evaluator_synthesis_repair_active = False
+                if publication_only_recovery_active:
+                    publication_only_recovery_active = False
                 if max_token_synthesis_cycle:
                     max_token_synthesis_recovery_active = False
                 task = self._retain_task_artifact_evidence(task, tool_outcomes)
@@ -7379,6 +7675,7 @@ class MultiAgentWorkflowController:
                             break
                         execution_prerequisite_recovery_active = False
                         output_prerequisite_recovery_active = False
+                        publication_only_recovery_active = False
                         source_artifact_repair_active = False
                     else:
                         missing_ids = sorted(required_ids - set(receipts))
@@ -8119,6 +8416,16 @@ class MultiAgentWorkflowController:
                                             "Produce current-operation durable evidence for each listed gap."
                                         )
                                         continuation_criteria = list(decision.unresolved_evidence_gaps)
+                                        # Controller-generated publication-only repairs
+                                        # already carry retained evidence in the
+                                        # prompt; keep the prompt verbatim and
+                                        # restrict the next turn to publication
+                                        # tools instead of critic guidance.
+                                        if evaluator_instructions.startswith(
+                                            "## Publication-Only Evidence Repair"
+                                        ):
+                                            publication_only_recovery_active = True
+                                            actor_prompt = evaluator_instructions
                                         self._emit_evaluator_execution_repair(
                                             task,
                                             decision.unresolved_evidence_gaps,
@@ -8616,8 +8923,23 @@ class MultiAgentWorkflowController:
                         missing_artifact = recovery_details["code"] == "missing_artifact_prerequisite"
                         missing_execution = recovery_details["code"] == "missing_execution_prerequisite"
                         tool_contract_error = recovery_details.get("repair_kind", "acceptance") == "tool_contract"
-                        missing_output = missing_execution and not self._has_valid_required_output(
-                            plan, task, tool_outcomes
+                        # Reconcile valid retained evidence controller-side before
+                        # routing any repair agent; diagnostics below are the
+                        # persisted resolver decision, not a fresh re-match.
+                        auto_reconciled = bool(missing_execution) and self._auto_reconcile_execution_evidence(
+                            plan, task, tool_outcomes,
+                        )
+                        repair_routes = {} if auto_reconciled else self._evidence_repair_routes(task)
+                        missing_execution_repair = missing_execution and not auto_reconciled
+                        # Publication-only delegation requires every route to be
+                        # publication-only; a mixed set keeps the execution or
+                        # identity requirement in the per-reason repair turn.
+                        all_publication_only = bool(repair_routes) and all(
+                            row["route"] == "publication_only" for row in repair_routes.values()
+                        )
+                        missing_output = all_publication_only
+                        all_blocked = bool(repair_routes) and all(
+                            row["route"] == "blocked" for row in repair_routes.values()
                         )
                         no_eligible_evidence = (
                             "evidence_refs required" in acceptance_error.lower()
@@ -8638,10 +8960,14 @@ class MultiAgentWorkflowController:
                                 + (
                                     "Create or convert the required manifest in the bounded prerequisite recovery turn."
                                     if missing_manifest
-                                    else "Produce the frozen required output artifact in the bounded prerequisite recovery turn. "
+                                    else "Controller reconciled valid execution evidence; resubmit acceptance using retained evidence only. "
+                                    if auto_reconciled
+                                    else "Publish the missing output from retained evidence only in the bounded publication-only recovery turn. "
                                     if missing_output
+                                    else "Leave acceptance incomplete with a precise coverage gap; do not guess over contract or source conflicts. "
+                                    if all_blocked
                                     else "Execute the exact frozen method and retain its task-local artifact. "
-                                    if missing_execution
+                                    if missing_execution_repair
                                     else "Create or convert valid durable evidence in the bounded prerequisite recovery turn. "
                                     if missing_artifact or no_eligible_evidence or missing_memory_prerequisite
                                     else "Then make one changed record_task_acceptance submission. "
@@ -8684,31 +9010,52 @@ class MultiAgentWorkflowController:
                                 next_cycle=cycle + 1,
                             )
                             self._record_efficiency_correction("source_artifact_repair")
-                        elif missing_output and not missing_execution and not output_prerequisite_recovery_used:
+                        elif (
+                            missing_execution_repair and all_publication_only
+                            and not output_prerequisite_recovery_used
+                        ):
+                            # Execution already matched; only publication remains.
+                            # Scope the turn to retained evidence and permitted
+                            # publication actions so completed navigation and
+                            # execution are never repeated.
                             output_prerequisite_recovery_active = True
                             output_prerequisite_recovery_used = True
+                            publication_only_recovery_active = True
                             pending_acceptance_payload = self._acceptance_payload_from_outcome(
                                 failed_acceptance_calls[-1]
                             )
                             recovery_tools = [
                                 get_tool_name(tool)
                                 for tool in tools
-                                if get_tool_name(tool) != "record_task_acceptance"
-                                and get_tool_name(tool) not in _NON_EVIDENCE_RECOVERY_TOOLS
+                                if get_tool_name(tool) in _PUBLICATION_ONLY_RECOVERY_TOOL_NAMES
                             ]
                             self._emit_output_prerequisite_recovery(
                                 task,
                                 outcome="scheduled",
                                 allowed_tool_names=recovery_tools,
                             )
-                            actor_prompt = self._output_prerequisite_recovery_prompt(
+                            actor_prompt = self._publication_only_repair_prompt(
                                 plan,
                                 task,
                                 acceptance_recovery_evidence,
                                 next_cycle=cycle + 1,
                             )
-                            self._record_efficiency_correction("output_prerequisite_repair")
-                        elif missing_execution and not execution_prerequisite_recovery_used:
+                            self._record_efficiency_correction("publication_only_repair")
+                        elif missing_execution_repair and all_blocked:
+                            # Contract/source conflicts cannot be repaired by
+                            # guessing; leave acceptance incomplete instead of
+                            # invoking an agent to fabricate links or formats.
+                            # Terminal: break so the next cycle cannot re-run a
+                            # stale actor_prompt with unrestricted tools.
+                            repair_blocked = True
+                            self._log_workflow(
+                                "task acceptance gate blocked task=%s cycle=%s routes=%s",
+                                self._task_label(task),
+                                cycle,
+                                sorted(repair_routes),
+                            )
+                            break
+                        elif missing_execution_repair and not execution_prerequisite_recovery_used:
                             execution_prerequisite_recovery_active = True
                             execution_prerequisite_recovery_used = True
                             pending_acceptance_payload = self._acceptance_payload_from_outcome(
@@ -8844,6 +9191,8 @@ class MultiAgentWorkflowController:
                     and not finding_acceptance_recovery
                     and not execution_prerequisite_recovery_active
                     and not output_prerequisite_recovery_active
+                    and not publication_only_recovery_active
+                    and not repair_blocked
                     and not evaluator_synthesis_repair_active
                 ):
                     recovery_context = acceptance_recovery_evidence or self._acceptance_recovery_context(
@@ -9337,8 +9686,38 @@ class MultiAgentWorkflowController:
             completion_instruction = (
                 "Complete only the unresolved execution requirements against their frozen subjects, preserve "
                 "qualifying artifacts, then submit the required terminal result. Do not repeat resolved work "
-                "or broaden scope."
+                "or broaden scope. Distinguish controller reasons: `missing_output` and `unresolved_lineage` "
+                "mean execution matched, so publish only from retained references; `missing_execution` means "
+                "execute only the frozen method and subject; `missing_identity` means exercise only the missing "
+                "identities named below, reusing verified acquisitions; `contract_inconsistent` and `source_error` "
+                "are blocked, so leave acceptance incomplete. Do not reconstruct lineage or call a receipt tool."
             )
+            routes = self._evidence_repair_routes(task)
+            detail_lines = []
+            for requirement_id in execution_state["unresolved_requirement_ids"]:
+                row = routes.get(requirement_id)
+                if not isinstance(row, dict):
+                    detail_lines.append(
+                        f"- {requirement_id}: reason not reported by controller diagnostics; "
+                        "complete only this frozen requirement."
+                    )
+                    continue
+                line = f"- {requirement_id}: {row.get('reason') or 'reason not reported'} (route: {row.get('route') or 'unknown'})"
+                missing_identities = [str(value) for value in row.get("missing_identities") or [] if str(value).strip()]
+                if row.get("reason") == "missing_identity":
+                    line += (
+                        " — missing identities: " + ", ".join(missing_identities)
+                        if missing_identities
+                        else " — no missing identities reported; do not invent identities"
+                    )
+                missing_capabilities = [
+                    str(value) for value in row.get("missing_capabilities") or [] if str(value).strip()
+                ]
+                if missing_capabilities:
+                    line += " — missing capabilities: " + ", ".join(missing_capabilities)
+                detail_lines.append(line)
+            if detail_lines:
+                completion_instruction += "\nUnresolved execution requirements:\n" + "\n".join(detail_lines)
         if controller_reconciles_acceptance:
             required_tool_section = ""
             completion_instruction = (
@@ -9454,6 +9833,85 @@ the stored content changes its required references.
 Do not add criteria, broaden scope, or pursue unrelated discoveries.
 """
 
+    def _publication_only_repair_prompt(
+        self,
+        plan: OperationPlan,
+        task: Task,
+        recovery_evidence: list[dict[str, str]],
+        *,
+        next_cycle: int,
+    ) -> str:
+        """Build one publication-only turn scoped to the missing requirement.
+
+        Execution already matched for every requirement in scope, so the agent
+        receives only those requirements, the relevant retained artifact
+        references, and permitted publication actions. The full provenance
+        graph stays controller-side; the agent never reconstructs lineage,
+        repeats navigation or execution, or rewrites historical evidence.
+        """
+
+        routes = self._evidence_repair_routes(task)
+        scoped = {
+            requirement_id: row
+            for requirement_id, row in routes.items()
+            if row["route"] == "publication_only"
+        }
+        if not scoped:
+            scoped = {
+                requirement_id: row
+                for requirement_id, row in routes.items()
+                if row["reason"] in {"missing_output", "unresolved_lineage"}
+            }
+        requirement_lines = []
+        for criterion in task.acceptance.criteria:
+            for requirement in criterion.execution_requirements:
+                if requirement.id not in scoped:
+                    continue
+                detail = scoped[requirement.id]
+                if detail["reason"] == "missing_output":
+                    instruction = (
+                        "persist the observed result of the matched execution as a new current-operation "
+                        "artifact; do not repeat the request"
+                    )
+                else:
+                    instruction = (
+                        "publish only a new output derived from the retained source artifact references "
+                        "below; the controller re-validates the producer chain, so do not reconstruct "
+                        "lineage, edit historical artifacts, or invent producer links"
+                    )
+                requirement_lines.append(
+                    f"- {requirement.id} ({detail['reason']}): {requirement.description} "
+                    f"[{requirement.subject_ref}] — {instruction}."
+                )
+        evidence_ledger = (
+            "\n".join(
+                f"- {item['reference']} (source: {item['source']})" for item in recovery_evidence
+            )
+            or "- None"
+        )
+        requirements_text = "\n".join(requirement_lines) or "- none"
+        return f"""## Publication-Only Evidence Repair
+Start fresh actor cycle {next_cycle} for the existing task. Execution for the requirements below already
+matched and is complete; this turn publishes missing output only. Do not replay prior reasoning.
+
+Assigned objective: {task.objective}
+{self._executable_target_scope_text(plan, task)}
+Missing requirements:
+{requirements_text}
+Relevant retained artifact references:
+{evidence_ledger}
+
+Permitted actions: inspect only the retained references above with read_artifact, search_artifact, or
+get_inventory_item, then publish a new current-operation artifact with a publication or converter tool, or
+record a coverage gap with store_observation or store_knowledge. The controller retained the prior acceptance
+submission and will validate the producer chain and replay it itself after this turn.
+
+Do not call record_task_acceptance. Do not navigate, browse, run shell or HTTP tools, repeat completed
+execution, reconstruct lineage, fabricate producer links, or modify historical evidence. If the retained
+references do not establish the required output or producer chain, leave acceptance incomplete with an
+evidence-backed coverage gap instead of guessing.
+"""
+
     def _output_prerequisite_recovery_prompt(
         self,
         plan: OperationPlan,
@@ -9534,17 +9992,108 @@ output and replay it itself after this turn. Do not call or attempt to describe 
             for requirement in criterion.execution_requirements
         ) or "none"
         # Use the resolver's persisted decision; prompt rendering must not rerun matching.
-        diagnostic_rows = [
-            {"requirement_id": key, **value}
-            for key, value in task.recovery_context.get("execution_requirement_diagnostics", {}).items()
-            if value["reason"] != "matched"
-        ]
-        fields = ("requirement_id", "item_ids", "reason", "missing_capabilities",
+        # Mirror _evidence_repair_routes: skip non-dict rows and matched
+        # requirements, and tolerate rows without a reason.
+        diagnostics = task.recovery_context.get("execution_requirement_diagnostics", {})
+        diagnostic_rows = []
+        if isinstance(diagnostics, dict):
+            for key, value in diagnostics.items():
+                if not isinstance(value, dict) or value.get("reason") == "matched":
+                    continue
+                diagnostic_rows.append({"requirement_id": key, **value})
+        fields = ("requirement_id", "item_ids", "reason", "source_error_detail", "missing_capabilities",
                   "subject_matched_tool_use_ids", "output_evidence_available", "missing_identities", "request_mismatches")
         diagnostics = (
             f"execution_bindings[{len(diagnostic_rows)}]{{{','.join(fields)}}}:\n"
             + "\n".join("  " + ",".join(sanitize_toon_value(json.dumps(row.get(field)))
                                        for field in fields) for row in diagnostic_rows)
+        )
+        # When every unresolved requirement is publication-only, delegate to
+        # the scoped prompt instead of inviting execution or lineage work.
+        repair_routes = self._evidence_repair_routes(task)
+        if diagnostic_rows and all(
+            repair_routes.get(row["requirement_id"], {}).get("route") == "publication_only"
+            for row in diagnostic_rows
+        ):
+            return self._publication_only_repair_prompt(
+                plan, task, recovery_evidence, next_cycle=next_cycle,
+            )
+        route_instructions = []
+        for row in diagnostic_rows:
+            route = repair_routes.get(row["requirement_id"], {})
+            reason = str(row.get("reason") or "")
+            if reason == "missing_output":
+                instruction = (
+                    "preserve the matched execution and persist its observed result as a new "
+                    "current-operation artifact; do not repeat the request"
+                )
+            elif reason == "unresolved_lineage":
+                instruction = (
+                    "execution is matched; publish only a new output derived from the retained "
+                    "task-local source artifact references. Do not reconstruct lineage, edit "
+                    "historical artifacts, or invent producer links; the controller re-validates "
+                    "the producer chain. If the chain cannot be established from retained "
+                    "references, leave acceptance incomplete"
+                )
+            elif reason == "missing_identity":
+                instruction = (
+                    f"exercise only the missing identities {json.dumps(route.get('missing_identities', []))}; "
+                    "reuse verified acquisitions and captures for completed identities. Do not "
+                    "re-navigate or re-execute completed identities. If an identity remains "
+                    "unavailable, record an evidence-backed coverage gap and leave acceptance "
+                    "incomplete; do not fabricate identity"
+                )
+            elif reason == "missing_request_execution":
+                instruction = (
+                    "execute the frozen request as anonymous; no credentials are required for "
+                    "this requirement"
+                )
+            elif reason == "missing_capability":
+                instruction = (
+                    f"supply only the missing capabilities {json.dumps(route.get('missing_capabilities', []))}; "
+                    "reuse matched acquisition and analysis"
+                )
+            elif reason == "contract_inconsistent" or reason in _SOURCE_ERROR_REASONS:
+                detail = f" ({route.get('source_error_detail') or reason})" if route.get(
+                    "source_error_detail") else ""
+                instruction = (
+                    "the frozen source is unavailable or inconsistent" + detail
+                    + "; do not guess or move parameters between locations; record a precise coverage "
+                    "gap and leave acceptance incomplete"
+                )
+            elif reason in {"request_mismatch", "subject_or_request_mismatch"}:
+                instruction = (
+                    "correct the request inputs or subject binding from frozen sources; do not "
+                    "repeat a matched request"
+                )
+            else:
+                instruction = "repair only this requirement against its frozen subject"
+            route_instructions.append(f"- {row['requirement_id']} ({reason}): {instruction}.")
+        actionable = not diagnostic_rows or any(
+            repair_routes.get(row["requirement_id"], {}).get("route") in {"execution", "identity"}
+            for row in diagnostic_rows
+        )
+        corrected_request_tail = (
+            "Issue a corrected request when the frozen inputs can be resolved. Artifact searches alone do not\n"
+            "repair request execution. For body:unexpected, omit the body argument entirely; an absent body is not\n"
+            "an empty JSON object. For body:literal_value, preserve the frozen literal body.\n"
+            if actionable else ""
+        )
+        identity_reuse_sentence = (
+            "Reuse matching captures for completed identities and exercise only missing identities with the corrected\n"
+            "request. A denial by the first identity does not prevent mapping the other assigned identities.\n"
+            if actionable else
+            "Every unresolved requirement is blocked or publication-only; do not re-execute completed identities "
+            "or repeat a matched request.\n"
+        )
+        closing_instruction = (
+            "Produce current-operation artifact-backed evidence for the exact frozen method and subject. The controller retained\n"
+            "the prior acceptance submission and will validate and replay it itself after this turn. Do not call or attempt to\n"
+            "describe record_task_acceptance. Reuse matched acquisition and analysis; repair only the missing capability,\n"
+            "artifact output, or subject binding rather than repeating a completed request."
+            if actionable else
+            "Do not guess over contract or source conflicts and do not produce new execution. Leave acceptance "
+            "incomplete with a precise coverage gap for each blocked requirement."
         )
         task = next((item for item in self.state.list_tasks() if item.task_uid == task.task_uid), task)
         return f"""Recorded execution gaps (do not execute these item/identity pairs):
@@ -9558,32 +10107,22 @@ Assigned authentication requirement: {json.dumps(task.recovery_context.get("auth
 Repair only this assigned workstream; phase instructions do not add authentication or comparison work.
 Missing request inputs and identities: see the per-requirement execution_bindings below.
 Resolve symbolic inputs from frozen sources or scoped evidence; never invent bindings.
-Issue a corrected request when the frozen inputs can be resolved. Artifact searches alone do not
-repair request execution. For body:unexpected, omit the body argument entirely; an absent body is not
-an empty JSON object. For body:literal_value, preserve the frozen literal body.
-Reuse matching captures for completed identities and exercise only missing identities with the corrected
-request. A denial by the first identity does not prevent mapping the other assigned identities.
-If source declarations conflict, preserve both declarations and record
+{corrected_request_tail}{identity_reuse_sentence}If source declarations conflict, preserve both declarations and record
 the contract inconsistency; do not move parameters between locations or guess a request format.
 If prerequisites remain unavailable, retain an evidence-backed coverage gap and leave execution unresolved.
 missing_request_execution for anonymous means no qualifying anonymous request was captured; it does not
 require obtaining credentials. A documented gap cannot satisfy this frozen execution requirement.
-Follow the controller reason for each unresolved requirement: correct missing request inputs from scoped
-sources, obtain missing authorized identity, or supply the missing capability. For missing_output, preserve
-the matched execution and persist its observed result; do not repeat the request. For unresolved_lineage,
-preserve the matched execution and publish only a producer output that cites its task-local source artifacts;
-do not repeat the request. Contract conflicts and
-unavailable prerequisites require a precise coverage gap. Matched requirements need no repair.
+        Repair only the requirements below, by controller reason:
+        {chr(10).join(route_instructions)}
+        Matched requirements need no repair. Reuse verified acquisitions and captures; never
+        re-execute completed identities or repeat a matched request.
 Frozen execution methods: {methods}
 Frozen execution bindings: {requirements}
 Retained task-local evidence:
 {evidence_ledger}
 {diagnostics}
 
-Produce current-operation artifact-backed evidence for the exact frozen method and subject. The controller retained
-the prior acceptance submission and will validate and replay it itself after this turn. Do not call or attempt to
-describe record_task_acceptance. Reuse matched acquisition and analysis; repair only the missing capability,
-artifact output, or subject binding rather than repeating a completed request.
+{closing_instruction}
 """
 
     @staticmethod
@@ -10030,11 +10569,12 @@ by the storage tool or listed above. Do not add criteria or broaden scope.
         for outcome in tool_outcomes:
             if not outcome.success or outcome.tool_name not in {"store_observation", "store_knowledge"}:
                 continue
-            try:
-                result = json.loads(outcome.output_summary)
-            except (TypeError, ValueError):
+            # Parse only the full structured result retained at construction;
+            # bounded summaries are display-only and may truncate the JSON.
+            result = getattr(outcome, "structured_output", None)
+            if not isinstance(result, dict):
                 continue
-            reference = str(result.get("memory_ref", "")).strip() if isinstance(result, dict) else ""
+            reference = str(result.get("memory_ref", "")).strip()
             if not re.fullmatch(r"memory:[0-9A-Za-z-]+", reference) or reference in seen:
                 continue
             references.append({"reference": reference, "source": f"task_memory:{outcome.tool_name}"})
@@ -10536,10 +11076,7 @@ Allowed tools: {allowed_tools_text}
     def _acceptance_outcome_replayed(outcome: ToolOutcome) -> bool:
         """Return whether a successful acceptance outcome was an idempotent replay."""
 
-        try:
-            payload = json.loads(outcome.output_summary)
-        except (TypeError, ValueError):
-            return False
+        payload = getattr(outcome, "structured_output", None)
         return isinstance(payload, dict) and payload.get("complete") is True and payload.get("replayed") is True
 
     @staticmethod
@@ -12816,15 +13353,45 @@ Return JSON exactly: {response_schema}.
         return attempt["evidence_refs"]
 
     @staticmethod
-    def _authentication_browser_capture_tool(original: Any, capture: Callable[[], Any]) -> Any:
-        """Keep browser tool schemas intact while attempting capture after successful interaction."""
+    def _authentication_browser_capture_tool(
+        original: Any,
+        capture: Callable[[], Any],
+        *,
+        classify: Callable[[], Any] | None = None,
+        attempt: dict[str, Any] | None = None,
+    ) -> Any:
+        """Keep browser tool schemas intact while attempting capture after successful interaction.
+
+        When ``classify`` is supplied, the just-published receipt batch is
+        classified before capture (mirroring ``perform_login_action``), and
+        ``attempt["stop_check"]`` blocks further submissions once a rejection
+        is recorded. A classifier failure is recorded in
+        ``attempt["classification_error"]``: fail-closed for activation-shaped
+        actions (click/press/submit), fail-open for input/selection actions.
+        """
 
         async def observed_tool(**arguments: Any) -> Any:
+            if attempt is not None:
+                stop_check = attempt.get("stop_check")
+                if callable(stop_check) and stop_check():
+                    raise ValueError("Login credential was rejected; do not submit further login actions")
             result = original(**arguments)
             if inspect.isawaitable(result):
                 result = await result
             if not _result_success(result):
                 return result
+            if classify is not None:
+                try:
+                    classify()
+                except Exception as error:
+                    if attempt is not None:
+                        attempt["classification_error"] = str(error)[:300]
+                    action_text = next((value for value in arguments.values() if isinstance(value, str)), "")
+                    lowered = action_text.strip().lower()
+                    if lowered.startswith(("click", "press", "submit")) or "click" in lowered or "submit" in lowered:
+                        raise ValueError(
+                            "Login action classification failed; do not submit further login actions"
+                        ) from error
             # Errors remain tool errors; incomplete authentication is ordinary browser progress.
             try:
                 await capture()
@@ -12884,6 +13451,21 @@ Return JSON exactly: {response_schema}.
                     self._worker_flow_attempts[key].update(reviewed=True, mapping_approved=True)
         return self._worker_flow_attempts[key]
 
+    @staticmethod
+    def _worker_flow_attempt_rejected(attempt: dict[str, Any]) -> bool:
+        """Return True once a credential rejection is stored for this attempt.
+
+        Either stored form counts: the process-local ``stop_check`` reading
+        the durable attempt result, or a classified ``login_outcome``.
+        Registration attempts carry neither, so they are never rejected here.
+        """
+
+        login_outcome = attempt.get("login_outcome")
+        if isinstance(login_outcome, dict) and login_outcome.get("outcome") == "credential_rejected":
+            return True
+        stop_check = attempt.get("stop_check")
+        return callable(stop_check) and bool(stop_check())
+
     def _worker_flow_recorder(
         self,
         task: Task,
@@ -12895,7 +13477,9 @@ Return JSON exactly: {response_schema}.
         name: str = "record_authentication_flow",
         allowed_origins: tuple[str, ...] = (),
     ) -> Any:
-        def stage(candidate: dict[str, Any]) -> None:
+        def stage(candidate: dict[str, Any]) -> bool:
+            if self._worker_flow_attempt_rejected(attempt):
+                raise ValueError("Login credential was rejected; do not record a new flow for this attempt")
             candidate = deepcopy(candidate)
             candidate.pop("evidence_refs", None)
             if purpose == "authentication":
@@ -12912,7 +13496,12 @@ Return JSON exactly: {response_schema}.
                     pass
                 else:
                     candidate = proposed
+            if attempt.get("candidate") == candidate:
+                # Identical re-record: keep the staged candidate (and its
+                # identity) instead of replacing it on every repeat call.
+                return False
             attempt["candidate"] = candidate
+            return True
 
         attempt.setdefault("recorder_names", set()).add(name)
         recorder = build_record_authentication_flow_tool(
@@ -13026,11 +13615,18 @@ Return JSON exactly: {response_schema}.
         for outcome in outcomes:
             if not outcome.success or outcome.tool_name != "store_credential":
                 continue
+            # Parse only the full structured result retained at construction;
+            # bounded summaries may truncate the full-record JSON and must
+            # never be parsed. The credential is still DB-validated below.
+            payload = getattr(outcome, "structured_output", None)
+            if not isinstance(payload, dict) or payload.get("stored") is not True:
+                continue
+            credential = payload.get("credential")
+            credential_id = credential.get("credential_id") if isinstance(credential, dict) else None
+            if not isinstance(credential_id, str) or not credential_id:
+                continue
             try:
-                payload = extract_json_object(outcome.raw_output_summary or outcome.output_summary)
-                if payload.get("stored") is not True or not isinstance(payload.get("credential"), dict):
-                    continue
-                record = _get_database_store().get_credential(str(payload["credential"].get("credential_id") or ""))
+                record = _get_database_store().get_credential(credential_id)
                 if self._registered_credential_matches(record, target, roles):
                     references = set(self._artifact_refs_from_tool_outcomes([outcome]))
                     submitted_refs = (outcome.structured_input or {}).get("evidence_refs", [])
@@ -13038,7 +13634,7 @@ Return JSON exactly: {response_schema}.
                         references.add(canonical_artifact_reference(reference))
                     return WorkerCompletion(
                         operation_id=self.runtime.operation_id, task_uid=task.task_uid, purpose="registration",
-                        target=target, role=record["role"], credential_id=payload["credential"]["credential_id"],
+                        target=target, role=record["role"], credential_id=credential_id,
                         producer_id=outcome.tool_use_id,
                         evidence_refs=tuple(sorted(references)),
                     )
@@ -13129,7 +13725,7 @@ Return JSON exactly: {response_schema}.
         for cycle in range(1, self.flow_refinement_cycles + 1):
             if callable(attempt.get("success_check")):
                 attempt["successful"] = attempt["success_check"]([*outcomes, *added])
-            if callable(attempt.get("stop_check")) and attempt["stop_check"]():
+            if self._worker_flow_attempt_rejected(attempt):
                 stop_reason = "functional_attempt_stopped"
                 break
             successful_before_repair = attempt["successful"]
@@ -13167,6 +13763,8 @@ Return JSON exactly: {response_schema}.
                         "registration identity. Check prior outcomes before submitting; "
                         "never repeat a successful action.\n"
                     )
+                    if purpose == "authentication" and not attempt["successful"]:
+                        instruction = instruction.rstrip("\n") + " " + _AUTHENTICATION_REJECTION_GUIDANCE + "\n"
                     prompt = (
                         instruction
                         + "Worker objective: " + str(attempt.get("worker_objective") or task.objective) + "\n"
@@ -13189,7 +13787,7 @@ Return JSON exactly: {response_schema}.
                     )
                 if callable(attempt.get("success_check")):
                     attempt["successful"] = attempt["success_check"]([*outcomes, *added])
-                if callable(attempt.get("stop_check")) and attempt["stop_check"]():
+                if self._worker_flow_attempt_rejected(attempt):
                     stop_reason = "functional_attempt_stopped"
                     break
                 if purpose == "authentication" and not attempt["successful"]:
@@ -13216,6 +13814,11 @@ Return JSON exactly: {response_schema}.
                     ))
                     added.extend(recorded.outcomes)
                     attempt["last_worker_reason"] = recorded.reason
+                    if self._worker_flow_attempt_rejected(attempt):
+                        # A rejection stored during the recording repair
+                        # must not fall through to critic publication.
+                        stop_reason = "functional_attempt_stopped"
+                        break
                 candidate = attempt["candidate"]
                 if candidate and attempt["successful"] and purpose == "authentication":
                     if candidate.get("kind") in {"browser_form", "browser_redirect", "browser_mfa"}:
@@ -13228,6 +13831,9 @@ Return JSON exactly: {response_schema}.
                 references = self._worker_flow_references(task, target, purpose, attempt, [*outcomes, *added])
                 if not candidate or not references:
                     stop_reason = "candidate_or_evidence_unavailable"
+                    break
+                if self._worker_flow_attempt_rejected(attempt):
+                    stop_reason = "functional_attempt_stopped"
                     break
                 if candidate and references:
                     reviews += 1
@@ -13256,7 +13862,13 @@ Return JSON exactly: {response_schema}.
                         cycle,
                         context,
                     )
-                    if critique["approved"] and attempt["successful"]:
+                    if (
+                        critique["approved"]
+                        and attempt["successful"]
+                        and not self._worker_flow_attempt_rejected(
+                            attempt,
+                        )
+                    ):
                         self._validate_flow_refinement_critique(critique, references)
                         published = deepcopy(candidate)
                         published["evidence_refs"] = sorted({
@@ -13597,6 +14209,25 @@ Prior corrections:
         target = str(credential["target"])
         current_task = next((item for item in self.state.list_tasks() if item.task_uid == task.task_uid), task)
         attempts = dict(current_task.recovery_context.get("authentication_worker_attempts") or {})
+        # Durable rejection guard: a persisted exhausted/credential_rejected
+        # attempt or an invalid credential record must never replay login
+        # actions or spawn a worker, even in a fresh process. Consult it
+        # before the exhausted short-circuit below: the worker itself
+        # persists exhausted/credential_rejected, so an exhausted check
+        # first would mask a persisted rejection as
+        # ``authentication_attempt_exhausted`` and skip invalidation.
+        if self._persisted_credential_rejection(task, credential) is not None:
+            attempts[credential["credential_id"]] = {
+                "target": target, "status": "exhausted", "reason": "credential_rejected",
+            }
+            try:
+                self.state.patch_task(
+                    task.task_uid,
+                    recovery_context_updates={"authentication_worker_attempts": attempts},
+                )
+            except Exception:
+                pass
+            return AuthenticationWorkerResult(True, "credential_rejected", frozenset())
         previous = attempts.get(credential["credential_id"], {})
         if previous.get("target") == target and previous.get("status") == "exhausted":
             return AuthenticationWorkerResult(True, "authentication_attempt_exhausted", frozenset())
@@ -13619,7 +14250,7 @@ Prior corrections:
             validation_url="", capture_failure_reason="",
             evidence_refs=[], observation_refs=[], credential_id=credential["credential_id"],
             replay_actions=[], replay_complete=True, replay_attempted=False,
-            replay_failure_reason="",
+            replay_failure_reason="", login_outcome=None,
             review_count=0, review_stop_reason="not_reviewed",
         )
         if attempt["existing"]:
@@ -13694,9 +14325,11 @@ Prior corrections:
                     attempt["capture_failure_reason"] = str(error)
                     login_url = str(flow.get("login_url") or "")
                     if login_url:
-                        record_browser_authentication_attempt(
+                        classified = record_browser_authentication_attempt(
                             self.runtime.operation_id, target, credential["credential_id"], login_url,
                         )
+                        if classified is not None:
+                            attempt["login_outcome"] = dict(classified)
                     raise
                 record_completion(result)
                 attempt["browser_identity_verified"] = bool(attempt.get("functional_completed"))
@@ -13713,10 +14346,30 @@ Prior corrections:
                 return resolve_worker_credential(
                     self.runtime.operation_id, task.task_uid, target, credential["credential_id"],
                 )
+
+            def classify_current_action() -> dict[str, Any] | None:
+                """Classify the receipt batch just published by a login action.
+
+                Called from ``perform_login_action`` before capture and before
+                the next action can replace the receipts, so a rejection is
+                stored in both the durable attempt result (driving
+                stop_check/terminal_check) and ``attempt["login_outcome"]``.
+                """
+                login_url = str(selected_flow().get("login_url") or "")
+                if not login_url:
+                    return None
+                classified = record_browser_authentication_attempt(
+                    self.runtime.operation_id, target, credential["credential_id"], login_url,
+                )
+                if classified is not None:
+                    attempt["login_outcome"] = dict(classified)
+                return classified
+
             login_action = build_login_action_tool(
                 credential["credential_id"], credential_setup.allowed_origins, attempt, capture_context,
                 observations=observations,
                 credential_resolver=credential_resolver,
+                attempt_classifier=classify_current_action,
             )
 
             @strands_tool(name="browser_goto_url")
@@ -13726,8 +14379,12 @@ Prior corrections:
 
             worker_tools = [
                 login_navigation if get_tool_name(item) == "browser_goto_url" else
-                observe_browser_tool(self._authentication_browser_capture_tool(item, capture_after_interaction),
-                                     observations)
+                observe_browser_tool(
+                    self._authentication_browser_capture_tool(
+                        item, capture_after_interaction, classify=classify_current_action, attempt=attempt,
+                    ),
+                    observations,
+                )
                 if get_tool_name(item) == "browser_perform_action" else item
                 for item in worker_tools
             ]
@@ -13779,7 +14436,8 @@ transport details in the mapping do not block browser login. Determine submissio
 this authorized interaction. Python attempts capture after browser navigation and actions; use
 `capture_browser_authenticated_context` for an observed validation URL or authenticated-only marker correction.
 Prefer `perform_login_action` with observed unique CSS locators and credential-field bindings.
-Use `inspect_login_controls` for CSS selectors and exact option values; choose methods from observed options.
+Use `inspect_login_controls` for CSS selectors and exact option values for the first submission only;
+observed alternatives are not retries after a rejection.
 It records successful actions automatically. Use existing browser tools for unsupported interactions.
 Record observed controls and ordered steps; Python supplies validation metadata after successful validation.
 If the same URL returns HTTP 200 anonymously, supply a non-secret response marker that appears only when signed in.
@@ -13804,7 +14462,7 @@ credential and target. {credential_access}
 Use the existing flow as previously observed guidance, or discover the entry point from assigned hints. Follow observed
 in-scope steps and capture the authenticated context. Record observed controls and ordered flow steps;
 leave unknown validation metadata empty until Python supplies it.
-Keep the selected credential fixed. A definitive credential rejection ends this worker. Never
+Keep the selected credential fixed. {_AUTHENTICATION_REJECTION_GUIDANCE} Never
 expose session material or secret values in text, artifacts, observations, or task acceptance.
 """
         terminal_tools = (
@@ -13897,7 +14555,10 @@ expose session material or secret values in text, artifacts, observations, or ta
                     from modules.utils.redaction import redact
                     attempt["replay_failure_reason"] = self._short(str(redact(str(error))), 300)
                 candidate = deepcopy(flows[0])
-                if succeeded([]):
+                # A rejection recorded during replay supersedes an otherwise
+                # unchanged, validated replay: fall through to the stop_check
+                # return below instead of reporting ``established``.
+                if succeeded([]) and not attempt["stop_check"]():
                     candidate["request_header_names"] = attempt["validation_metadata"].get(
                         "credential_header_names", candidate.get("request_header_names", []),
                     )
@@ -13959,10 +14620,13 @@ expose session material or secret values in text, artifacts, observations, or ta
             })
             prompt += "\n" + json.dumps({
                 "replay_status": replay_status,
+                "login_outcome": attempt.get("login_outcome"),
                 "next_login_action": attempt.get("replay_next_action"),
                 "completed_login_actions": attempt["replay_actions"],
                 "functional_completed": attempt["functional_completed"],
-            }) + "\nContinue from the current browser state. Never repeat a successful submission."
+            }) + "\nContinue from the current browser state. Never repeat a successful submission. " + (
+                _AUTHENTICATION_REJECTION_GUIDANCE
+            )
         attempt["worker_objective"] = "Establish authentication only for the selected credential and target."
         attempt["worker_context"] = credential_setup.credential_worker_toon()
         policy = AgentRunPolicy(
@@ -14026,6 +14690,8 @@ expose session material or secret values in text, artifacts, observations, or ta
             policy.terminal_reason if succeeded(outcomes)
             else str(attempt.get("last_worker_reason") or getattr(run_result, "reason", ""))
         )
+        if attempt["stop_check"]():
+            terminal_reason = "credential_rejected"
         outcome = (
             "required_tool_succeeded"
             if terminal_tool_name and terminal_reason == policy.terminal_reason
@@ -14065,9 +14731,12 @@ expose session material or secret values in text, artifacts, observations, or ta
                 mapping_approved=bool(attempt.get("mapping_approved")),
             ))
         rejected = bool(attempt["stop_check"]())
+        # Rejection outranks a simultaneously validated context: an attempt
+        # stopped as ``credential_rejected`` must never be recorded as
+        # ``established``.
         attempts[credential["credential_id"]] = {
             "target": target,
-            "status": "established" if functional_success else "exhausted" if rejected else "retryable",
+            "status": "exhausted" if rejected else "established" if functional_success else "retryable",
             "reason": terminal_reason,
         }
         self.state.patch_task(task.task_uid, recovery_context_updates={"authentication_worker_attempts": attempts})
@@ -14080,13 +14749,223 @@ expose session material or secret values in text, artifacts, observations, or ta
             "mapping_approved": bool(attempt.get("mapping_approved")),
             "reviews": attempt.get("review_count", 0),
             "review_stop_reason": attempt.get("review_stop_reason", "already_reviewed"),
-            "outcome": "established" if functional_success else "coverage_gap",
+            "outcome": "established" if functional_success and not rejected else "coverage_gap",
         })
         return AuthenticationWorkerResult(
             True, terminal_reason, tool_names,
             browser_identity_verified=bool(browser_flow and attempt.get("browser_identity_verified")),
         )
 
+
+    def _persisted_credential_rejection(
+        self, task: Task, credential: dict[str, str],
+    ) -> dict[str, Any] | None:
+        """Return durable rejection evidence for a credential, if any exists.
+
+        Reads persisted state only: the task's ``authentication_worker_attempts``
+        (``exhausted`` / ``credential_rejected``) and ``credential_records``
+        status ``invalid`` via ``get_credential``. The process-local
+        ``_AUTHENTICATION_ATTEMPTS`` store is deliberately not consulted, so a
+        continuation process sees the same rejection. Both sources are merged
+        instead of returning on the first match: a worker completion persists
+        the exhausted/``credential_rejected`` record before invalidation runs,
+        so after the first invalidation both sources are normally present, and
+        the DB check must still run to set ``already_invalidated``. Returns
+        ``None`` when neither source shows a rejection, or when the store
+        lookup fails and the recovery-context source does not match; a DB
+        failure with a matching recovery-context record still returns that
+        record (fail-open only for DB-only invalid credentials, matching prior
+        behaviour). A synthesized attempt carries ``already_invalidated`` only
+        when the DB status is already ``invalid``. When the invalid history
+        carries a ``mapped login endpoint ...`` reason, its HTTP status and
+        marker are recovered; because invalidation is then skipped, the
+        recovered fields are used for the replacement-scheduling event (see
+        :meth:`_schedule_invalid_credential_replacement`) rather than for a
+        second invalidation.
+        """
+
+        credential_id = credential.get("credential_id", "")
+        target = str(credential.get("target") or "").rstrip("/")
+        try:
+            current_task = next(
+                (item for item in self.state.list_tasks() if item.task_uid == task.task_uid), task,
+            )
+        except Exception:
+            current_task = task
+        attempts = (
+            current_task.recovery_context.get("authentication_worker_attempts")
+            if isinstance(current_task.recovery_context, dict) else None
+        )
+        previous = attempts.get(credential_id, {}) if isinstance(attempts, dict) else {}
+        recovery_rejected = (
+            isinstance(previous, dict)
+            and previous.get("status") == "exhausted"
+            and previous.get("reason") == "credential_rejected"
+            and (not target or str(previous.get("target") or "").rstrip("/") == target)
+        )
+        try:
+            store = _get_database_store()
+            record = store.get_credential(credential_id)
+        except Exception:
+            if recovery_rejected:
+                return {"outcome": "credential_rejected", "evidence_refs": []}
+            return None
+        if not isinstance(record, dict) or record.get("status") != "invalid":
+            if recovery_rejected:
+                return {"outcome": "credential_rejected", "evidence_refs": []}
+            return None
+        attempt: dict[str, Any] = {
+            "outcome": "credential_rejected",
+            "already_invalidated": True,
+            "evidence_refs": [],
+        }
+        try:
+            history = store.list_credential_history(credential_id)
+        except Exception:
+            history = []
+        if isinstance(history, list):
+            for event in reversed(history):
+                if not isinstance(event, dict) or event.get("status") != "invalid":
+                    continue
+                reason = str(event.get("reason") or "")
+                match = re.fullmatch(
+                    r"mapped login endpoint returned HTTP (\d+)(?: \(([^)]+)\))?",
+                    reason,
+                ) or re.fullmatch(r"mapped login endpoint rejected credential \((?P<marker>[^)]+)\)", reason)
+                if not match:
+                    # A non-matching invalid event must not discard an
+                    # older entry whose reason carries the truthful
+                    # status/marker; keep scanning (newest first).
+                    continue
+                if match.re.pattern.startswith("mapped login endpoint returned"):
+                    attempt["status"] = int(match.group(1))
+                    if match.group(2):
+                        attempt["error_marker"] = match.group(2)
+                elif match.groupdict().get("marker"):
+                    attempt["error_marker"] = match.group("marker")
+                attempt["evidence_refs"] = [
+                    str(ref) for ref in event.get("evidence_refs") or [] if str(ref)
+                ]
+                break
+        return attempt
+
+    def _with_persisted_already_invalidated(
+        self, task: Task, credential: dict[str, str], attempt: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Merge persisted ``already_invalidated`` into a preferred attempt.
+
+        The process-local attempt store is never cleared by invalidation, so a
+        stale ``credential_rejected`` attempt can outlive the invalidation it
+        caused. Only the flag is merged (on a copy, so the process-local
+        record is not mutated); the preferred attempt's truthful status,
+        marker, evidence refs, and login URL are preserved and never
+        overwritten with persisted-history values.
+        """
+
+        if attempt.get("already_invalidated"):
+            return attempt
+        try:
+            persisted = self._persisted_credential_rejection(task, credential)
+        except Exception:
+            return attempt
+        if isinstance(persisted, dict) and persisted.get("already_invalidated"):
+            merged = dict(attempt)
+            merged["already_invalidated"] = True
+            return merged
+        return attempt
+
+    def _current_rejection_attempt(
+        self, task: Task, credential: dict[str, str], *, flows: tuple[dict[str, Any], ...] = (),
+    ) -> dict[str, Any] | None:
+        """Return a rejection attempt for this worker run, current or durable.
+
+        The process-local attempt result wins (it carries the truthful status
+        and marker); when absent, classify from the latest receipts for each
+        supplied flow, then fall back to persisted rejection state. Every
+        preferred (process-local or flow-classified) attempt is merged with
+        the persisted ``already_invalidated`` flag, so downstream handling
+        never re-invalidates a credential that is already persisted as
+        invalid; the persisted fallback already carries that flag itself.
+        """
+
+        credential_id = credential["credential_id"]
+        target = credential["target"]
+        try:
+            attempt = authentication_attempt_result(self.runtime.operation_id, target, credential_id)
+        except Exception:
+            attempt = None
+        if isinstance(attempt, dict) and attempt.get("outcome") == "credential_rejected":
+            return self._with_persisted_already_invalidated(task, credential, attempt)
+        if attempt is None:
+            for flow in flows:
+                try:
+                    classified = record_browser_authentication_attempt(
+                        self.runtime.operation_id, target, credential_id, str(flow.get("login_url") or ""),
+                    )
+                except Exception:
+                    classified = None
+                if isinstance(classified, dict) and classified.get("outcome") == "credential_rejected":
+                    return self._with_persisted_already_invalidated(task, credential, classified)
+        return self._persisted_credential_rejection(task, credential)
+
+    def _handle_rejected_credential(
+        self,
+        plan: OperationPlan,
+        task: Task,
+        credential: dict[str, str],
+        attempt: dict[str, Any],
+        excluded_credential_ids: tuple[str, ...],
+        replacement_round: int,
+        setup: AuthenticationSetupRequest | None = None,
+    ) -> AuthenticationSetupResult:
+        """Invalidate a rejected credential and try an alternate or schedule replacement."""
+
+        alternate = self._retry_authentication_selection(
+            plan, task, (credential["credential_id"],), excluded_credential_ids, replacement_round,
+        )
+        if alternate is not None:
+            if not attempt.get("already_invalidated"):
+                self._invalidate_rejected_credential(task, credential, attempt)
+            return alternate
+        scheduled = self._schedule_invalid_credential_replacement(
+            plan, task, credential, attempt,
+            already_invalidated=bool(attempt.get("already_invalidated")),
+        )
+        return self._record_authentication_setup(
+            task,
+            AuthenticationSetupResult(
+                "unavailable",
+                reason=(
+                    "credential_replacement_pending"
+                    if scheduled else "credential_replacement_unavailable"
+                ),
+            ),
+            setup,
+        )
+
+    @staticmethod
+    def _rejected_credential_reason(attempt: dict[str, Any]) -> tuple[str, str]:
+        """Build a truthful invalidation reason from the recorded attempt fields.
+
+        Returns ``(reason, error_marker)``. A marker-classified rejection carries
+        both the actual HTTP status and the canonical allowlisted marker; a
+        status-only rejection (e.g. HTTP 401) omits the marker clause rather
+        than inventing one, and absent fields degrade to a generic rejection
+        instead of asserting HTTP 401.
+        """
+
+        status = attempt.get("status")
+        if isinstance(status, bool) or not isinstance(status, int):
+            status = None
+        raw_marker = attempt.get("error_marker")
+        marker = raw_marker.strip().lower() if isinstance(raw_marker, str) else ""
+        if status is not None and marker:
+            return f"mapped login endpoint returned HTTP {status} ({marker})", marker
+        if status is not None:
+            return f"mapped login endpoint returned HTTP {status}", marker
+        if marker:
+            return f"mapped login endpoint rejected credential ({marker})", marker
+        return "mapped login endpoint rejected credential", marker
 
     def _invalidate_rejected_credential(
         self, task: Task, credential: dict[str, str], attempt: dict[str, Any],
@@ -14096,14 +14975,18 @@ expose session material or secret values in text, artifacts, observations, or ta
         credential_id = credential["credential_id"]
         target = credential["target"]
         role = credential["role"]
-        evidence_refs = [str(ref) for ref in attempt.get("evidence_refs", []) if str(ref)]
+        raw_refs = attempt.get("evidence_refs")
+        evidence_refs = (
+            [str(ref) for ref in raw_refs if str(ref)] if isinstance(raw_refs, (list, tuple)) else []
+        )
+        reason, error_marker = self._rejected_credential_reason(attempt)
         store = _get_database_store()
         store.record_credential_status(
             self.runtime.operation_id,
             credential_id,
             "invalid",
             "operation",
-            "mapped login endpoint returned HTTP 401",
+            reason,
             evidence_refs,
         )
         store.record_credential_usage(
@@ -14120,6 +15003,8 @@ expose session material or secret values in text, artifacts, observations, or ta
             "target": target,
             "role": role,
             "status": attempt.get("status"),
+            "error_marker": error_marker,
+            "reason": reason,
             "flow_login_url": attempt.get("login_url"),
             "evidence_refs": evidence_refs,
         })
@@ -14129,17 +15014,28 @@ expose session material or secret values in text, artifacts, observations, or ta
         task: Task,
         credential: dict[str, str],
         attempt: dict[str, Any],
+        *,
+        already_invalidated: bool = False,
     ) -> bool:
-        """Invalidate one rejected credential and queue its separate same-role registration task."""
+        """Invalidate one rejected credential and queue its separate same-role registration task.
+
+        When ``already_invalidated`` is set, invalidation is skipped, but the
+        attempt's truthful status/marker/reason (recovered from credential
+        history for a persisted rejection) still appear on the
+        replacement-scheduling events below, so the recovered detail is not
+        discarded.
+        """
 
         credential_id = credential["credential_id"]
         target = credential["target"]
         role = credential["role"]
-        self._invalidate_rejected_credential(task, credential, attempt)
+        if not already_invalidated:
+            self._invalidate_rejected_credential(task, credential, attempt)
         for candidate in self.state.list_tasks(status=["active", "pending"]):
             replacement = candidate.recovery_context.get("credential_replacement", {})
             if isinstance(replacement, dict) and replacement.get("invalid_credential_id") == credential_id:
                 return True
+        rejection_reason, error_marker = self._rejected_credential_reason(attempt)
         registration_flows = self._credential_registration_flows(plan, "registration")
         flow = next(
             (
@@ -14158,6 +15054,9 @@ expose session material or secret values in text, artifacts, observations, or ta
                 "credential_id": credential_id,
                 "target": target,
                 "role": role,
+                "status": attempt.get("status"),
+                "error_marker": error_marker,
+                "rejection_reason": rejection_reason,
                 "reason": "no_observed_registration_flow",
             })
             return False
@@ -14187,6 +15086,9 @@ expose session material or secret values in text, artifacts, observations, or ta
             "credential_id": credential_id,
             "target": target,
             "role": role,
+            "status": attempt.get("status"),
+            "error_marker": error_marker,
+            "rejection_reason": rejection_reason,
         })
         return True
 
@@ -14263,7 +15165,8 @@ expose session material or secret values in text, artifacts, observations, or ta
         valid_ids = tuple(
             credential["credential_id"]
             for credential in setup.credentials
-            if authentication_context_is_valid(
+            if self._persisted_credential_rejection(task, credential) is None
+            and authentication_context_is_valid(
                 self.runtime.operation_id, credential["target"], credential["credential_id"]
             )
         )
@@ -14325,6 +15228,14 @@ expose session material or secret values in text, artifacts, observations, or ta
                         target = credential["target"]
                         if sweep and credential_id not in refreshable_ids:
                             continue
+                        # Durable guard: never spawn a worker (or replay) for a
+                        # credential whose rejection is already persisted.
+                        persisted_rejection = self._persisted_credential_rejection(task, credential)
+                        if persisted_rejection is not None:
+                            return self._handle_rejected_credential(
+                                plan, task, credential, persisted_rejection,
+                                excluded_credential_ids, replacement_round, setup,
+                            )
                         context_valid = (
                             credential_id in valid_ids
                             if sweep == 0 and not worker_ran
@@ -14351,6 +15262,17 @@ expose session material or secret values in text, artifacts, observations, or ta
                                     AuthenticationSetupResult("failed", reason="browser_session_reset_failed"),
                                     setup,
                                 )
+                            # Rejection outranks a simultaneously validated
+                            # context: reach invalidation (with the truthful
+                            # status/marker) before accepting validity.
+                            rejection_attempt = self._current_rejection_attempt(
+                                task, credential, flows=flows_by_target[target],
+                            )
+                            if rejection_attempt is not None:
+                                return self._handle_rejected_credential(
+                                    plan, task, credential, rejection_attempt,
+                                    excluded_credential_ids, replacement_round, setup,
+                                )
                             if authentication_context_is_valid(self.runtime.operation_id, target, credential_id):
                                 refreshable_ids.add(credential_id)
                                 if worker_result.browser_identity_verified:
@@ -14363,38 +15285,6 @@ expose session material or secret values in text, artifacts, observations, or ta
                             attempt = authentication_attempt_result(
                                 self.runtime.operation_id, target, credential_id
                             )
-                            if attempt is None:
-                                for flow in flows_by_target[target]:
-                                    attempt = record_browser_authentication_attempt(
-                                        self.runtime.operation_id,
-                                        target,
-                                        credential_id,
-                                        str(flow.get("login_url") or ""),
-                                    )
-                                    if attempt is not None:
-                                        break
-                            if attempt and attempt.get("outcome") == "credential_rejected":
-                                alternate = self._retry_authentication_selection(
-                                    plan, task, (credential_id,), excluded_credential_ids, replacement_round,
-                                )
-                                if alternate is not None:
-                                    self._invalidate_rejected_credential(task, credential, attempt)
-                                    return alternate
-                                scheduled = self._schedule_invalid_credential_replacement(
-                                    plan, task, credential, attempt
-                                )
-                                return self._record_authentication_setup(
-                                    task,
-                                    AuthenticationSetupResult(
-                                        "unavailable",
-                                        reason=(
-                                            "credential_replacement_pending"
-                                            if scheduled
-                                            else "credential_replacement_unavailable"
-                                        ),
-                                    ),
-                                    setup,
-                                )
                             if (
                                 worker_result.stalled_before_login
                                 and attempt is None
@@ -14570,6 +15460,55 @@ expose session material or secret values in text, artifacts, observations, or ta
             "Use the task-bound credential ID for authenticated discovery; retain missing-context gaps."
         )
 
+    @staticmethod
+    def _controller_owned_lineage_identity_guidance() -> str:
+        """Return the single canonical statement of controller-owned lineage and identity rules.
+
+        Builder, critic, revision, executor, closure and evaluator prompts all
+        assemble from this helper (via ``_task_policy_guidance`` or
+        ``_task_evaluator_policy_guidance``) instead of restating the rules, so
+        the four failure reasons cannot drift between roles.
+        """
+
+        return (
+            "## Controller-owned lineage, execution receipts, and identity\n"
+            "Python owns execution receipts, acceptance reconciliation, and producer lineage: producers record "
+            "structured artifact lineage (typed input/output relationships with digests) on task-local tool "
+            "outcomes, and the controller re-validates subject, identity, schema and digests. Never infer "
+            "lineage from filenames, URLs, or prose, and never reconstruct a provenance graph, invent producer "
+            "links, or edit historical evidence. No receipt tool exists; do not call, describe, or invent one.\n"
+            "Failure reasons are distinct and controller-reported; do not collapse them:\n"
+            "- `missing_output`: execution matched but the required output was not persisted. Publish only "
+            "from retained references with read_artifact, search_artifact, or get_inventory_item.\n"
+            "- `unresolved_lineage`: execution matched and a manifest output exists, but its producer chain "
+            "was not validated. Publish only a new output derived from retained source references; the "
+            "controller re-validates the chain.\n"
+            "- `missing_execution`: no qualifying task-local execution for the frozen subject (resolver "
+            "reasons include missing_request_execution, subject_or_request_mismatch, missing_capability, "
+            "and request_mismatch). Execute only the frozen method and subject.\n"
+            "- `missing_identity` (unavailable identity): exercise only the named missing identities and "
+            "reuse verified acquisitions. HTTP-only authentication never establishes browser identity; "
+            "browser identity is controller-verified per bound credential from structured task authorization.\n"
+            "- `contract_inconsistent` or `source_error`: blocked. Do not guess; leave acceptance incomplete "
+            "with an evidence-backed gap. If retained references do not establish the required output or "
+            "chain, leave acceptance incomplete instead of guessing."
+        )
+
+    @staticmethod
+    def _interactive_denial_guidance() -> str:
+        """Return the single canonical worker/evaluator statement for verified-identity denial."""
+
+        return (
+            "When the verified browser identity receives an explicit denial (401 or 403) on the assigned "
+            "surface and no accessible controls remain, publish the denial on an inventory item for that URL "
+            "as structured `attributes.interactive_denial` with `status`, the bound credential `identity`, "
+            "`accessible_controls_remaining: false`, and a captured-denial `evidence_ref` cited in acceptance, "
+            "and record acceptance as a satisfied observation. Python re-verifies identity, executed request, "
+            "cited current-operation evidence and non-exhaustion; prose alone does not complete the surface, "
+            "and denial does not establish authorization correctness. Remaining accessible controls, missing "
+            "identity, unexecuted requests or exploration exhaustion retain incomplete coverage."
+        )
+
     def _task_evaluator_policy_guidance(self, task: Task) -> str:
         """Module-owned review policy; legacy modules retain their complete constraints."""
         module = str(getattr(self.runtime.config, "module", "") or "")
@@ -14583,7 +15522,11 @@ expose session material or secret values in text, artifacts, observations, or ta
                     policy = review_policy(task, policy, path.with_name("repair_policy.md").read_text(encoding="utf-8"))
                 from modules.operation_plugins.web.source_resolution import source_resolution_policy
 
-                return policy + "\n" + source_resolution_policy(module)
+                guidance = policy + "\n" + source_resolution_policy(module)
+                guidance += "\n" + self._controller_owned_lineage_identity_guidance()
+                if self._is_mapping_assignment(task) or task.recovery_context.get("interactive_discovery"):
+                    guidance += "\n" + self._interactive_denial_guidance()
+                return guidance
         return self._task_policy_guidance(task)
 
     def _task_policy_guidance(self, task: Task, *, closure_only: bool = False) -> str:
@@ -14596,11 +15539,15 @@ expose session material or secret values in text, artifacts, observations, or ta
                 if path.is_file():
                     from modules.operation_plugins.web.source_resolution import source_resolution_policy
 
-                    return path.read_text(encoding="utf-8").strip() + "\n" + source_resolution_policy(module)
+                    return (
+                        path.read_text(encoding="utf-8").strip() + "\n" + source_resolution_policy(module)
+                        + "\n" + self._controller_owned_lineage_identity_guidance()
+                    )
             from modules.operation_plugins.web.source_resolution import source_resolution_policy
 
             return ("Use retained evidence only. Missing evidence remains an explicit coverage gap.\n"
-                    + source_resolution_policy(module))
+                    + source_resolution_policy(module)
+                    + "\n" + self._controller_owned_lineage_identity_guidance())
 
         if task.recovery_context.get("inventory_source_correction_active"):
             from modules.operation_plugins.web.source_resolution import source_resolution_policy
@@ -14611,6 +15558,7 @@ expose session material or secret values in text, artifacts, observations, or ta
                 "validated inventory artifact. Preserve original artifacts. Do not perform target requests, "
                 "discovery, scanning, authentication, or control testing. Missing evidence remains a coverage gap.\n"
                 + source_resolution_policy(str(getattr(self.runtime.config, "module", "") or ""))
+                + "\n" + self._controller_owned_lineage_identity_guidance()
             )
         lines = [
             "## Task Policy (Controller-owned)",
@@ -14624,14 +15572,12 @@ expose session material or secret values in text, artifacts, observations, or ta
              "hypotheses; do not treat those observations as findings. Do not test controls unless the assigned "
              "task explicitly authorizes testing or validation."),
         ]
-        if self._is_mapping_assignment(task):
+        if self._is_mapping_assignment(task) or task.recovery_context.get("interactive_discovery"):
             lines.append(
                 "This is a mapping assignment. Exercise every assigned request and identity independently, "
                 "even after a denial or generic application error. A successful owner baseline and known policy "
                 "are not prerequisites. Describe similarities and differences as observations only. "
-                "When the assigned identity is verified and a page or request returns an explicit denial, record "
-                "the denial as an assessed mapping observation. If the denied surface exposes no accessible controls, "
-                "that assigned surface may complete; denial does not prove authorization correctness. "
+                + self._interactive_denial_guidance() + " "
                 "Missing identity, unexecuted requests, remaining accessible controls, or unsafe writes remain gaps. "
                 "Do not record no_vulnerability or claim correct enforcement from mapping observations."
             )
@@ -14663,6 +15609,7 @@ expose session material or secret values in text, artifacts, observations, or ta
         bundle_guidance = self._client_bundle_execution_guidance_for_task(task)
         if bundle_guidance:
             lines.append(bundle_guidance)
+        lines.append(self._controller_owned_lineage_identity_guidance())
         return "\n".join(lines)
 
     @staticmethod
@@ -15362,25 +16309,47 @@ applicability or a finding, and published proof of concepts must not be executed
         except (OSError, TypeError, ValueError) as error:
             return WorkflowDecision(status="partial_failure", repair_kind="none",
                                     reason=f"Mapping evidence unavailable: {error}")
+        mapping_incomplete = mapping_assessment is not None and not mapping_assessment["execution_complete"]
         execution_gate_satisfied, execution_requirement_ids = (
             self._controller_execution_gate_status(task, resolved_acceptance_results)
         )
+        execution_reconciled_satisfied = False
         if execution_requirement_ids and not execution_gate_satisfied:
-            decision = self._incomplete_execution_gate_decision(task)
-            self._log_workflow(
-                "task evaluator execution gate incomplete task=%s gaps=%s",
-                self._task_label(task),
-                len(decision.unresolved_evidence_gaps),
+            # Reconcile retained outcomes before deciding: a satisfied gate
+            # means no repair, remaining gaps route per-reason (including
+            # publication-only and blocked) instead of a generic gate decision.
+            reconciliation_decision = self._controller_execution_repair_decision(
+                plan, task, tool_outcomes or [],
+                acceptance_results=resolved_acceptance_results,
+                gaps=tuple(mapping_assessment["coverage_gaps"]) if mapping_incomplete else (),
+                mapping_incomplete=mapping_incomplete,
             )
-            return decision
-        if mapping_assessment is not None and not mapping_assessment["execution_complete"]:
-            return WorkflowDecision(
-                status="partial_failure", repair_kind="execution",
-                reason="Mapping execution is incomplete; assigned identities require matching response captures.",
-                instructions=self._execution_prerequisite_recovery_prompt(
-                    plan, task, [], next_cycle=1, tool_outcomes=tool_outcomes,
-                ), unresolved_evidence_gaps=tuple(mapping_assessment["coverage_gaps"]),
+            if reconciliation_decision is not None:
+                task = next(
+                    (item for item in self.state.list_tasks() if item.task_uid == task.task_uid), task,
+                )
+                self._log_workflow(
+                    "task evaluator execution gate incomplete task=%s gaps=%s",
+                    self._task_label(task),
+                    len(reconciliation_decision.unresolved_evidence_gaps),
+                )
+                return reconciliation_decision
+            execution_reconciled_satisfied = True
+        denial_block = self._interactive_denial_gate(plan, task, resolved_acceptance_results)
+        if denial_block:
+            self._log_workflow("task evaluator interactive denial gate incomplete task=%s reason=%s",
+                               self._task_label(task), self._short(denial_block))
+            return WorkflowDecision(status="partial_failure", repair_kind="execution",
+                                    reason=denial_block, unresolved_evidence_gaps=(denial_block,))
+        if mapping_incomplete and not execution_reconciled_satisfied:
+            mapping_decision = self._controller_execution_repair_decision(
+                plan, task, tool_outcomes or [],
+                acceptance_results=resolved_acceptance_results,
+                gaps=tuple(mapping_assessment["coverage_gaps"]),
+                mapping_incomplete=True,
             )
+            if mapping_decision is not None:
+                return mapping_decision
         comparison_required = self._requires_comparison_assessment(phase, task)
         comparison_refs = []
         policy_sources = self._comparison_policy_source_refs(task, tool_outcomes or []) if comparison_required else []
@@ -15707,6 +16676,93 @@ applicability or a finding, and published proof of concepts must not be executed
             return False, required_ids
         return not execution_state["unresolved_requirement_ids"], required_ids
 
+    def _controller_execution_repair_decision(
+        self,
+        plan: OperationPlan,
+        task: Task,
+        tool_outcomes: list[ToolOutcome] | None,
+        *,
+        acceptance_results: list[Any] | None = None,
+        gaps: tuple[str, ...] = (),
+        mapping_incomplete: bool = False,
+    ) -> WorkflowDecision | None:
+        """Reconcile retained evidence, then route only remaining gaps.
+
+        Returns ``None`` when reconciliation satisfies every frozen execution
+        requirement, so the caller falls through to normal evaluation instead
+        of scheduling a repair for verified work. Blocked routes return a
+        terminal ``repair_kind="none"`` decision (the caller leaves
+        ``acceptance_submitted`` set and breaks); all-publication-only routes
+        return the publication prompt built from retained evidence; remaining
+        routes return the per-reason execution prompt. Tasks with no execution
+        requirements still return a mapping repair when the mapping
+        assessment itself is incomplete.
+        """
+
+        requirements = [
+            requirement
+            for criterion in task.acceptance.criteria
+            for requirement in criterion.execution_requirements
+        ]
+        if not requirements:
+            if not mapping_incomplete:
+                return None
+            return WorkflowDecision(
+                status="partial_failure",
+                repair_kind="execution",
+                reason="Mapping execution is incomplete; assigned identities require matching response captures.",
+                instructions="Produce current-operation durable evidence for each listed mapping gap.",
+                unresolved_evidence_gaps=gaps or ("mapping execution incomplete",),
+            )
+        for criterion in task.acceptance.criteria:
+            self._resolve_controller_execution_evidence(plan, task, criterion, tool_outcomes or [])
+        current_task = next(
+            (item for item in self.state.list_tasks() if item.task_uid == task.task_uid), task,
+        )
+        state = self._controller_execution_state(current_task)
+        if not state["unresolved_requirement_ids"]:
+            return None
+        routes = self._evidence_repair_routes(current_task)
+        if not routes:
+            return self._incomplete_execution_gate_decision(current_task)
+        unresolved = [
+            requirement for requirement in requirements
+            if requirement.id in state["unresolved_requirement_ids"]
+        ]
+        default_gaps = tuple(
+            f"{requirement.id}: {requirement.description} (subject: {requirement.subject_ref})"
+            for requirement in unresolved[:3]
+        )
+        # Judge blockedness only on routes for requirements the gate still
+        # considers unresolved; a stale blocked row for a resolved
+        # requirement must not make the whole gate terminally blocked.
+        unresolved_routes = [
+            routes[requirement.id] for requirement in unresolved if requirement.id in routes
+        ]
+        if unresolved_routes and all(row["route"] == "blocked" for row in unresolved_routes):
+            return WorkflowDecision(
+                status="partial_failure",
+                repair_kind="none",
+                reason="Controller execution gate is blocked by contract or source conflicts; "
+                "leave acceptance incomplete instead of guessing.",
+                unresolved_evidence_gaps=gaps or default_gaps,
+            )
+        recovery_evidence = self._acceptance_recovery_context(
+            current_task,
+            acceptance_results or [],
+            tool_outcomes or [],
+            None,
+        )
+        return WorkflowDecision(
+            status="partial_failure",
+            repair_kind="execution",
+            reason="Controller execution gate is incomplete; remaining gaps require per-reason repair.",
+            instructions=self._execution_prerequisite_recovery_prompt(
+                plan, current_task, recovery_evidence, next_cycle=1, tool_outcomes=tool_outcomes,
+            ),
+            unresolved_evidence_gaps=gaps or default_gaps,
+        )
+
     def _incomplete_execution_gate_decision(self, task: Task) -> WorkflowDecision:
         """Return the controller-owned repair decision for an incomplete gate."""
 
@@ -15736,14 +16792,16 @@ applicability or a finding, and published proof of concepts must not be executed
             f"{requirement.id}: {requirement.description} (subject: {requirement.subject_ref})"
             for requirement in unresolved[:3]
         )
+        # Empty routes mean no diagnostic row exists at all, so there is no
+        # per-reason route to dispatch. This is terminal: the controller owns
+        # execution receipts and no receipt tool is exposed to the LLM, so
+        # asking an agent to produce them (or to re-execute blindly) would
+        # invite fabrication. Leave acceptance incomplete with the gaps.
         return WorkflowDecision(
             status="partial_failure",
-            reason="Controller execution gate is incomplete; required execution receipts are unresolved.",
-            instructions=(
-                "Produce current-operation durable evidence and controller execution receipts "
-                "for each listed gap."
-            ),
-            repair_kind="execution",
+            reason="Controller execution gate is incomplete; no execution diagnostic is available "
+            "to route the remaining evidence gaps.",
+            repair_kind="none",
             unresolved_evidence_gaps=gaps,
         )
 
@@ -20391,6 +21449,11 @@ while planning.
                 "only checked-out planned credential IDs through `credential_ids`; never pass raw `credentials` or "
                 "`multi_credentials` values."
             )
+        lines.append(
+            "- HTTP authentication contexts do not establish browser identity. The controller verifies browser "
+            "identity per bound credential from structured task authorization before browser work; do not infer "
+            "browser identity from a successful HTTP request."
+        )
         return "\n".join(lines)
 
     @staticmethod
@@ -20663,6 +21726,11 @@ below are reference material; do not copy them into the generated steps.
 - When the acceptance basis references inventory items, inspect their attributes.interaction metadata before acting.
   Preserve recorded operations and input locations. Do not replace POST with GET, read with execute, or another
   protocol-native operation unless the task explicitly requires that comparison.
+- Do not require the executor to reconstruct lineage or provenance, call a receipt tool (none exists), infer
+  lineage from filenames or URLs, or infer browser identity from HTTP authentication. The controller owns
+  execution receipts, lineage re-validation, and per-credential browser-identity verification. Distinguish
+  `missing_output`, `unresolved_lineage`, `missing_execution`, and `missing_identity` (unavailable identity)
+  when describing repair work; `contract_inconsistent` and `source_error` are blocked, not guessable.
 - Describe actions in natural language using relevant registered capabilities; do not simulate execution with
   pseudo-syntax, Python snippets, or narrated `<call:...>` blocks.
 {swarm_guidance}
@@ -20739,6 +21807,8 @@ Shell command selection guidance:
                   "Phase-wide goals do not add identities or baseline work to the frozen task. An account, role, "
                   "or tenant comparison does not require a new anonymous baseline unless separately assigned. "
                   "For tasks requiring authentication, the controller establishes it after prompt approval. "
+                  "Browser identity is controller-verified per bound credential from structured task authorization; "
+                  "HTTP authentication alone does not establish browser identity. "
                   "Do not invent credential IDs. Validated opaque IDs may be used in authorized tool calls and "
                   "durable evidence when acceptance requires identity binding; never copy secret credential values. "
                   "Provisioning tasks follow their assigned registration instructions instead of a separate login.")
@@ -20825,6 +21895,12 @@ Apply these decision boundaries:
 - Execution: steps describe actions through registered capabilities. Natural-language steps are valid; reject
   simulated execution or narrated `<call:...>` transcripts, not the absence of complete tool calls.
   The executor receives tool schemas and owns argument construction and call batching.
+  Reject drafts that require lineage or provenance reconstruction, a receipt tool (none exists), lineage
+  inferred from filenames or URLs, or browser identity inferred from HTTP authentication. Do not reject a
+  draft for relying on controller-owned execution receipts, lineage re-validation, or per-credential
+  browser-identity verification, and do not reject it for omitting the canonical `missing_output`,
+  `unresolved_lineage`, `missing_execution`, or `missing_identity` distinction when the draft does not
+  describe repair work.
 - Evidence: task-specific guidance does not contradict the controller-appended acceptance contract and terminal
   protocol. Do not require finding work for a coverage-only task. An observation citing retained artifacts
   does not imply those artifacts are missing; assess the requested evidence, not the persistence label.
@@ -21564,10 +22640,19 @@ Return JSON only: {{"status":"done|partial_failure|blocked","reason": string,"in
   Use execution only when a material objective component requires additional evidence within the frozen scope,
   such as malformed tool input, wrong operation or method, or an explicitly untested required component. For execution,
   list each concrete unresolved evidence gap without prescribing a module-specific tool.
-- Put receipt bookkeeping gaps in execution_receipt_gaps using frozen requirement IDs. Put semantic support
+- Put controller-reported execution gaps in execution_receipt_gaps using frozen requirement IDs only.
+  Execution receipts, producer lineage, and acceptance reconciliation are controller-owned bookkeeping:
+  do not ask the executor to produce a receipt, reconstruct lineage or a provenance graph, infer lineage
+  from filenames or URLs, or infer browser identity from HTTP authentication. Put semantic support
   concerns in evidence_gaps, naming the frozen criterion ID and the missing fact. Satisfied receipts
-  cannot override semantic concerns. Do not request proof for requirements marked matched; use their
-  controller diagnostics to distinguish missing inputs, identities, capabilities, and durable outputs.
+  cannot override semantic concerns. Do not request proof for requirements marked matched. Use the
+  controller diagnostics' distinct `reason` values and route on them: `missing_output` (execution matched,
+  publish only) and `unresolved_lineage` (execution matched, publish only a new output from retained
+  references) are publication-only; `missing_execution` (resolver reasons missing_request_execution,
+  subject_or_request_mismatch, missing_capability, request_mismatch) requires only the frozen method and
+  subject; `missing_identity` (unavailable identity) requires only the named missing identities, reusing
+  verified acquisitions; `contract_inconsistent` and `source_error` are blocked and must not be repaired
+  by guessing.
 - Omit finding_recommendation unless an artifact-backed acceptance recorded as observation likely represents a missing
   security finding. Set required=true only for direct, reproducible security-impacting behavior; hypotheses,
   informational facts, expected behavior, and assessed-negative results are not findings. Confidence must be 0.0-1.0.
@@ -23426,6 +24511,77 @@ tools and durable evidence before relying on it."""
         return [(outcome, capabilities) for outcome, capabilities in matched
                 if not gaps or capabilities <= {"analyze"}]
 
+    def _evidence_repair_routes(self, task: Task) -> dict[str, dict[str, Any]]:
+        """Classify persisted execution diagnostics into deterministic repair routes.
+
+        The resolver's ``reason`` is the only input; rendering a route never
+        reruns matching and never asks the agent to reconstruct lineage.
+        ``missing_output`` and ``unresolved_lineage`` mean execution matched and
+        only publication remains, ``missing_identity`` means only the named
+        identities are unexercised, and ``contract_inconsistent`` /
+        ``source_error`` cannot be repaired by guessing. Every other
+        unresolved reason is an execution repair against the frozen subject.
+        """
+
+        current_task = next(
+            (item for item in self.state.list_tasks() if item.task_uid == task.task_uid),
+            task,
+        )
+        diagnostics = current_task.recovery_context.get("execution_requirement_diagnostics", {})
+        if not isinstance(diagnostics, dict):
+            return {}
+        routes: dict[str, dict[str, Any]] = {}
+        for requirement_id, row in diagnostics.items():
+            if not isinstance(row, dict) or row.get("reason") == "matched":
+                continue
+            reason = str(row.get("reason") or "subject_or_request_mismatch")
+            if reason in {"missing_output", "unresolved_lineage"}:
+                route = "publication_only"
+            elif reason == "missing_identity":
+                route = "identity"
+            elif reason == "contract_inconsistent" or reason in _SOURCE_ERROR_REASONS:
+                route = "blocked"
+            else:
+                route = "execution"
+            routes[str(requirement_id)] = {
+                "reason": reason,
+                "route": route,
+                "source_error_detail": str(row.get("source_error_detail") or ""),
+                "missing_capabilities": list(row.get("missing_capabilities") or []),
+                "missing_identities": list(row.get("missing_identities") or []),
+                "subject_matched_tool_use_ids": list(row.get("subject_matched_tool_use_ids") or []),
+                "output_evidence_available": bool(row.get("output_evidence_available")),
+            }
+        return routes
+
+    def _auto_reconcile_execution_evidence(
+        self,
+        plan: OperationPlan,
+        task: Task,
+        tool_outcomes: list[ToolOutcome],
+    ) -> bool:
+        """Persist controller receipts for valid retained evidence, before any repair agent runs.
+
+        Returns whether every frozen execution requirement is resolved. Callers
+        must route on the persisted diagnostics afterwards; a ``True`` result
+        means no repair turn is needed for execution evidence.
+        """
+
+        required_ids = {
+            requirement.id
+            for criterion in task.acceptance.criteria
+            for requirement in criterion.execution_requirements
+        }
+        if not required_ids:
+            return False
+        for criterion in task.acceptance.criteria:
+            self._resolve_controller_execution_evidence(plan, task, criterion, tool_outcomes)
+        current_task = next(
+            (item for item in self.state.list_tasks() if item.task_uid == task.task_uid),
+            task,
+        )
+        return not self._controller_execution_state(current_task)["unresolved_requirement_ids"]
+
     def _resolve_controller_execution_evidence(
         self,
         plan: OperationPlan,
@@ -23481,7 +24637,9 @@ tools and durable evidence before relying on it."""
             if procedure is not None and procedure.output_kind == "inventory_manifest" and matched:
                 references = list(dict.fromkeys([
                     *references,
-                    *self._valid_inventory_output_refs_linked_to_execution(plan, tool_outcomes, matched),
+                    *self._valid_inventory_output_refs_linked_to_execution(
+                        plan, task, tool_outcomes, matched, subject_ref=requirement.subject_ref,
+                    ),
                 ]))
             manifest_outputs = []
             if procedure is not None and procedure.output_kind == "inventory_manifest":
@@ -23501,8 +24659,9 @@ tools and durable evidence before relying on it."""
                 "request_mismatches": request_diagnostics.get("request_usage_mismatches", []),
                 "missing_identities": request_diagnostics.get("request_usage_identity_gaps", []),
                 "request_bindings": request_diagnostics.get("request_usage_bindings", {}),
+                "source_error_detail": request_diagnostics.get("source_error") or "",
                 "reason": (
-                    request_diagnostics["source_error"] if request_diagnostics.get("source_error")
+                    "source_error" if request_diagnostics.get("source_error")
                     else "contract_inconsistent" if any(
                         row.get("contract_diagnostics")
                         for row in request_diagnostics.get("request_usage_mismatches", [])
@@ -23635,86 +24794,229 @@ tools and durable evidence before relying on it."""
         receipts = dict(current_task.recovery_context.get("execution_evidence_receipts") or {})
         return requirement_ids.issubset(receipts)
 
+    @staticmethod
+    def _canonical_current_operation_reference(reference: Any) -> str | None:
+        """Return one canonical current-operation artifact reference, or ``None``."""
+
+        if not isinstance(reference, str) or not reference.strip():
+            return None
+        try:
+            canonical = canonical_artifact_reference(reference.strip())
+        except (KeyError, OSError, TypeError, ValueError, RuntimeError):
+            # Canonicalization resolves through the memory module's root, which
+            # tests (and callers with a different working root) may not share.
+            # Fall back to the raw reference, normalized against the workflow
+            # operation root when it is an absolute path inside that root.
+            canonical = reference.strip()
+            if canonical.startswith("artifact:") and os.path.isabs(canonical.removeprefix("artifact:")):
+                try:
+                    root = Path(_operation_output_root()).resolve()
+                    relative = Path(canonical.removeprefix("artifact:")).resolve().relative_to(root)
+                    canonical = f"artifact:{relative.as_posix()}"
+                except (OSError, RuntimeError, ValueError):
+                    return None
+        return canonical if MultiAgentWorkflowController._execution_artifact_is_current_operation(canonical) else None
+
+    @staticmethod
+    def _artifact_file_digest(reference: str) -> str | None:
+        """Return the SHA-256 of one artifact file, or ``None`` when unreadable."""
+
+        try:
+            return hashlib.sha256(Path(_artifact_path_from_ref(reference)).read_bytes()).hexdigest()
+        except (OSError, TypeError, ValueError, RuntimeError):
+            return None
+
+    @staticmethod
+    def _lineage_digest_matches(reference: str, expected: str | None) -> bool:
+        """Return whether a recorded lineage digest matches the current file."""
+
+        if not expected:
+            return True
+        actual = MultiAgentWorkflowController._artifact_file_digest(reference)
+        return actual is not None and actual.lower() == str(expected).lower()
+
+    def _lineage_subject_is_compatible(
+        self, plan: OperationPlan, task: Task, subject_ref: str, link_subject: str,
+    ) -> bool:
+        """Return whether a producer-recorded subject stays within the assigned scope.
+
+        Producer subjects name the fetched or analysed resource, which may be a
+        sub-resource of the frozen subject, so only the authority (scheme, host,
+        and port) is required to match the assigned target or the frozen subject.
+        A producer without a subject makes no claim that could contradict the
+        chain, whose provenance is established by the input-derived link itself.
+        """
+
+        subject = str(link_subject or "").strip()
+        if not subject:
+            return True
+        normalized = self._canonical_url_subject(subject)
+        if normalized is None:
+            assigned_values = {
+                str(target.value).strip() for target in plan.targets
+                if not task.target_ids or target.target_id in task.target_ids
+            }
+            return subject == str(subject_ref or "").strip() or subject in assigned_values
+        authorities = {value[:3] for value in self._assigned_url_subjects(plan, task)}
+        if authorities and normalized[:3] not in authorities:
+            return False
+        subject_ref = str(subject_ref or "").strip()
+        if subject_ref.startswith("target:"):
+            target = next(
+                (item for item in plan.targets if item.target_id == subject_ref.split(":", 1)[1]), None,
+            )
+            if target is None or (task.target_ids and target.target_id not in task.target_ids):
+                return False
+            boundary = self._canonical_url_subject(target.value)
+            return boundary is not None and boundary[:3] == normalized[:3]
+        boundary = self._canonical_url_subject(subject_ref)
+        return boundary is None or boundary[:3] == normalized[:3]
+
+    def _lineage_outcome_identity_is_current(
+        self, plan: OperationPlan, task: Task, outcome: ToolOutcome, *, fallback_target: str = "",
+    ) -> bool:
+        """Return whether a downstream outcome contradicts the task's identity.
+
+        Identity is inherited along a lineage chain from the subject-bound
+        matched producers, so an offline analysis or conversion needs no identity
+        of its own. When a downstream outcome does record identity -- a browser
+        dispatch or an authentication invocation context -- it must match the
+        current operation, task, bound credentials, and assigned targets.
+        """
+
+        auth_context = task.auth_context if isinstance(getattr(task, "auth_context", None), dict) else {}
+        bound_ids = (
+            [str(item) for item in auth_context.get("credential_ids", ())]
+            if auth_context.get("mode") == "authenticated" else []
+        )
+        if str(outcome.tool_name or "").startswith("browser_") and bound_ids:
+            payload = self._execution_input(outcome)
+            target = fallback_target or str(payload.get("url") or payload.get("target") or "")
+            if not self._browser_identity_is_current_for_all_bound(task, target or None, plan=plan):
+                return False
+        context = getattr(outcome, "invocation_context", None) or {}
+        entries = context.get("authentication") if isinstance(context, dict) else None
+        if not entries:
+            return True
+        if not isinstance(entries, list):
+            return False
+        operation_id = getattr(getattr(self, "runtime", None), "operation_id", None)
+        for entry in entries:
+            if not isinstance(entry, dict):
+                return False
+            if entry.get("operation_id") != operation_id or entry.get("task_uid") != task.task_uid:
+                return False
+            if str(entry.get("credential_id") or "") not in bound_ids:
+                return False
+            target = str(entry.get("target") or "").strip()
+            if target:
+                normalized = self._canonical_url_subject(target)
+                if normalized is not None:
+                    authorities = {value[:3] for value in self._assigned_url_subjects(plan, task)}
+                    if authorities and normalized[:3] not in authorities:
+                        return False
+        return True
+
     def _valid_inventory_output_refs_linked_to_execution(
         self,
         plan: OperationPlan,
+        task: Task,
         tool_outcomes: list[ToolOutcome],
         matched_outcomes: list[tuple[ToolOutcome, frozenset[str]]],
+        *,
+        subject_ref: str = "",
     ) -> list[str]:
-        """Return inventory outputs produced from the subject-bound execution evidence.
+        """Return inventory outputs at the end of a producer-lineage chain.
 
-        Recon producers commonly write a raw result and a separate converter writes
-        the inventory manifest. The converter is a valid task-local continuation
-        only when it references an artifact exposed by the matching execution.
+        The chain starts from artifacts exposed by the subject- and
+        identity-bound matched producers. Each subsequent hop must be a
+        successful task-local outcome carrying structured ``artifact_lineage``
+        whose ``input_ref`` is already trusted, whose recorded digests (when
+        present) match the current files, and whose subject and identity do not
+        contradict the assigned scope. Inventory conversions must additionally
+        pass inventory-schema validation. Outputs are never accepted on
+        output-only coincidence, on shared filenames or URLs, or by parsing
+        outcome text; intermediate artifacts need no schema check, only the
+        final inventory conversion does. Traversal is a worklist over a trusted
+        set whose keys only grow, retaining the minimum producer sequence per
+        reference so a later valid arrival can lower a first-arrival sequence
+        and trigger re-evaluation. Sequences only decrease over a finite
+        candidate set, so cyclic lineage links terminate.
         """
 
-        execution_refs = {
-            reference
-            for outcome, _capabilities in matched_outcomes
-            for reference in self._artifact_refs_from_tool_outcomes([outcome])
-            if self._execution_artifact_is_current_operation(reference)
-        }
-        if not execution_refs:
-            return []
-        valid = []
-        known = set(execution_refs)
-        first_execution_sequence = min(outcome.sequence for outcome, _caps in matched_outcomes)
-        remaining = [
-            outcome for outcome in tool_outcomes
-            if outcome.success and outcome.sequence >= first_execution_sequence
-        ]
-        # Follow controller-observed producer inputs to outputs. This supports
-        # browser capture -> asset fetch -> bundle analysis -> inventory conversion
-        # without asking the model to reconstruct the chain.
-        for _ in range(len(remaining) + 1):
-            changed = False
-            for outcome in remaining:
-                outcome_refs = set(self._artifact_refs_from_tool_outcomes([outcome]))
-                input_refs = set(getattr(outcome, "input_artifact_refs", ()))
-                if not input_refs:
-                    input_refs = set(extract_artifact_references(
-                        getattr(outcome, "input_summary", ""),
-                        getattr(outcome, "raw_output_summary", ""),
-                    ))
-                input_refs = {
-                    ref for ref in input_refs if self._execution_artifact_is_current_operation(ref)
-                }
-                if not (known.intersection(input_refs) or known.intersection(outcome_refs)):
+        trusted: dict[str, int] = {}
+        for outcome, _capabilities in sorted(matched_outcomes, key=lambda item: item[0].sequence):
+            if not outcome.success:
+                continue
+            lineage_by_output: dict[str, Any] = {}
+            for link in getattr(outcome, "artifact_lineage", ()) or ():
+                canonical = self._canonical_current_operation_reference(link.output_ref)
+                if canonical is not None and canonical not in lineage_by_output:
+                    lineage_by_output[canonical] = link
+            candidates = list(dict.fromkeys(
+                [reference for reference in lineage_by_output]
+                + [reference for reference in (getattr(outcome, "artifact_refs", ()) or ())
+                   if self._canonical_current_operation_reference(reference) not in lineage_by_output]
+            ))
+            for raw_reference in candidates:
+                reference = self._canonical_current_operation_reference(raw_reference)
+                if reference is None:
                     continue
-                for reference in outcome_refs:
-                    if not self._execution_artifact_is_current_operation(reference):
+                link = lineage_by_output.get(reference)
+                if link is not None and not (
+                    self._lineage_digest_matches(reference, link.output_digest)
+                    and self._lineage_subject_is_compatible(plan, task, subject_ref, link.subject)
+                ):
+                    continue
+                if not self._artifact_digest_is_valid(outcome, reference):
+                    continue
+                trusted[reference] = min(trusted.get(reference, outcome.sequence), outcome.sequence)
+        if not trusted:
+            return []
+        valid: list[str] = []
+        candidates = sorted(
+            (outcome for outcome in tool_outcomes if outcome.success), key=lambda item: item.sequence,
+        )
+        while True:
+            changed = False
+            for outcome in candidates:
+                for link in getattr(outcome, "artifact_lineage", ()) or ():
+                    input_reference = self._canonical_current_operation_reference(link.input_ref)
+                    if input_reference is None or input_reference not in trusted:
                         continue
-                    try:
-                        manifest, _digest = self._load_controller_inventory_manifest(plan, reference)
-                    except ValueError:
-                        manifest = None
-                    if manifest is not None and known.intersection(
-                        {*input_refs, *self._manifest_artifact_references(manifest)}
+                    if outcome.sequence < trusted[input_reference]:
+                        continue
+                    output_reference = self._canonical_current_operation_reference(link.output_ref)
+                    if output_reference is None:
+                        continue
+                    if not (
+                        self._lineage_digest_matches(input_reference, link.input_digest)
+                        and self._lineage_digest_matches(output_reference, link.output_digest)
+                        and self._artifact_digest_is_valid(outcome, output_reference)
                     ):
-                        if reference not in valid:
-                            valid.append(reference)
-                    if reference not in known:
-                        known.add(reference)
+                        continue
+                    if not self._lineage_subject_is_compatible(plan, task, subject_ref, link.subject):
+                        continue
+                    if not self._lineage_outcome_identity_is_current(
+                        plan, task, outcome, fallback_target=link.subject,
+                    ):
+                        continue
+                    if link.producer_role == INVENTORY_CONVERSION:
+                        try:
+                            self._load_controller_inventory_manifest(plan, output_reference)
+                        except (OSError, TypeError, ValueError):
+                            continue
+                        if output_reference not in valid:
+                            valid.append(output_reference)
+                            changed = True
+                    if output_reference not in trusted or outcome.sequence < trusted[output_reference]:
+                        trusted[output_reference] = min(
+                            trusted.get(output_reference, outcome.sequence), outcome.sequence,
+                        )
                         changed = True
             if not changed:
                 break
         return valid
-
-    @staticmethod
-    def _manifest_artifact_references(manifest: dict[str, Any]) -> set[str]:
-        """Return current-operation artifact references explicitly cited by a manifest."""
-
-        references = set()
-        candidates = extract_artifact_references(manifest, include_bare_paths=True)
-        candidates.extend(f"artifact:{path}" for path in extract_absolute_artifact_paths(json.dumps(manifest)))
-        for raw_reference in candidates:
-            try:
-                reference = canonical_artifact_reference(raw_reference.rstrip(".,;:!?"))
-            except (OSError, TypeError, ValueError):
-                continue
-            if MultiAgentWorkflowController._execution_artifact_is_current_operation(reference):
-                references.add(reference)
-        return references
 
     def _valid_required_output_artifact_refs(
         self,

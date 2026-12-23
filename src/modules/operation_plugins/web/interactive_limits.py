@@ -3,6 +3,7 @@
 import asyncio
 import copy
 import logging
+import sys
 import time
 from collections.abc import Callable
 
@@ -140,24 +141,20 @@ def bound_interactive_tools(
 
         def stream_for(tool, tool_name, is_remote):
             async def stream(tool_use, invocation_state, **kwargs):
-                deadline = None
-                expired_at = False
+                timed_out = False
                 try:
                     if budget.exhausted:
                         budget.remaining()
                     if before_browser is not None:
                         await before_browser()
+                    arguments = tool_use.get("input", {})
+                    charged_name = tool_name
                     if is_remote:
                         from modules.tools.mapping_material import _invoking
 
                         if not _invoking.get():
                             raise ValueError("interactive_runtime_tool_requires_invoke_authenticated_tool")
-                        async for event in tool.stream(tool_use, invocation_state, **kwargs):
-                            yield event
-                        return
-                    arguments = tool_use.get("input", {})
-                    charged_name = tool_name
-                    if tool_name == "invoke_authenticated_tool":
+                    elif tool_name == "invoke_authenticated_tool":
                         from modules.tools.mapping_material import _resolve
 
                         if "/url" not in arguments.get("bindings", {}).values():
@@ -165,41 +162,52 @@ def bound_interactive_tools(
                         entry = _resolve(arguments["material_ref"])
                         arguments = {"url": entry.values["url"]}
                         charged_name = "browser_goto_url"
-                    if navigation_state is not None and tool_name.startswith("browser_"):
+                    elif not is_remote and navigation_state is not None and tool_name.startswith("browser_"):
                         budget.observe_navigation(await navigation_state())
                     remaining = budget.admit(charged_name, arguments)
                     budget.begin_wait()
+                    terminal_event = None
+                    iterator = None
                     try:
-                        terminal_event = None
                         iterator = tool.stream(tool_use, invocation_state, **kwargs)
                         expires = asyncio.get_running_loop().time() + remaining
-                        try:
-                            while True:
-                                if asyncio.get_running_loop().time() >= expires:
-                                    expired_at = True
-                                    raise TimeoutError("interactive stream deadline expired")
-                                deadline = asyncio.timeout_at(expires)
-                                try:
-                                    async with deadline:
-                                        event = await anext(iterator)
-                                except StopAsyncIteration:
-                                    break
-                                if isinstance(event, dict) and "tool_result" in event:
-                                    terminal_event = event
-                                    break
-                                yield event
-                            if navigation_state is not None and tool_name.startswith("browser_"):
-                                budget.observe_navigation(await navigation_state())
-                        finally:
-                            await iterator.aclose()
+                        while True:
+                            if asyncio.get_running_loop().time() >= expires:
+                                timed_out = True
+                                raise TimeoutError("interactive stream deadline expired")
+                            try:
+                                async with asyncio.timeout_at(expires) as timeout:
+                                    event = await anext(iterator)
+                            except StopAsyncIteration:
+                                break
+                            except TimeoutError:
+                                timed_out = timeout.expired()
+                                raise
+                            if isinstance(event, dict) and "tool_result" in event:
+                                terminal_event = event
+                                break
+                            yield event
                     finally:
+                        propagating = sys.exc_info()[1] is not None
+                        cleanup_error = None
+                        if iterator is not None:
+                            try:
+                                await iterator.aclose()
+                            except BaseException as error:
+                                cleanup_error = error
+                        if not is_remote and navigation_state is not None and tool_name.startswith("browser_"):
+                            try:
+                                budget.observe_navigation(await navigation_state())
+                            except BaseException as error:
+                                if cleanup_error is None and not propagating:
+                                    cleanup_error = error
                         budget.end_wait()
+                        if cleanup_error is not None and not propagating:
+                            raise cleanup_error
                     if terminal_event is not None:
                         yield terminal_event
                 except (ValueError, TimeoutError) as error:
-                    timed_out = isinstance(error, TimeoutError) and (
-                        expired_at or (deadline is not None and deadline.expired())
-                    )
+                    timed_out = timed_out and isinstance(error, TimeoutError)
                     message = redact_text(error) or "interactive_tool_timeout"
                     if timed_out or message == "interactive_discovery_duration_exhausted":
                         budget.exhausted = True

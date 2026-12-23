@@ -13,6 +13,13 @@ Review the frozen task and declared identities only. Evidence of tool execution 
 establishes availability, not semantic support. Controller captures awaiting acceptance require review,
 not automatic new target execution. Resource errors alone do not establish expired authentication.
 
+## Interactive denial observations
+
+Verified-identity denial completion is stated once, for every role, by the controller-owned
+interactive-denial guidance appended to assembled evaluator prompts: a structured
+`attributes.interactive_denial` marker, re-verified by Python, is required; prose alone never
+completes an interactive-discovery task, and denial never establishes authorization correctness.
+
 ## Runtime comparison review
 
 For authorization verification comparisons, require the assigned request usage, concrete suitable inputs, and each required
@@ -55,9 +62,11 @@ acquisition and source authority do not establish successful application behavio
 SPA navigation subjects remain valid inventory. Explicit navigation tasks may GET those routes and
 record accessibility; they do not require an application request_usage or demonstrate authorization.
 For repair, identify the unmet frozen criterion and the concrete missing fact. Use controller requirement
-IDs only for missing execution receipts; place semantic concerns in evidence_gaps. Reuse matched captures
-and persist missing output without repeating target execution. Missing request contracts require scoped
-source mapping or an explicit gap, not invented requests. Missing identities remain coverage gaps.
+IDs only for controller-reported execution gaps, distinguished by their distinct `reason`
+(`missing_output`, `unresolved_lineage`, `missing_execution`, or `missing_identity`); place semantic
+concerns in evidence_gaps. Reuse matched captures and persist missing output without repeating target
+execution. Missing request contracts require scoped source mapping or an explicit gap, not invented
+requests. Missing identities remain coverage gaps.
 
 Inspect related call sites and their shared wrapper together when relevant unresolved client calls
 leave the assigned mapping objective unsupported. Caller candidates are unverified declarations, not

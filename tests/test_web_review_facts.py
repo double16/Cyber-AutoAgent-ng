@@ -25,7 +25,8 @@ def test_repair_requires_changed_exact_digest_from_current_validation(scenario):
     outcome = SimpleNamespace(success=scenario != "failed",
         tool_name="read_artifact" if scenario == "unrelated_tool" else "recon_output_to_inventory_manifest",
         artifact_digest=None, raw_output_summary="",
-        output_summary="narration" if scenario == "malformed" else json.dumps(result))
+        output_summary="narration" if scenario == "malformed" else json.dumps(result),
+        structured_output=None if scenario == "malformed" else result)
 
     def load(reference):
         if scenario == "unreadable" and reference == "artifact:validated":
@@ -78,7 +79,8 @@ def test_review_facts_use_saved_records_and_frozen_scope(procedure):
         basis=SimpleNamespace(procedure=procedure), criteria=[SimpleNamespace(id="criterion-1")]),
         recovery_context={"authentication_requirement": {"comparison": "none", "roles": []}})
     outcome = SimpleNamespace(success=True, tool_name="api_manifest_inventory", raw_output_summary="", artifact_refs=(),
-                              output_summary=json.dumps({"artifact_ref": "artifact:inventory"}))
+                              output_summary=json.dumps({"artifact_ref": "artifact:inventory"}),
+                              structured_output={"artifact_ref": "artifact:inventory"})
     facts = review_facts(task, [outcome], lambda ref: (manifest(), "digest"))
     assert '"criterion_ids": ["criterion-1"]' in facts
     assert "contracts=1, request_usages=1, failed_candidates=1" in facts
@@ -93,7 +95,9 @@ def test_review_facts_do_not_promote_unavailable_or_unstructured_output(kind):
     outcome = SimpleNamespace(success=kind != "failed", tool_name="other" if kind == "other"
                               else "api_manifest_inventory", raw_output_summary="", artifact_refs=(),
                               output_summary="narration" if kind == "malformed"
-                              else json.dumps({"artifact_ref": "artifact:inventory"}))
+                              else json.dumps({"artifact_ref": "artifact:inventory"}),
+                              structured_output=None if kind == "malformed"
+                              else {"artifact_ref": "artifact:inventory"})
 
     def unavailable(ref):
         raise OSError("missing")
@@ -120,11 +124,44 @@ def test_journal_artifact_refs_survive_truncated_output_and_deduplicate():
     assert facts.count("API acquisition") == 1
 
 
+def test_review_facts_use_structured_result_when_summary_is_truncated():
+    from modules.handlers.tool_recovery import ToolOutcomeJournal
+
+    task = SimpleNamespace(acceptance=SimpleNamespace(basis=SimpleNamespace(procedure=None), criteria=[]),
+                           recovery_context={})
+    result = {"artifact_ref": "artifact:inventory", "detail": "x" * 600}
+    outcome = ToolOutcomeJournal().append(
+        tool_use_id="fetch", tool_name="api_manifest_inventory", success=True, correctable=False,
+        tool_input={}, output=json.dumps(result), raw_output=json.dumps(result))
+    assert len(outcome.output_summary) <= 500 and outcome.output_summary.endswith("...")
+    assert outcome.structured_output == result
+    facts = review_facts(task, [outcome], lambda _: (manifest(), "digest"))
+    assert "contracts=1, request_usages=1, failed_candidates=1" in facts
+
+
+def test_repair_fallback_uses_structured_result_when_summary_is_truncated():
+    from modules.handlers.tool_recovery import ToolOutcome
+    from modules.operation_plugins.web.review_facts import validate_repair_publication
+
+    task = SimpleNamespace(recovery_context={"inventory_resolution": True,
+        "inventory_assignment": [{"item_id": "subject", "target_id": "target-1"}]})
+    result = {"artifact_ref": "artifact:validated", "sha256": "new", "detail": "x" * 600}
+    full = json.dumps(result)
+    outcome = ToolOutcome(sequence=1, tool_use_id="validation",
+        tool_name="recon_output_to_inventory_manifest", success=True, correctable=False,
+        input_summary="", output_summary=full[:497] + "...", raw_output_summary=full[:497] + "...",
+        structured_output=result)
+    document = {"items": [], "unassessed_gaps": [
+        {"item_id": "subject", "target_id": "target-1", "reason": "Source binding unavailable"}]}
+    validate_repair_publication(task, ["artifact:accepted-copy"], [outcome], {"old"},
+                                lambda _: (document, "new"))
+
+
 def test_unrelated_manifests_do_not_become_api_acquisition():
     task = SimpleNamespace(acceptance=SimpleNamespace(basis=SimpleNamespace(procedure=None), criteria=[]),
                            recovery_context={})
     outcome = SimpleNamespace(success=True, tool_name="api_manifest_inventory", artifact_refs=("artifact:other",),
-                              raw_output_summary="", output_summary="")
+                              raw_output_summary="", output_summary="", structured_output=None)
     assert "API acquisition" not in review_facts(task, [outcome], lambda _: ({"items": []}, "digest"))
 
 

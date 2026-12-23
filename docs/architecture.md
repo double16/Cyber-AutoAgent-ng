@@ -1130,8 +1130,15 @@ acceptance records or establish a semantic failure. Input-budget events expose e
 
 Evaluator `repair.execution_receipt_gaps` names frozen execution requirement IDs and is separate from
 semantic `repair.evidence_gaps`. Unknown IDs are invalid. Python reconciles stale receipt objections
-only when those receipts are satisfied and no semantic gaps remain. Tool execution establishes
-availability, not that a comparison exercised its intended operation. Web comparison policy requires
+only when those receipts are satisfied and no semantic gaps remain. Execution receipts, producer
+lineage (structured `artifact_lineage` recorded on task-local tool outcomes, re-validated for subject,
+identity, schema, and digests), and acceptance reconciliation are controller-owned: no receipt tool is
+exposed to agents, and assembled prompts carry one canonical statement of these rules instead of
+asking agents to reconstruct lineage or infer browser identity from HTTP authentication. Evaluators
+route on the controller diagnostic's distinct `reason`: `missing_output` and `unresolved_lineage` are
+publication-only, `missing_execution` requires only the frozen method and subject, `missing_identity`
+requires only the named missing identities, and `contract_inconsistent`/`source_error` are blocked.
+Tool execution establishes availability, not that a comparison exercised its intended operation. Web comparison policy requires
 the inventory-defined method and required inputs; matching generic errors are inconclusive unless
 there is supporting evidence of legitimate denial or resource concealment. The evaluator retains
 semantic judgment, and permitted corrective execution remains within the frozen task scope.

@@ -6,6 +6,7 @@ import contextvars
 import csv
 import datetime
 import functools
+import inspect
 import json
 import logging
 import os
@@ -122,8 +123,87 @@ def set_browser_interaction_receipts(receipts: list[dict[str, Any]]) -> None:
     _LAST_INTERACTION_RECEIPTS = [dict(receipt) for receipt in receipts]
 
 
+# Narrow, case-insensitive phrases that unambiguously indicate a rejected
+# credential. Only the canonical phrase is ever retained; response bodies,
+# headers, and secret values are never stored in receipts.
+_LOGIN_ERROR_MARKERS = (
+    "user not found",
+    "no such user",
+    "account not found",
+    "invalid credentials",
+    "invalid password",
+)
+_LOGIN_ERROR_MARKER_SCAN_LIMIT = 8192
+
+
+def _login_error_marker_from_text(text: Any) -> str:
+    """Return the canonical allowlisted error marker in bounded text, or empty."""
+
+    if not isinstance(text, str):
+        return ""
+    lowered = text[:_LOGIN_ERROR_MARKER_SCAN_LIMIT].lower()
+    for marker in _LOGIN_ERROR_MARKERS:
+        if marker in lowered:
+            return marker
+    return ""
+
+
+async def _response_error_marker(response: Any) -> str:
+    """Extract a secret-free login error marker from a 4xx/5xx response body.
+
+    Playwright response bodies are fetched whole, so scanning is bounded by
+    truncating before matching, and only an allowlisted phrase is returned.
+    Text/JSON content types are scanned; other declared types and unreadable
+    bodies degrade to no marker, preserving status-only receipt behaviour.
+    """
+
+    try:
+        status = getattr(response, "status", None)
+    except Exception:
+        return ""
+    if isinstance(status, bool) or not isinstance(status, int) or not 400 <= status <= 599:
+        return ""
+    try:
+        headers = getattr(response, "headers", None)
+        if inspect.isawaitable(headers):
+            headers = await headers
+    except Exception:
+        headers = None
+    if isinstance(headers, Mapping):
+        for name, value in headers.items():
+            if str(name).lower() != "content-type" or not isinstance(value, str) or not value.strip():
+                continue
+            content_type = value.split(";", 1)[0].strip().lower()
+            if not (
+                content_type.startswith("text/")
+                or content_type == "application/json"
+                or content_type.endswith("+json")
+            ):
+                return ""
+            break
+    try:
+        body = getattr(response, "text", None)
+    except Exception:
+        return ""
+    if isinstance(body, str):
+        return _login_error_marker_from_text(body)
+    if not callable(body):
+        return ""
+    try:
+        text = body()
+        if inspect.isawaitable(text):
+            text = await text
+    except Exception:
+        return ""
+    return _login_error_marker_from_text(text)
+
+
 async def _interaction_response_receipts(requests: Sequence[Request]) -> list[dict[str, Any]]:
-    """Collect same-action response metadata without retaining headers or bodies."""
+    """Collect same-action response metadata without retaining headers or bodies.
+
+    Error responses may contribute only a bounded, allowlisted ``error_marker``
+    derived from the body; callers that know a login URL gate on it there.
+    """
 
     requests = tuple(requests)
     receipts: list[dict[str, Any]] = []
@@ -134,13 +214,84 @@ async def _interaction_response_receipts(requests: Sequence[Request]) -> list[di
                 if response is None:
                     continue
                 parsed = urlsplit(request.url)
-                receipts.append(
-                    {
-                        "method": request.method,
-                        "url": urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", "")),
-                        "status": response.status,
-                    }
-                )
+                receipt: dict[str, Any] = {
+                    "method": request.method,
+                    "url": urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", "")),
+                    "status": response.status,
+                }
+                marker = await _response_error_marker(response)
+                if marker:
+                    receipt["error_marker"] = marker
+                receipts.append(receipt)
+    return receipts
+
+
+_RENDERED_LOGIN_PAGE_SCRIPT = """
+limit => {
+    const body = document.body;
+    const text = body ? (body.innerText || "") : "";
+    const loginFormPresent = Array.from(
+        document.querySelectorAll('form input[type="password"]')
+    ).some(element => {
+        const rect = element.getBoundingClientRect();
+        const style = getComputedStyle(element);
+        return rect.width > 0 && rect.height > 0
+            && style.visibility !== "hidden" && style.display !== "none";
+    });
+    return { text: text.slice(0, limit), login_form_present: loginFormPresent };
+}
+"""
+
+
+async def _rendered_login_page_state(page: Any) -> dict[str, Any]:
+    """Return secret-free post-action rendered-page state for a possible 200 rejection.
+
+    Only the normalized final URL, whether a visible login form (a form with a
+    password input) is present, and an allowlisted canonical marker derived
+    from visible page text are retained. Page HTML, field values, and secrets
+    are never returned; any probe failure degrades to no annotation.
+    """
+
+    try:
+        raw_url = getattr(page, "url", "")
+        parsed = urlsplit(str(raw_url)) if isinstance(raw_url, str) and raw_url else None
+        final_url = (
+            urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", ""))
+            if parsed is not None else ""
+        )
+        result = await page.evaluate(_RENDERED_LOGIN_PAGE_SCRIPT, _LOGIN_ERROR_MARKER_SCAN_LIMIT)
+    except Exception:
+        return {}
+    if not isinstance(result, dict):
+        return {}
+    state: dict[str, Any] = {
+        "final_url": final_url,
+        "login_form_present": result.get("login_form_present") is True,
+    }
+    marker = _login_error_marker_from_text(result.get("text"))
+    if marker:
+        state["rendered_error_marker"] = marker
+    return state
+
+
+async def _annotate_receipts_with_rendered_page(
+    receipts: list[dict[str, Any]], page: Any,
+) -> list[dict[str, Any]]:
+    """Attach rendered-page state to receipts only when a 200 response occurred.
+
+    Scanning 200 bodies indiscriminately would load whole response bodies;
+    the rendered DOM (visible text only) is the cleaner source for the
+    re-rendered-login-form case. Non-200 receipt batches keep status/marker
+    behaviour unchanged, and probe failures leave receipts untouched.
+    """
+
+    if not any(isinstance(receipt.get("status"), int) and not isinstance(receipt.get("status"), bool)
+               and receipt["status"] == 200 for receipt in receipts):
+        return receipts
+    state = await _rendered_login_page_state(page)
+    if state:
+        for receipt in receipts:
+            receipt.update(state)
     return receipts
 
 
@@ -2268,6 +2419,7 @@ async def browser_perform_action(
                 )
                 summary = await interaction_context.summarize()
                 receipts = await _interaction_response_receipts(interaction_context.requests)
+                receipts = await _annotate_receipts_with_rendered_page(receipts, browser.page)
                 har_match = re.search(r"\[Full HAR saved to ([^\]]+)\]", summary)
                 if har_match:
                     for receipt in receipts:

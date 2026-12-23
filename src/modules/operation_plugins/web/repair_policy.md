@@ -52,6 +52,16 @@ Resolved inputs establish neither request execution, successful operation nor au
 Prefer a retained valid normalized API contract over a malformed raw acquisition. Preserve the raw
 artifact as historical evidence; do not repeatedly parse it or rewrite it to make validation pass.
 
+## Publication-only repair
+
+When execution already matched and only `missing_output` or `unresolved_lineage` is reported,
+publication-only repair receives only the missing requirement, relevant retained artifact references,
+and permitted publication actions. `missing_execution` and `missing_identity` are not publication-only:
+they require the frozen execution or the named missing identities respectively. The controller owns
+the full provenance graph and re-validates producer chains; do not reconstruct lineage, invent
+producer links, repeat navigation or execution, or modify historical evidence. If retained references
+do not establish the required output or chain, leave acceptance incomplete with an evidence-backed gap.
+
 ## Repair submission only
 
 During publication repair, use submit_publication_repair with corrected items, unassessed_gaps

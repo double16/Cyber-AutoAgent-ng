@@ -102,12 +102,11 @@ def review_facts(task, outcomes: list, load_manifest, acceptance_results=()) -> 
         if not outcome.success or outcome.tool_name != "api_manifest_inventory":
             continue
         references = list(outcome.artifact_refs)
-        # Lightweight direct callers may not have a journal; never parse truncated narration.
-        try:
-            result = json.loads(outcome.raw_output_summary or outcome.output_summary)
+        # Lightweight direct callers may not have a journal; use the full
+        # structured result retained at construction, never a bounded summary.
+        result = getattr(outcome, "structured_output", None)
+        if isinstance(result, dict) and isinstance(result.get("artifact_ref"), str) and result["artifact_ref"]:
             references.append(result["artifact_ref"])
-        except (ValueError, TypeError, KeyError):
-            pass
         for reference in dict.fromkeys(references):
             if reference in seen:
                 continue
@@ -165,10 +164,13 @@ def validate_repair_publication(
         if artifact_digest is not None:
             reference, validated_digest = artifact_digest
         else:
-            try:
-                payload = json.loads(outcome.raw_output_summary or outcome.output_summary)
-                reference, validated_digest = payload["artifact_ref"], payload["sha256"]
-            except (ValueError, TypeError, KeyError):
+            # Fall back only to the full structured result retained at
+            # construction, never a bounded summary.
+            payload = getattr(outcome, "structured_output", None)
+            if not isinstance(payload, dict):
+                continue
+            reference, validated_digest = payload.get("artifact_ref"), payload.get("sha256")
+            if not isinstance(reference, str) or not isinstance(validated_digest, str):
                 continue
         try:
             _, digest = load_manifest(reference)

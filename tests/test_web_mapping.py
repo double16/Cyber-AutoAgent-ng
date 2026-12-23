@@ -5,7 +5,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from modules.operation_plugins.web.mapping import assess_mapping, classify_mapping_response
+from modules.operation_plugins.web.mapping import (
+    assess_mapping,
+    classify_mapping_response,
+    interactive_denial_observation,
+    interactive_denial_observations,
+)
 from modules.tools.http_request_usages import request_usage
 
 
@@ -172,3 +177,125 @@ async def test_http_request_capture_completes_mapping(mapping_case, monkeypatch,
     assert result.observations[0].status == status
     assert result.observations[0].evidence_ref == reference
     assert result.authorization == "unassessed"
+
+
+def _denial_manifest(**claim):
+    base = {"status": 403, "identity": "A", "accessible_controls_remaining": False,
+            "evidence_ref": "artifact:artifacts/denial.json"}
+    base.update(claim)
+    return {"items": [{"id": "surface", "kind": "endpoint", "value": "https://target.test/account",
+                       "attributes": {"interactive_denial": base}}]}
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_interactive_denial_observation_accepts_explicit_denial(status):
+    claim = interactive_denial_observation(
+        _denial_manifest(status=status), assigned_url="https://target.test/account",
+        bound_credential_ids=["A"],
+    )
+    assert claim == {"item_id": "surface", "valid": True, "reason": "", "status": status,
+                     "identity": "A", "accessible_controls_remaining": False,
+                     "evidence_ref": "artifact:artifacts/denial.json"}
+
+
+def test_interactive_denial_observation_matches_request_usage_url():
+    manifest = {"items": [{"id": "surface", "kind": "endpoint", "value": "https://target.test/other",
+                           "attributes": {"request_usage": {"method": "GET", "url": "https://target.test/account"},
+                                          "interactive_denial": {"status": 401, "identity": "A",
+                                                                 "accessible_controls_remaining": False,
+                                                                 "evidence_ref": "artifact:artifacts/denial.json"}}}]}
+    claim = interactive_denial_observation(manifest, assigned_url="https://target.test/account",
+                                           bound_credential_ids=["A"])
+    assert claim is not None and claim["valid"]
+
+
+@pytest.mark.parametrize("claim,reason", [
+    ({"status": 200}, "401 or 403"),
+    ({"status": 429}, "401 or 403"),
+    ({"status": 500}, "401 or 403"),
+    ({"status": True}, "401 or 403"),
+    ({"status": "403"}, "401 or 403"),
+    ({"identity": "other"}, "not a bound credential"),
+    ({"accessible_controls_remaining": "false"}, "must be a boolean"),
+    ({"accessible_controls_remaining": None}, "must be a boolean"),
+    ({"evidence_ref": "prose denial"}, "artifact reference"),
+])
+def test_interactive_denial_observation_rejects_invalid_claims(claim, reason):
+    result = interactive_denial_observation(_denial_manifest(**claim),
+                                            assigned_url="https://target.test/account",
+                                            bound_credential_ids=["A"])
+    assert result is not None and not result["valid"] and reason in result["reason"]
+
+
+def test_interactive_denial_observation_retains_remaining_controls_flag():
+    result = interactive_denial_observation(_denial_manifest(accessible_controls_remaining=True),
+                                            assigned_url="https://target.test/account",
+                                            bound_credential_ids=["A"])
+    assert result is not None and result["valid"] and result["accessible_controls_remaining"] is True
+
+
+def test_interactive_denial_observation_skips_malformed_manifest_entries():
+    assert interactive_denial_observation(None, assigned_url="https://target.test/account",
+                                          bound_credential_ids=["A"]) is None
+    assert interactive_denial_observation({"items": ["not-a-dict", {"id": "x"}]},
+                                          assigned_url="https://target.test/account",
+                                          bound_credential_ids=["A"]) is None
+
+
+def test_interactive_denial_observation_requires_assigned_surface_and_claim():
+    manifest = _denial_manifest()
+    assert interactive_denial_observation(manifest, assigned_url="https://target.test/other",
+                                          bound_credential_ids=["A"]) is None
+    assert interactive_denial_observation(manifest, assigned_url="https://target.test/account",
+                                          bound_credential_ids=[]) is not None
+    assert not interactive_denial_observation(manifest, assigned_url="https://target.test/account",
+                                              bound_credential_ids=[])["valid"]
+    manifest["items"][0]["attributes"]["interactive_denial"] = "denied"
+    assert not interactive_denial_observation(manifest, assigned_url="https://target.test/account",
+                                              bound_credential_ids=["A"])["valid"]
+    assert interactive_denial_observation({"items": []}, assigned_url="https://target.test/account",
+                                          bound_credential_ids=["A"]) is None
+
+
+def _denial_claim_manifest(*claims):
+    items = []
+    for index, claim in enumerate(claims):
+        base = {"status": 403, "identity": "A", "accessible_controls_remaining": False,
+                "evidence_ref": "artifact:artifacts/denial.json"}
+        base.update(claim)
+        items.append({"id": f"surface-{index}", "kind": "endpoint", "value": "https://target.test/account",
+                      "attributes": {"interactive_denial": base}})
+    return {"items": items}
+
+
+def test_interactive_denial_observations_evaluates_every_claim_in_manifest():
+    claims = interactive_denial_observations(
+        _denial_claim_manifest({}, {"accessible_controls_remaining": True}),
+        assigned_url="https://target.test/account", bound_credential_ids=["A"],
+    )
+    assert [claim["valid"] for claim in claims] == [True, True]
+    assert claims[0]["accessible_controls_remaining"] is False
+    assert claims[1]["accessible_controls_remaining"] is True
+    # The singular helper still returns the first claim for single-claim callers.
+    assert interactive_denial_observation(
+        _denial_claim_manifest({}, {"accessible_controls_remaining": True}),
+        assigned_url="https://target.test/account", bound_credential_ids=["A"],
+    )["item_id"] == "surface-0"
+
+
+def test_interactive_denial_observations_reports_invalid_then_valid_claims():
+    claims = interactive_denial_observations(
+        _denial_claim_manifest({"status": 200}, {}),
+        assigned_url="https://target.test/account", bound_credential_ids=["A"],
+    )
+    assert [claim["valid"] for claim in claims] == [False, True]
+    assert "401 or 403" in claims[0]["reason"]
+
+
+def test_interactive_denial_observations_allows_two_valid_claims():
+    claims = interactive_denial_observations(
+        _denial_claim_manifest({}, {"status": 401}),
+        assigned_url="https://target.test/account", bound_credential_ids=["A"],
+    )
+    assert len(claims) == 2
+    assert all(claim["valid"] and not claim["accessible_controls_remaining"] for claim in claims)

@@ -169,7 +169,12 @@ def interactive_mapping_tasks(source: Task, extraction: dict, reference: str, ex
                 "Do not submit forms, execute write operations or perform authorization comparisons. "
                 "Publish discovered request usages and provenance in an inventory manifest. "
                 "Distinguish discovered routes from executed requests. Missing browser authentication "
-                "or unexercised assigned coverage remains incomplete, with explicit evidence-backed gaps."
+                "or unexercised assigned coverage remains incomplete, with explicit evidence-backed gaps. "
+                "If the verified identity receives an explicit denial (401 or 403) and no accessible controls "
+                "remain, publish the denial on an inventory item for this URL as structured "
+                "attributes.interactive_denial with status, the bound credential identity, "
+                "accessible_controls_remaining=false, and a captured-denial evidence_ref, and record acceptance "
+                "as a satisfied observation. Prose alone does not complete the surface."
             ), phase=source.phase, status="pending", target_scope=source.target_scope,
             target_ids=list(source.target_ids), auth_context=dict(source.auth_context), evidence=[reference],
             acceptance=AcceptanceContract(
@@ -190,7 +195,12 @@ def interactive_mapping_tasks(source: Task, extraction: dict, reference: str, ex
                         "does not satisfy interactive coverage. If the verified identity receives an explicit "
                         "denial and no accessible controls remain on the assigned surface, record the denial as "
                         "an assessed mapping observation; it does not prove authorization correctness. Missing "
-                        "identity or unexercised assigned controls remains incomplete coverage."
+                        "identity or unexercised assigned controls remains incomplete coverage. Publish such a "
+                        "denial as structured attributes.interactive_denial on an inventory item for this URL "
+                        "(status 401 or 403, bound credential identity, accessible_controls_remaining=false, "
+                        "captured-denial evidence_ref cited in acceptance) and accept it as a satisfied "
+                        "observation; Python re-verifies identity, execution and exhaustion, and prose alone "
+                        "does not complete the surface."
                     ), evidence_requirements=(EvidenceRequirement(kind="durable_evidence"),
                                               EvidenceRequirement(kind="inventory_manifest")),
                     execution_requirements=(ExecutionRequirement(
