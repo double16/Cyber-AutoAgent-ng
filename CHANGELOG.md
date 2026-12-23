@@ -54,6 +54,8 @@
   for a hypothesis deliverable. Preserve historical acceptance contracts when repairing missing output.
 - Reuse terminal authentication discovery gaps until relevant inputs change or the prerequisite is explicitly reset;
   invalidate approvals when their observation artifacts change or become unavailable.
+- Reduce Python test-suite wall-clock time by mocking external recon tools, making browser delays injectable, and running
+  CI tests in parallel with pytest-xdist.
 
 ## v0.10.0
 

@@ -12,6 +12,21 @@
 - Test both positive and negative scenarios.
 - Keep tests in files based on component or functionality. Use existing test files if applicable.
 
+### Python test performance
+- Mock external binaries and network in unit tests: stub `subprocess.run`/`shutil.which` (and HTTP clients) with function-scoped
+  fakes, and gate any test needing a real tool or live host behind the `external`/`network` markers. Do not spawn real recon
+  tools (e.g. subfinder, httpx) from unit tests.
+- Make delays, poll intervals, and timeouts injectable parameters with production defaults preserved; pass 0/small values in
+  tests. Do not hard-code `asyncio.sleep`/`time.sleep` waits in production paths exercised by unit tests. Keep at most one
+  real-timeout integration test per mechanism.
+- Audit xdist safety before marking tests serial: prefer fixing leaks (`monkeypatch.chdir` over raw `os.chdir`, `tmp_path`
+  isolation, function-scoped fakes) over marking. Use `serial`/`xdist_group` only for specific shared state — global
+  singletons, file locks, fixed ports, or other shared mutable state. Parallel entry points use
+  `-n auto --dist loadfile -p no:cacheprovider`; plain `uv run pytest` stays serial.
+- Keep `pytest.ini` as the only pytest config source, with strictness as `strict_markers = true` / `strict_config = true`
+  booleans, not `--strict-*` addopts flags. Before optimizing fixtures, measure with `--durations`; do not change autouse
+  fixtures without evidence they cost time.
+
 ## Explicit prohibitions what agents must NOT do
 - Do not bump major versions of core dependencies without a dedicated PR and discussion.
 - Do not rename files without a valid technical reason.
