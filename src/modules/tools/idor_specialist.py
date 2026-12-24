@@ -441,7 +441,7 @@ def _perform_login(
             "timeout": timeout,
             "verify": False,
             "allow_redirects": True,
-            "proxies": resolve_request_proxies(),
+            "proxies": resolve_request_proxies(url=login_url),
         }
 
         if auth_type == "oauth" or auth_type == "jwt":
@@ -905,7 +905,7 @@ def _send_request(
             "timeout": request_config.timeout,
             "allow_redirects": True,
             "verify": False,
-            "proxies": resolve_request_proxies(),
+            "proxies": resolve_request_proxies(url=url),
         }
 
         # Request Type logic from IDORChecker.py

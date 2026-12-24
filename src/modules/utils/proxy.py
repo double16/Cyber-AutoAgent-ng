@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import http.client
+import ipaddress
 import logging
 import os
 import re
@@ -642,8 +643,69 @@ def install_ca_certificate_to_store(
     return True
 
 
+def _split_no_proxy_entry(entry: str) -> tuple[str, int | None]:
+    """Split a NO_PROXY entry into a lowercased host and an optional port."""
+    if entry.startswith("["):
+        closing = entry.find("]")
+        if closing != -1:
+            rest = entry[closing + 1 :]
+            if rest.startswith(":") and rest[1:].isdigit():
+                return entry[1:closing].lower(), int(rest[1:])
+            return entry[1:closing].lower(), None
+        return entry.lower(), None
+    if entry.count(":") == 1:
+        host, port = entry.rsplit(":", 1)
+        if port.isdigit():
+            return host.lower(), int(port)
+    return entry.lower(), None
+
+
+def _no_proxy_bypasses(url: str, env: dict[str, str]) -> bool:
+    """Return True when ``url``'s host is listed in NO_PROXY/no_proxy.
+
+    Matching follows ``requests`` semantics: exact host or ``host:port``, or a
+    leading-dot / bare suffix match for hostnames, plus exact-IP and CIDR
+    matches for IP literals. ``*`` bypasses every host.
+    """
+    parsed = urllib.parse.urlsplit(url)
+    hostname = parsed.hostname
+    if not hostname:
+        return True
+    try:
+        url_port = parsed.port
+    except ValueError:
+        url_port = None
+    no_proxy = env.get("no_proxy") or env.get("NO_PROXY") or ""
+    entries = [entry.strip() for entry in no_proxy.replace(" ", "").split(",") if entry.strip()]
+    if not entries:
+        return False
+    if "*" in entries:
+        return True
+    try:
+        host_address = ipaddress.ip_address(hostname)
+    except ValueError:
+        host_address = None
+    for entry in entries:
+        if "/" in entry:
+            try:
+                network = ipaddress.ip_network(entry, strict=False)
+            except ValueError:
+                continue
+            if host_address is not None and host_address in network:
+                return True
+            continue
+        host, port = _split_no_proxy_entry(entry)
+        if port is not None and port != url_port:
+            continue
+        bare_host = host.lstrip(".")
+        if hostname == bare_host or hostname.endswith("." + bare_host):
+            return True
+    return False
+
+
 def resolve_request_proxies(
     environ: dict[str, str] | None = None,
+    url: str | None = None,
 ) -> dict[str, str] | None:
     """
     Resolve proxy configuration for requests sessions / calls.
@@ -651,11 +713,19 @@ def resolve_request_proxies(
     Inspects HTTP_PROXY, HTTPS_PROXY (and lowercase variants http_proxy, https_proxy,
     ALL_PROXY, all_proxy) from the environment (defaulting to os.environ).
 
+    When ``url`` is given, NO_PROXY/no_proxy entries are honored: a URL whose
+    host bypasses the proxy returns None instead of a proxy dict. Callers that
+    pass proxies explicitly to ``requests`` must use this, otherwise an
+    explicit ``proxies=`` argument overrides ``requests``' own NO_PROXY
+    handling and loopback hosts would be sent through the proxy.
+
     Returns:
         A dict with 'http' and/or 'https' keys mapping to proxy URLs, or None if
-        no proxy is configured.
+        no proxy is configured or the URL bypasses the proxy.
     """
     env = os.environ if environ is None else environ
+    if url and _no_proxy_bypasses(url, env):
+        return None
 
     http_val = (env.get("http_proxy") or env.get("HTTP_PROXY") or "").strip()
     https_val = (env.get("https_proxy") or env.get("HTTPS_PROXY") or "").strip()

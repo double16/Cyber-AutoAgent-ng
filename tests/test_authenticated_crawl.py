@@ -28,7 +28,7 @@ def test_private_headers_scope_and_output(monkeypatch, tmp_path):
         return SimpleNamespace(stdout='{"request":{"endpoint":"https://site.test/profile"}}')
 
     monkeypatch.setattr(crawler.subprocess, "run", run)
-    monkeypatch.setattr(crawler, "resolve_request_proxies", lambda: {"https": "http://proxy.test"})
+    monkeypatch.setattr(crawler, "resolve_request_proxies", lambda *args, **kwargs: {"https": "http://proxy.test"})
     output = tmp_path / "crawl.jsonl"
     result = crawler.crawl({"url": "https://site.test", "headers": {"Cookie": "session=test-secret"}},
                            "https://site.test", {"output_file": str(output)})
@@ -51,7 +51,7 @@ def test_crawl_journals_actual_execution(monkeypatch, tmp_path):
     from modules.handlers.tool_recovery import ToolOutcomeJournal
 
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(crawler, "resolve_request_proxies", dict)
+    monkeypatch.setattr(crawler, "resolve_request_proxies", lambda *args, **kwargs: {})
     monkeypatch.setattr(crawler.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(stdout="{}"))
     journal = ToolOutcomeJournal()
     crawler.crawl({"url": "https://site.test", "headers": {"Cookie": "test-session"}},
@@ -67,7 +67,7 @@ def test_adapter_reads_material(monkeypatch, tmp_path):
 
     material = tmp_path / "material.json"
     material.write_text(json.dumps({"url": "https://site.test", "headers": {}}))
-    monkeypatch.setattr(crawler, "resolve_request_proxies", dict)
+    monkeypatch.setattr(crawler, "resolve_request_proxies", lambda *args, **kwargs: {})
     monkeypatch.setattr(crawler.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(stdout="{}"))
     assert crawler.run_adapter(str(material), "https://site.test", {})["seed"] == "https://site.test"
 
@@ -80,7 +80,7 @@ def test_failed_launch_does_not_journal_success(monkeypatch, failure):
         raise failure()
 
     monkeypatch.setattr(crawler.subprocess, "run", fail)
-    monkeypatch.setattr(crawler, "resolve_request_proxies", dict)
+    monkeypatch.setattr(crawler, "resolve_request_proxies", lambda *args, **kwargs: {})
     journal = ToolOutcomeJournal()
     with pytest.raises(failure):
         crawler.crawl({"url": "https://site.test", "headers": {}}, "https://site.test", {}, journal=journal)
@@ -94,7 +94,7 @@ def test_authenticated_orchestrator_bypasses_cache(monkeypatch, tmp_path):
     monkeypatch.setattr(mapping_material, "_resolve", lambda ref: SimpleNamespace(
         values={"url": "https://site.test", "target": "https://site.test", "headers": {}}, credential_id="identity-A", owner=("OP", "task-A")))
     monkeypatch.setattr(recon, "get_cached_result", lambda *args: pytest.fail("Authenticated cache reuse"))
-    monkeypatch.setattr(crawler, "resolve_request_proxies", dict)
+    monkeypatch.setattr(crawler, "resolve_request_proxies", lambda *args, **kwargs: {})
     monkeypatch.setattr(crawler.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(
         stdout='{"request":{"endpoint":"https://site.test/profile"}}'))
     import json
@@ -164,7 +164,7 @@ def test_live_crawler_discovers_protected_navigation_without_leaking_auth(monkey
     threads = [threading.Thread(target=value.serve_forever, daemon=True) for value in servers]
     for thread in threads:
         thread.start()
-    monkeypatch.setattr(crawler, "resolve_request_proxies", dict)
+    monkeypatch.setattr(crawler, "resolve_request_proxies", lambda *args, **kwargs: {})
     url = f"http://127.0.0.1:{server.server_port}/"
     wordlist = tmp_path / "words"
     wordlist.write_text("profile\nredirect\n")
@@ -206,7 +206,7 @@ def test_authenticated_orchestrator_keeps_raw_provenance(monkeypatch, tmp_path):
 
     monkeypatch.setattr(mapping_material, "_resolve", lambda ref: SimpleNamespace(
         values={"url": "https://site.test", "target": "https://site.test", "headers": {}}, credential_id="identity-A", owner=("OP", "task-A")))
-    monkeypatch.setattr(crawler, "resolve_request_proxies", dict)
+    monkeypatch.setattr(crawler, "resolve_request_proxies", lambda *args, **kwargs: {})
     monkeypatch.setattr(crawler.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(
         stdout='not-json\n{"request":{"endpoint":"https://site.test/app.js?mode=view"}}'))
     output = tmp_path / "recon.json"
@@ -230,7 +230,7 @@ async def test_builtin_adapter_runs_with_controller_journal(monkeypatch, tmp_pat
     monkeypatch.setattr(mapping, "_ADAPTERS", {})
     monkeypatch.setattr(mapping, "_request_material", lambda *args: {
         "url": "https://site.test", "headers": {"Cookie": "session=adapter-test"}})
-    monkeypatch.setattr(crawler, "resolve_request_proxies", dict)
+    monkeypatch.setattr(crawler, "resolve_request_proxies", lambda *args, **kwargs: {})
     monkeypatch.setattr(crawler.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(stdout="{}"))
     from modules.tools import authentication as auth
 
@@ -279,7 +279,7 @@ def test_authenticated_manifest_uses_raw_crawl_and_resolved_target(monkeypatch, 
 
     monkeypatch.setattr(mapping_material, "_resolve", lambda ref: SimpleNamespace(
         values={"url": "https://site.test", "target": "https://site.test", "headers": {}}, credential_id="identity-A", owner=("OP", "task-A")))
-    monkeypatch.setattr(crawler, "resolve_request_proxies", dict)
+    monkeypatch.setattr(crawler, "resolve_request_proxies", lambda *args, **kwargs: {})
     monkeypatch.setattr(crawler.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(
         stdout='{}\n[]\n{"request":{"endpoint":"https://site.test/profile"}}'))
     monkeypatch.setattr(manifest, "resolve_inventory_target", lambda value: (value, "target-2"))
@@ -322,7 +322,7 @@ def test_additional_crawlers_private_requests(monkeypatch, tmp_path, tool_name):
         return SimpleNamespace(stdout="https://site.test/profile")
 
     monkeypatch.setattr(crawler.subprocess, "run", run)
-    monkeypatch.setattr(crawler, "resolve_request_proxies", dict)
+    monkeypatch.setattr(crawler, "resolve_request_proxies", lambda *args, **kwargs: {})
     options = {"wordlist": str(wordlist)} if tool_name == "feroxbuster" else {}
     result = crawler.crawl({"url": "https://site.test", "headers": {"Cookie": "session=private"}},
                            "https://site.test", options, tool_name=tool_name)

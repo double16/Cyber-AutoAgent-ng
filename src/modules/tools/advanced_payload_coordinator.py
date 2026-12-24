@@ -543,7 +543,7 @@ def advanced_parameter_discovery(
     ]
     if not discovered_params:
         try:
-            proxies = resolve_request_proxies()
+            proxies = resolve_request_proxies(url=request_config.target_url)
             response_baseline = requests.request(
                 request_config.http_method,
                 request_config.target_url,
@@ -610,7 +610,7 @@ def _requests_get_text(url: str, params: dict[str, Any], request_config: Request
             timeout=timeout,
             allow_redirects=True,
             verify=False,
-            proxies=resolve_request_proxies(),
+            proxies=resolve_request_proxies(url=url),
         )
         return resp.text
     except Exception:
@@ -628,7 +628,7 @@ def _requests_head_raw_headers(url: str, headers: dict[str, str], request_config
             timeout=timeout,
             allow_redirects=True,
             verify=False,
-            proxies=resolve_request_proxies(),
+            proxies=resolve_request_proxies(url=url),
         )
         # Build a curl-like header dump for simple substring checks.
         lines = []

@@ -896,7 +896,7 @@ def _advanced_subdomain_enum(target: str, errors: list[dict[str, Any]] | None = 
     # Method 4: Certificate transparency fallback using requests
     try:
         url = f"https://crt.sh/?q=%.{target}&output=json"
-        resp = requests.get(url, timeout=30, verify=False, proxies=resolve_request_proxies())
+        resp = requests.get(url, timeout=30, verify=False, proxies=resolve_request_proxies(url=url))
         if resp.ok and resp.text:
             try:
                 cert_data = resp.json()
@@ -970,11 +970,11 @@ def _analyze_live_hosts(hosts: list[str], errors: list[dict[str, Any]] | None = 
                         live_analysis["technologies"].append(str(tech).lower())
     else:
         # Fallback to simple requests checks
-        proxies = resolve_request_proxies()
         for host in hosts[:LIVE_HOSTS_LIMIT]:  # Limit to first 10 for performance
             for protocol in ["https", "http"]:
                 try:
                     test_url = f"{protocol}://{host}"
+                    proxies = resolve_request_proxies(url=test_url)
                     # HEAD first, then GET as fallback (some servers block HEAD)
                     try:
                         r = requests.head(test_url, timeout=5, verify=False, allow_redirects=True, proxies=proxies)

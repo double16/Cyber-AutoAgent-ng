@@ -409,3 +409,69 @@ def test_resolve_request_proxies():
         "http": "socks5://127.0.0.1:1080",
         "https": "socks5://127.0.0.1:1080",
     }
+
+
+def test_resolve_request_proxies_honors_no_proxy_for_url():
+    from modules.utils.proxy import resolve_request_proxies
+
+    env = {"HTTP_PROXY": "http://127.0.0.1:8080", "NO_PROXY": "127.0.0.1,localhost,::1"}
+    assert resolve_request_proxies(env, url="http://127.0.0.1:12345/login") is None
+    assert resolve_request_proxies(env, url="http://localhost:12345/login") is None
+    assert resolve_request_proxies(env, url="http://[::1]:12345/login") is None
+    assert resolve_request_proxies(env, url="http://remote.example.test/login") == {
+        "http": "http://127.0.0.1:8080",
+        "https": "http://127.0.0.1:8080",
+    }
+    # Without a URL, NO_PROXY cannot be evaluated and proxies are still returned.
+    assert resolve_request_proxies(env) == {
+        "http": "http://127.0.0.1:8080",
+        "https": "http://127.0.0.1:8080",
+    }
+
+
+def test_resolve_request_proxies_no_proxy_suffix_port_and_cidr():
+    from modules.utils.proxy import resolve_request_proxies
+
+    env = {
+        "HTTP_PROXY": "http://127.0.0.1:8080",
+        "no_proxy": ".example.test, app.internal:8443, 10.0.0.0/8, [2001:db8::1]:9443",
+    }
+    assert resolve_request_proxies(env, url="https://api.example.test/") is None
+    assert resolve_request_proxies(env, url="https://example.test/") is None
+    assert resolve_request_proxies(env, url="https://badexample.test/") == {
+        "http": "http://127.0.0.1:8080",
+        "https": "http://127.0.0.1:8080",
+    }
+    assert resolve_request_proxies(env, url="https://app.internal:8443/") is None
+    assert resolve_request_proxies(env, url="https://app.internal:9443/") == {
+        "http": "http://127.0.0.1:8080",
+        "https": "http://127.0.0.1:8080",
+    }
+    assert resolve_request_proxies(env, url="https://10.4.5.6/") is None
+    assert resolve_request_proxies(env, url="https://11.4.5.6/") == {
+        "http": "http://127.0.0.1:8080",
+        "https": "http://127.0.0.1:8080",
+    }
+    assert resolve_request_proxies(env, url="https://[2001:db8::1]:9443/") is None
+    assert resolve_request_proxies(env, url="https://[2001:db8::1]:9444/") == {
+        "http": "http://127.0.0.1:8080",
+        "https": "http://127.0.0.1:8080",
+    }
+
+
+def test_resolve_request_proxies_no_proxy_star_and_malformed_entries():
+    from modules.utils.proxy import resolve_request_proxies
+
+    assert resolve_request_proxies(
+        {"HTTP_PROXY": "http://127.0.0.1:8080", "NO_PROXY": "*"}, url="http://anything.test/"
+    ) is None
+    assert resolve_request_proxies(
+        {"HTTP_PROXY": "http://127.0.0.1:8080", "NO_PROXY": "not-a-cidr/8, app.internal:notaport"},
+        url="http://anything.test/",
+    ) == {
+        "http": "http://127.0.0.1:8080",
+        "https": "http://127.0.0.1:8080",
+    }
+    assert resolve_request_proxies(
+        {"HTTP_PROXY": "http://127.0.0.1:8080", "NO_PROXY": "anything.test"}, url="http://"
+    ) is None

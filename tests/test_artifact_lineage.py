@@ -150,7 +150,7 @@ def test_authenticated_crawl_journals_acquisition_lineage(monkeypatch, tmp_path)
     from modules.tools import authenticated_crawl as crawler
 
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(crawler, "resolve_request_proxies", dict)
+    monkeypatch.setattr(crawler, "resolve_request_proxies", lambda *args, **kwargs: {})
     monkeypatch.setattr(crawler.subprocess, "run",
                         lambda *args, **kwargs: SimpleNamespace(stdout='{"request":{"endpoint":"https://site.test/p"}}'))
     journal = ToolOutcomeJournal()

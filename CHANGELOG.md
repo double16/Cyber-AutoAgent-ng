@@ -30,6 +30,7 @@
 
 ### Fixes
 
+- Honor `NO_PROXY` when resolving request proxies, so loopback and other bypass-listed hosts are not sent through a configured proxy.
 - Fail only the affected task when a stored execution gap's identity is no longer assigned instead of terminating the operation.
 - Imply `--continue` when `--reset-failed` or `--reset-phases` is passed, so reset-only invocations resume the latest operation for the target.
 - Degrade report generation when report inputs are unavailable: degrade individual plan, task, finding-record, credential-usage, and evidence reads, retry acceptance results through a read-only/immutable fallback (immutable reads marked checkpointed-only), and explicitly mark unavailable enrichment or evidence instead of reporting no evidence collected.

@@ -60,7 +60,7 @@ def crawl(material: dict, url: str, inputs: dict, journal=None, authentication: 
         path = os.path.join(directory, "headers")
         with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as stream:
             stream.write("\n".join(f"{key}: {value}" for key, value in material["headers"].items()))
-        proxies = resolve_request_proxies() or {}
+        proxies = resolve_request_proxies(url=url) or {}
         proxy = proxies.get(urlsplit(url).scheme)
         if tool_name == "katana":
             command = ["katana", "-u", url, "-H", path, "-cs", scope, "-dr", "-jc", "-silent", "-jsonl",
