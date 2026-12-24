@@ -30,6 +30,9 @@
 
 ### Fixes
 
+- Degrade report generation when report inputs are unavailable: degrade individual plan, task, finding-record, credential-usage, and evidence reads, retry acceptance results through a read-only/immutable fallback (immutable reads marked checkpointed-only), and explicitly mark unavailable enrichment or evidence instead of reporting no evidence collected.
+- Fail closed immediately when the acceptance store is unavailable during task creation instead of retrying proposal generation.
+- Make runtime SQLite recovery fail safely without an external `sqlite3` executable: tolerate vanishing sidecars, bound duplicate recovery attempts, and preserve the original error when recovery fails.
 - Accept lineage-bound inventory manifests produced from retained browser captures during interactive-discovery recovery, and offer the browser-observation converter in publication-only recovery.
 - Reject execution gaps that invent requirement or item IDs, with errors naming the frozen requirement and item options and the required gap fields.
 - Keep the full non-browser tool set and the cycle's normal run policy after the interactive discovery ceiling, while browser and authenticated tools remain bounded.

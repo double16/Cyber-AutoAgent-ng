@@ -49,9 +49,9 @@ import os
 import re
 import shutil
 import sqlite3
-import subprocess
 import tempfile
 import threading
+import time
 import uuid
 from collections.abc import Callable, Iterable
 from contextlib import closing
@@ -1798,10 +1798,28 @@ class SQLiteApplicationStore:
 
         return recovered_call
 
-    def __init__(self, db_path: str, logical_target: str, read_only: bool = False):
+    def __init__(
+        self,
+        db_path: str,
+        logical_target: str,
+        read_only: bool = False,
+        *,
+        max_runtime_recoveries: int = 3,
+        runtime_recovery_cooldown_seconds: float = 60.0,
+        runtime_recovery_clock: Callable[[], float] | None = None,
+    ):
+        if max_runtime_recoveries < 0:
+            raise ValueError("max_runtime_recoveries must not be negative")
+        if runtime_recovery_cooldown_seconds < 0:
+            raise ValueError("runtime_recovery_cooldown_seconds must not be negative")
         self.db_path = db_path
         self.logical_target = logical_target
         self.read_only = read_only
+        self._max_runtime_recoveries = max_runtime_recoveries
+        self._runtime_recovery_cooldown_seconds = runtime_recovery_cooldown_seconds
+        self._runtime_recovery_clock = runtime_recovery_clock or time.monotonic
+        self._runtime_recovery_attempts = 0
+        self._runtime_recovery_last_attempt_at: float | None = None
         self._credential_cipher = CredentialPayloadCipher.from_environment()
         self._lock = threading.RLock()
         self._terminal_operations: set[str] = set()
@@ -1813,29 +1831,64 @@ class SQLiteApplicationStore:
             self._initialize_writable_database()
 
     def _recover_runtime_database(self, error: Exception) -> bool:
-        """Attempt one fail-closed repair after a live SQLite failure."""
+        """Attempt one fail-closed repair after a live SQLite failure.
+
+        Recovery attempts are bounded per store: after
+        ``max_runtime_recoveries`` unsuccessful attempts, further attempts are
+        skipped (without taking another backup) until the cooldown elapses.
+        A successful recovery resets the budget. Exhausting the budget still
+        fails closed: the caller re-raises the original error.
+        """
 
         if self.read_only or self._runtime_recovery_in_progress:
             return False
+        now = self._runtime_recovery_clock()
+        if self._max_runtime_recoveries <= 0 or (
+            self._runtime_recovery_attempts >= self._max_runtime_recoveries
+            and (
+                self._runtime_recovery_last_attempt_at is None
+                or now - self._runtime_recovery_last_attempt_at < self._runtime_recovery_cooldown_seconds
+            )
+        ):
+            logger.warning(
+                "SQLite runtime recovery budget exhausted database=%s attempts=%s max=%s "
+                "original_error=%s: %s",
+                Path(self.db_path).name,
+                self._runtime_recovery_attempts,
+                self._max_runtime_recoveries,
+                type(error).__name__,
+                error,
+            )
+            return False
+        self._runtime_recovery_attempts += 1
+        self._runtime_recovery_last_attempt_at = now
         self._runtime_recovery_in_progress = True
         try:
             backup = self._backup_database_for_recovery()
             recovered = self._recover_database()
             integral = recovered and self._sqlite_integrity_check(self.db_path).lower() == "ok"
+            if integral:
+                self._runtime_recovery_attempts = 0
+                self._runtime_recovery_last_attempt_at = None
             logger.warning(
-                "SQLite runtime recovery database=%s backup=%s recovered=%s error=%s",
+                "SQLite runtime recovery database=%s backup=%s recovered=%s original_error=%s: %s",
                 Path(self.db_path).name,
                 backup.name,
                 integral,
                 type(error).__name__,
+                error,
+                exc_info=(type(error), error, error.__traceback__),
             )
             return integral
         except (OSError, sqlite3.DatabaseError) as recovery_error:
             logger.error(
-                "SQLite runtime recovery failed database=%s original=%s recovery=%s",
+                "SQLite runtime recovery failed database=%s original_error=%s: %s recovery_error=%s: %s",
                 Path(self.db_path).name,
                 type(error).__name__,
+                error,
                 type(recovery_error).__name__,
+                recovery_error,
+                exc_info=True,
             )
             return False
         finally:
@@ -1866,7 +1919,14 @@ class SQLiteApplicationStore:
         return source.with_name(f"{source.stem}.corrupt-{timestamp}{source.suffix}")
 
     def _backup_database_for_recovery(self) -> Path:
-        """Preserve the database and sidecars before an automatic recovery attempt."""
+        """Preserve the database and sidecars before an automatic recovery attempt.
+
+        The main file is copied first. Sidecars are best-effort: a sidecar
+        that vanishes between the existence check and the copy (for example
+        when the last connection checkpoints and removes it) must not abort
+        recovery, so a ``FileNotFoundError`` for a sidecar is logged and
+        skipped while the remaining sidecars are still attempted.
+        """
 
         source = Path(self.db_path)
         backup = self._recovery_backup_path(self.db_path)
@@ -1874,12 +1934,66 @@ class SQLiteApplicationStore:
             shutil.copy2(source, backup)
         for suffix in ("-wal", "-shm", "-journal"):
             sidecar = Path(f"{source}{suffix}")
-            if sidecar.exists():
+            if not sidecar.exists():
+                continue
+            try:
                 shutil.copy2(sidecar, Path(f"{backup}{suffix}"))
+            except FileNotFoundError:
+                logger.warning(
+                    "SQLite recovery sidecar vanished before backup database=%s sidecar=%s",
+                    Path(self.db_path).name,
+                    suffix,
+                )
         return backup
 
+    @staticmethod
+    def _dump_database_for_recovery(source: Path) -> str:
+        """Dump ``source`` with Python's sqlite3 module, without an external CLI.
+
+        The source and any sidecars are first copied to a private temporary
+        directory, because opening a WAL database can checkpoint, recover,
+        or remove its sidecars; dumping the copy leaves the original files
+        untouched when a recovery candidate later fails validation. A
+        normal read of the copy is tried first so uncheckpointed WAL
+        content is kept when it is readable. If that fails (for example a
+        damaged WAL or shared-memory sidecar), fall back to an immutable,
+        main-file-only read, which salvages checkpointed data. Raise the
+        last error when neither read can produce a dump.
+        """
+
+        with tempfile.TemporaryDirectory(prefix=f"{source.stem}.dump-", dir=source.parent) as dump_dir:
+            copy = Path(dump_dir) / source.name
+            shutil.copy2(source, copy)
+            for suffix in ("-wal", "-shm", "-journal"):
+                sidecar = Path(f"{source}{suffix}")
+                try:
+                    if sidecar.exists():
+                        shutil.copy2(sidecar, Path(f"{copy}{suffix}"))
+                except FileNotFoundError:
+                    continue
+            last_error: Exception = sqlite3.DatabaseError(f"unable to dump database for recovery: {source}")
+            for connect in (
+                lambda: sqlite3.connect(str(copy)),
+                lambda: sqlite3.connect(f"{copy.resolve().as_uri()}?immutable=1", uri=True),
+            ):
+                try:
+                    with closing(connect()) as connection:
+                        return "\n".join(connection.iterdump())
+                except (sqlite3.DatabaseError, OSError) as error:
+                    last_error = error
+            raise last_error
+
     def _recover_database(self) -> bool:
-        """Recover the current database through sqlite3 .recover and atomically validate the result."""
+        """Recover the current database via a Python iterdump and validate the result atomically.
+
+        The dump is restored into a temporary candidate, migrated,
+        checkpointed, integrity-checked, and validated before it replaces
+        the source, so a candidate that fails any check leaves the source
+        and its sidecars untouched. Dump or restore failures return
+        ``False`` (matching the previous non-zero CLI exit handling);
+        workflow-record validation errors propagate. No ``sqlite3``
+        executable is required.
+        """
 
         source = Path(self.db_path)
         with tempfile.NamedTemporaryFile(
@@ -1887,22 +2001,16 @@ class SQLiteApplicationStore:
         ) as temporary:
             recovered_path = Path(temporary.name)
         try:
-            recovered_sql = subprocess.run(
-                ["sqlite3", str(source), ".recover"],
-                check=False,
-                capture_output=True,
-                text=True,
-            )
-            if recovered_sql.returncode != 0 or not recovered_sql.stdout.strip():
+            try:
+                recovered_sql = self._dump_database_for_recovery(source)
+            except (sqlite3.DatabaseError, OSError):
                 return False
-            restored = subprocess.run(
-                ["sqlite3", str(recovered_path)],
-                input=recovered_sql.stdout,
-                check=False,
-                capture_output=True,
-                text=True,
-            )
-            if restored.returncode != 0:
+            if not recovered_sql.strip() or "CREATE TABLE" not in recovered_sql.upper():
+                return False
+            try:
+                with closing(sqlite3.connect(recovered_path)) as connection, connection:
+                    connection.executescript(recovered_sql)
+            except (sqlite3.DatabaseError, OSError):
                 return False
             SQLiteMigrationRunner(str(recovered_path)).migrate()
             with closing(sqlite3.connect(recovered_path)) as connection, connection:
@@ -1915,6 +2023,8 @@ class SQLiteApplicationStore:
             os.replace(recovered_path, source)
             return True
         finally:
+            for suffix in ("-wal", "-shm", "-journal"):
+                Path(f"{recovered_path}{suffix}").unlink(missing_ok=True)
             recovered_path.unlink(missing_ok=True)
 
     @classmethod
@@ -1978,11 +2088,13 @@ class SQLiteApplicationStore:
             if not recovered:
                 self._replace_with_fresh_database()
             logger.warning(
-                "SQLite initialization recovery database=%s backup=%s recovered=%s error=%s",
+                "SQLite initialization recovery database=%s backup=%s recovered=%s error=%s: %s",
                 Path(self.db_path).name,
                 backup.name,
                 recovered,
                 type(error).__name__,
+                error,
+                exc_info=(type(error), error, error.__traceback__),
             )
             if self._sqlite_integrity_check(self.db_path).lower() != "ok":
                 raise RuntimeError("SQLite initialization recovery did not produce an integral database")
@@ -3706,17 +3818,8 @@ class SQLiteApplicationStore:
                 ],
             )
 
-    def get_acceptance_results(self, operation_id: str, task_uid: str) -> list[AcceptanceResult]:
-        """Return the current acceptance ledger for one task."""
-
-        with self._lock, closing(self._connect()) as conn, conn:
-            rows = conn.execute(
-                "SELECT criterion_id, status, disposition, summary, evidence_refs, coverage "
-                "FROM task_acceptance_results WHERE logical_target = ? "
-                "AND operation_id = ? AND task_uid = ? "
-                "ORDER BY criterion_id",
-                (self.logical_target, operation_id, task_uid),
-            ).fetchall()
+    @staticmethod
+    def _acceptance_results_from_rows(rows: Any) -> list[AcceptanceResult]:
         return [
             AcceptanceResult(
                 criterion_id=row[0],
@@ -3728,6 +3831,42 @@ class SQLiteApplicationStore:
             )
             for row in rows
         ]
+
+    def get_acceptance_results(self, operation_id: str, task_uid: str) -> list[AcceptanceResult]:
+        """Return the current acceptance ledger for one task."""
+
+        with self._lock, closing(self._connect()) as conn, conn:
+            rows = conn.execute(
+                "SELECT criterion_id, status, disposition, summary, evidence_refs, coverage "
+                "FROM task_acceptance_results WHERE logical_target = ? "
+                "AND operation_id = ? AND task_uid = ? "
+                "ORDER BY criterion_id",
+                (self.logical_target, operation_id, task_uid),
+            ).fetchall()
+        return self._acceptance_results_from_rows(rows)
+
+    def _get_acceptance_results_immutable(self, operation_id: str, task_uid: str) -> list[AcceptanceResult]:
+        """Read acceptance results from the main database file only.
+
+        ``immutable=1`` ignores ``-wal``/``-shm``/``-journal`` sidecars, so
+        checkpointed data can be salvaged when a read-only open cannot create
+        shared-memory files. This never writes to the database. Because
+        uncheckpointed WAL records are invisible to this read, the result may
+        be partial; callers must surface it as a checkpointed-only read rather
+        than a complete acceptance ledger.
+        """
+
+        with closing(
+            sqlite3.connect(f"{Path(self.db_path).resolve().as_uri()}?immutable=1", uri=True)
+        ) as conn:
+            rows = conn.execute(
+                "SELECT criterion_id, status, disposition, summary, evidence_refs, coverage "
+                "FROM task_acceptance_results WHERE logical_target = ? "
+                "AND operation_id = ? AND task_uid = ? "
+                "ORDER BY criterion_id",
+                (self.logical_target, operation_id, task_uid),
+            ).fetchall()
+        return self._acceptance_results_from_rows(rows)
 
     def has_acceptance_memory_publication(
         self,
@@ -4346,6 +4485,52 @@ def _get_database_store(read_only: bool | None = None) -> ApplicationStore:
             read_only=requested_read_only,
         )
     return _DATABASE_STORE
+
+
+def _fresh_read_only_application_store() -> ApplicationStore:
+    """Construct a fresh read-only store without disturbing the shared store.
+
+    Unlike ``_get_database_store(read_only=True)``, this does not replace the
+    cached store, so a later mutable access does not need to re-initialise or
+    recover the database. Read-only construction performs no migration,
+    recovery, or writes.
+    """
+
+    config = _MEMORY_CONFIG or {}
+    logical_target = str(
+        config.get("logical_target") or config.get("target_name") or "default_target"
+    )
+    return create_application_store(
+        _application_database_path(config),
+        logical_target=logical_target,
+        read_only=True,
+    )
+
+
+def list_task_acceptance_results_read_only(
+    operation_id: str, task_uid: str
+) -> tuple[list[AcceptanceResult], str]:
+    """Return acceptance results through a fresh read-only store.
+
+    Report-only degradation path. Tries a read-only (``mode=ro``) store
+    first, then an immutable main-file-only read when that open fails (for
+    example when WAL shared-memory files cannot be created). Neither attempt
+    uses the shared mutable store or triggers migration/recovery. The
+    immutable attempt's error propagates when both attempts fail so the
+    caller can mark acceptance enrichment unavailable.
+
+    Returns ``(results, source)`` where ``source`` is ``"read_only_fallback"``
+    for a complete read-only read or ``"immutable_fallback"`` for a
+    main-file-only read. The immutable read ignores ``-wal``/``-shm``/
+    ``-journal`` sidecars and may therefore miss uncheckpointed WAL data, so
+    callers must not present it as a complete read.
+    """
+
+    store = _fresh_read_only_application_store()
+    try:
+        return store.get_acceptance_results(operation_id, task_uid), "read_only_fallback"
+    except (sqlite3.DatabaseError, OSError):
+        return store._get_acceptance_results_immutable(operation_id, task_uid), "immutable_fallback"
 
 
 def persist_operation_model_metrics(

@@ -17974,6 +17974,18 @@ Return only the requested JSON decision, with at most three concrete evidence ga
                         attempt_total=max_attempts,
                         context={**activity_context, "failure_summary": batch_failure_reason},
                     )
+                except (sqlite3.DatabaseError, OSError) as error:
+                    # Persistence failures (for example an acceptance-store
+                    # read that survived runtime recovery) are not proposal
+                    # validation errors: retrying the model cannot repair
+                    # them and proceeding would risk mis-scoped tasks from
+                    # an unavailable catalog. Fail closed immediately.
+                    self._log_workflow(
+                        "task creation aborted phase=%s batch=%s/%s store error: %s",
+                        phase.id, batch.index, batch.total,
+                        bounded_redacted_text(str(error), 300),
+                    )
+                    raise
                 except Exception as error:
                     previous_attempt_max_tokens = False
                     diagnostic = (

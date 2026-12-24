@@ -698,6 +698,37 @@ def test_sqlite_store_recovers_one_runtime_operation_and_retries(tmp_path, monke
     assert attempts == {"connect": 2, "recovery": 1}
 
 
+def test_sqlite_store_recovers_transient_acceptance_read_and_retries(tmp_path, monkeypatch):
+    store = mod.SQLiteApplicationStore(str(tmp_path / "runtime-acceptance.db"), logical_target="target")
+    task = mod.Task(task_uid="task-1", title="Assess", objective="Assess", acceptance=make_acceptance("task-1"),
+                    phase=1, status="active")
+    store.store_task("operation", task)
+    store.store_acceptance_results("operation", task.task_uid, [mod.AcceptanceResult(
+        criterion_id="task-1", status="satisfied", disposition="observation",
+        summary="Published inventory", evidence_refs=["artifact:roles.json"],
+    )])
+    original_connect = store._connect
+    attempts = {"connect": 0, "recovery": 0}
+
+    def flaky_connect():
+        attempts["connect"] += 1
+        if attempts["connect"] == 1:
+            raise sqlite3.OperationalError("disk I/O error")
+        return original_connect()
+
+    def recover(_error):
+        attempts["recovery"] += 1
+        return True
+
+    monkeypatch.setattr(store, "_connect", flaky_connect)
+    monkeypatch.setattr(store, "_recover_runtime_database", recover)
+
+    results = store.get_acceptance_results("operation", task.task_uid)
+
+    assert [result.summary for result in results] == ["Published inventory"]
+    assert attempts == {"connect": 2, "recovery": 1}
+
+
 def test_sqlite_store_fails_closed_when_runtime_recovery_fails(tmp_path, monkeypatch):
     store = mod.SQLiteApplicationStore(str(tmp_path / "runtime-fail.db"), logical_target="target")
     attempts = {"recovery": 0}
@@ -715,6 +746,376 @@ def test_sqlite_store_fails_closed_when_runtime_recovery_fails(tmp_path, monkeyp
     with pytest.raises(sqlite3.OperationalError, match="disk I/O error"):
         store.get_plan("operation")
     assert attempts == {"recovery": 1}
+
+
+def test_sqlite_runtime_recovery_tolerates_vanishing_wal_sidecar(tmp_path, monkeypatch):
+    """A WAL sidecar deleted between the existence check and the copy must not abort recovery.
+
+    Reproduces the OP_20261216_221815 failure signature: the main database backup is
+    preserved, yet _recover_runtime_database reports FileNotFoundError and the
+    operation fails before _recover_database is ever attempted.
+    """
+    database = tmp_path / "runtime.db"
+    store = mod.SQLiteApplicationStore(str(database), logical_target="target")
+    Path(f"{database}-wal").write_bytes(b"wal sidecar")
+    recovered = []
+
+    def recover(_store):
+        recovered.append(True)
+        return True
+
+    monkeypatch.setattr(mod.SQLiteApplicationStore, "_recover_database", recover)
+    real_copy2 = mod.shutil.copy2
+
+    def vanishing_sidecar_copy(source, destination, **kwargs):
+        if str(destination).endswith(("-wal", "-shm", "-journal")):
+            raise FileNotFoundError(2, "No such file or directory", str(source))
+        return real_copy2(source, destination, **kwargs)
+
+    monkeypatch.setattr(mod.shutil, "copy2", vanishing_sidecar_copy)
+
+    assert store._recover_runtime_database(sqlite3.OperationalError("unable to open database file")) is True
+    assert recovered == [True]
+    assert len(list(tmp_path.glob("runtime.corrupt-*.db"))) == 1
+
+
+@pytest.mark.parametrize("vanishing", ["-wal", "-shm", "-journal"])
+def test_backup_for_recovery_tolerates_vanishing_sidecar_for_each_suffix(tmp_path, monkeypatch, vanishing):
+    database = tmp_path / "runtime.db"
+    store = mod.SQLiteApplicationStore(str(database), logical_target="target")
+    for suffix in ("-wal", "-shm", "-journal"):
+        Path(f"{database}{suffix}").write_bytes(f"sidecar{suffix}".encode())
+    real_copy2 = mod.shutil.copy2
+
+    def vanishing_copy(source, destination, **kwargs):
+        if str(destination).endswith(vanishing):
+            raise FileNotFoundError(2, "No such file or directory", str(source))
+        return real_copy2(source, destination, **kwargs)
+
+    monkeypatch.setattr(mod.shutil, "copy2", vanishing_copy)
+
+    backup = store._backup_database_for_recovery()
+
+    assert backup.exists()
+    assert not Path(f"{backup}{vanishing}").exists()
+    for suffix in ("-wal", "-shm", "-journal"):
+        if suffix != vanishing:
+            assert Path(f"{backup}{suffix}").read_bytes() == f"sidecar{suffix}".encode()
+
+
+def test_backup_for_recovery_preserves_all_sidecars_when_present(tmp_path):
+    database = tmp_path / "runtime.db"
+    store = mod.SQLiteApplicationStore(str(database), logical_target="target")
+    for suffix in ("-wal", "-shm", "-journal"):
+        Path(f"{database}{suffix}").write_bytes(b"present")
+
+    backup = store._backup_database_for_recovery()
+
+    assert backup.exists()
+    for suffix in ("-wal", "-shm", "-journal"):
+        assert Path(f"{backup}{suffix}").read_bytes() == b"present"
+
+
+def test_recovery_works_without_sqlite3_cli(tmp_path, monkeypatch):
+    assert not hasattr(mod, "subprocess")
+    monkeypatch.setattr(mod.shutil, "which", lambda _name: (_ for _ in ()).throw(AssertionError("CLI lookup")))
+    database = tmp_path / "source.db"
+    store = mod.SQLiteApplicationStore(str(database), "target")
+    plan = mod.OperationPlan(objective="Check scope", current_phase=1, total_phases=1,
+                             phases=[mod.PlanPhase(id=1, title="Inspect", status="active")])
+    store.store_plan("operation", plan)
+
+    assert store._recover_database() is True
+    assert store.get_plan("operation").objective == "Check scope"
+    assert store._sqlite_integrity_check(str(database)).lower() == "ok"
+    assert not list(tmp_path.glob("source.recovered-*.db"))
+
+
+def test_recover_database_returns_false_for_non_sqlite_file(tmp_path):
+    database = tmp_path / "broken.db"
+    database.write_bytes(b"not a sqlite database")
+    store = object.__new__(mod.SQLiteApplicationStore)
+    import threading
+
+    store.db_path = str(database)
+    store.read_only = True
+    store._lock = threading.RLock()
+
+    assert store._recover_database() is False
+    assert database.read_bytes() == b"not a sqlite database"
+    assert not list(tmp_path.glob("broken.recovered-*.db"))
+
+
+def test_runtime_recovery_budget_limits_duplicate_backups_until_cooldown(tmp_path, monkeypatch):
+    now = [1000.0]
+    database = tmp_path / "runtime.db"
+    store = mod.SQLiteApplicationStore(
+        str(database), logical_target="target", max_runtime_recoveries=2,
+        runtime_recovery_cooldown_seconds=60.0, runtime_recovery_clock=lambda: now[0],
+    )
+    attempts = {"recovery": 0}
+    backups = []
+
+    def fail_recovery(_store):
+        attempts["recovery"] += 1
+        return False
+
+    original_backup = store._backup_database_for_recovery
+
+    def tracking_backup():
+        backups.append(True)
+        return original_backup()
+
+    monkeypatch.setattr(mod.SQLiteApplicationStore, "_recover_database", fail_recovery)
+    monkeypatch.setattr(store, "_backup_database_for_recovery", tracking_backup)
+
+    error = sqlite3.OperationalError("unable to open database file")
+    assert [store._recover_runtime_database(error) for _ in range(4)] == [False, False, False, False]
+    assert attempts == {"recovery": 2}
+    assert len(backups) == 2
+    now[0] += 61.0
+    assert store._recover_runtime_database(error) is False
+    assert attempts == {"recovery": 3}
+    assert len(backups) == 3
+
+
+def test_runtime_recovery_budget_zero_never_attempts(tmp_path, monkeypatch):
+    database = tmp_path / "runtime.db"
+    store = mod.SQLiteApplicationStore(
+        str(database), logical_target="target", max_runtime_recoveries=0,
+    )
+    attempts = []
+    monkeypatch.setattr(mod.SQLiteApplicationStore, "_recover_database", lambda _store: attempts.append(True) or True)
+
+    assert store._recover_runtime_database(sqlite3.OperationalError("disk I/O error")) is False
+    assert attempts == []
+    assert not list(tmp_path.glob("runtime.corrupt-*.db"))
+
+
+def test_runtime_recovery_success_resets_budget(tmp_path, monkeypatch):
+    now = [1000.0]
+    database = tmp_path / "runtime.db"
+    store = mod.SQLiteApplicationStore(
+        str(database), logical_target="target", max_runtime_recoveries=1,
+        runtime_recovery_cooldown_seconds=60.0, runtime_recovery_clock=lambda: now[0],
+    )
+    results = iter([False, True, False])
+    attempts = []
+
+    def scripted_recovery(_store):
+        attempts.append(True)
+        return next(results)
+
+    monkeypatch.setattr(mod.SQLiteApplicationStore, "_recover_database", scripted_recovery)
+    error = sqlite3.OperationalError("unable to open database file")
+
+    assert store._recover_runtime_database(error) is False
+    assert store._recover_runtime_database(error) is False  # budget exhausted, no attempt
+    assert len(attempts) == 1
+    now[0] += 61.0
+    assert store._recover_runtime_database(error) is True  # succeeds, resets budget
+    assert store._recover_runtime_database(error) is False  # new attempt allowed immediately
+    assert len(attempts) == 3
+
+
+@pytest.mark.parametrize(("kwargs", "message"), [
+    ({"max_runtime_recoveries": -1}, "max_runtime_recoveries"),
+    ({"runtime_recovery_cooldown_seconds": -1.0}, "runtime_recovery_cooldown_seconds"),
+])
+def test_runtime_recovery_budget_rejects_negative_values(tmp_path, kwargs, message):
+    with pytest.raises(ValueError, match=message):
+        mod.SQLiteApplicationStore(str(tmp_path / "runtime.db"), logical_target="target", **kwargs)
+
+
+def test_runtime_recovery_logs_full_original_and_recovery_errors(tmp_path, monkeypatch, caplog):
+    import logging
+
+    database = tmp_path / "runtime.db"
+    store = mod.SQLiteApplicationStore(str(database), logical_target="target")
+
+    def raising_recovery(_store):
+        raise sqlite3.DatabaseError("boom-recovery")
+
+    monkeypatch.setattr(mod.SQLiteApplicationStore, "_recover_database", raising_recovery)
+    with caplog.at_level(logging.ERROR, logger="Tools.Memory"):
+        assert store._recover_runtime_database(sqlite3.OperationalError("unable to open database file")) is False
+    assert "unable to open database file" in caplog.text
+    assert "boom-recovery" in caplog.text
+
+
+def test_runtime_recovery_refuses_read_only_store(tmp_path):
+    database = tmp_path / "runtime.db"
+    mod.SQLiteApplicationStore(str(database), logical_target="target")
+    read_only = mod.SQLiteApplicationStore(str(database), logical_target="target", read_only=True)
+
+    assert read_only._recover_runtime_database(sqlite3.OperationalError("disk I/O error")) is False
+    assert not list(tmp_path.glob("runtime.corrupt-*.db"))
+
+
+def _seed_acceptance_database(tmp_path):
+    database = tmp_path / "cyber_autoagent.db"
+    store = mod.SQLiteApplicationStore(str(database), logical_target="target")
+    store.store_task(
+        "OP_READ_ONLY",
+        mod.Task(
+            task_uid="task-1", title="Recon", objective="Map endpoints",
+            acceptance=make_acceptance("t1"), phase=1, status="done",
+        ),
+    )
+    store.store_acceptance_results(
+        "OP_READ_ONLY",
+        "task-1",
+        [mod.AcceptanceResult(
+            criterion_id="t1", status="satisfied", disposition="observation",
+            summary="Endpoints mapped", evidence_refs=("artifact:proof.txt",),
+        )],
+    )
+    return database
+
+
+def test_read_only_acceptance_fallback_reads_without_touching_shared_store(tmp_path, monkeypatch):
+    _seed_acceptance_database(tmp_path)
+    sentinel = object()
+    monkeypatch.setattr(mod, "_MEMORY_CONFIG", {"output_dir": str(tmp_path), "logical_target": "target"})
+    monkeypatch.setattr(mod, "_DATABASE_STORE", sentinel)
+
+    results, source = mod.list_task_acceptance_results_read_only("OP_READ_ONLY", "task-1")
+
+    assert source == "read_only_fallback"
+    assert [result.summary for result in results] == ["Endpoints mapped"]
+    assert mod._DATABASE_STORE is sentinel
+    assert not list(tmp_path.glob("*.corrupt-*.db"))
+
+
+def test_read_only_acceptance_fallback_uses_immutable_read_when_read_only_open_fails(tmp_path, monkeypatch):
+    _seed_acceptance_database(tmp_path)
+    monkeypatch.setattr(mod, "_MEMORY_CONFIG", {"output_dir": str(tmp_path), "logical_target": "target"})
+
+    def failing_read_only(_store, *_args, **_kwargs):
+        raise sqlite3.OperationalError("unable to open database file")
+
+    monkeypatch.setattr(mod.SQLiteApplicationStore, "get_acceptance_results", failing_read_only)
+
+    results, source = mod.list_task_acceptance_results_read_only("OP_READ_ONLY", "task-1")
+
+    assert source == "immutable_fallback"
+    assert [result.criterion_id for result in results] == ["t1"]
+    assert [result.evidence_refs for result in results] == [("artifact:proof.txt",)]
+
+
+def test_read_only_acceptance_fallback_uses_immutable_read_on_oserror(tmp_path, monkeypatch):
+    _seed_acceptance_database(tmp_path)
+    monkeypatch.setattr(mod, "_MEMORY_CONFIG", {"output_dir": str(tmp_path), "logical_target": "target"})
+    monkeypatch.setattr(
+        mod.SQLiteApplicationStore, "get_acceptance_results",
+        lambda _store, *_args, **_kwargs: (_ for _ in ()).throw(OSError("shared-memory files cannot be created")),
+    )
+
+    results, source = mod.list_task_acceptance_results_read_only("OP_READ_ONLY", "task-1")
+
+    assert source == "immutable_fallback"
+    assert [result.criterion_id for result in results] == ["t1"]
+
+
+def test_read_only_acceptance_fallback_propagates_when_immutable_read_also_fails(tmp_path, monkeypatch):
+    _seed_acceptance_database(tmp_path)
+    monkeypatch.setattr(mod, "_MEMORY_CONFIG", {"output_dir": str(tmp_path), "logical_target": "target"})
+    monkeypatch.setattr(
+        mod.SQLiteApplicationStore, "get_acceptance_results",
+        lambda _store, *_args, **_kwargs: (_ for _ in ()).throw(sqlite3.OperationalError("read-only open failed")),
+    )
+    monkeypatch.setattr(
+        mod.SQLiteApplicationStore, "_get_acceptance_results_immutable",
+        lambda _store, *_args, **_kwargs: (_ for _ in ()).throw(OSError("immutable read failed")),
+    )
+
+    with pytest.raises(OSError, match="immutable read failed"):
+        mod.list_task_acceptance_results_read_only("OP_READ_ONLY", "task-1")
+
+
+def test_backup_for_recovery_handles_missing_main_file(tmp_path):
+    store = object.__new__(mod.SQLiteApplicationStore)
+    store.db_path = str(tmp_path / "missing.db")
+
+    backup = store._backup_database_for_recovery()
+
+    assert not backup.exists()
+
+
+def test_recover_database_tolerates_vanishing_sidecar_while_dumping(tmp_path, monkeypatch):
+    database = tmp_path / "source.db"
+    store = mod.SQLiteApplicationStore(str(database), "target")
+    plan = mod.OperationPlan(objective="Check scope", current_phase=1, total_phases=1,
+                             phases=[mod.PlanPhase(id=1, title="Inspect", status="active")])
+    store.store_plan("operation", plan)
+    Path(f"{database}-wal").write_bytes(b"wal sidecar")
+    real_copy2 = mod.shutil.copy2
+
+    def vanishing_dump_copy(source, destination, **kwargs):
+        if ".dump-" in str(destination) and str(destination).endswith("-wal"):
+            raise FileNotFoundError(2, "No such file or directory", str(source))
+        return real_copy2(source, destination, **kwargs)
+
+    monkeypatch.setattr(mod.shutil, "copy2", vanishing_dump_copy)
+
+    assert store._recover_database() is True
+    assert store.get_plan("operation").objective == "Check scope"
+
+
+@pytest.mark.parametrize("content", [b"", b"CREATE TABLE"])
+def test_recover_database_returns_false_for_unusable_dump(tmp_path, monkeypatch, content):
+    database = tmp_path / "source.db"
+    if content:
+        database.write_bytes(content)
+    else:
+        database.touch()
+    store = object.__new__(mod.SQLiteApplicationStore)
+    store.db_path = str(database)
+    store.read_only = True
+
+    assert store._recover_database() is False
+    assert database.read_bytes() == content
+    assert not list(tmp_path.glob("source.recovered-*"))
+
+
+def test_recover_database_returns_false_when_restore_or_integrity_fails(tmp_path, monkeypatch):
+    database = tmp_path / "source.db"
+    store = mod.SQLiteApplicationStore(str(database), "target")
+    monkeypatch.setattr(
+        mod.SQLiteApplicationStore, "_dump_database_for_recovery",
+        staticmethod(lambda _source: "CREATE TABLE broken (;"),
+    )
+    assert store._recover_database() is False
+    monkeypatch.undo()
+    monkeypatch.setattr(store, "_sqlite_integrity_check", lambda _path: "not ok")
+    assert store._recover_database() is False
+    assert mod.SQLiteApplicationStore._sqlite_integrity_check(str(database)).lower() == "ok"
+    assert not list(tmp_path.glob("source.recovered-*"))
+
+
+def test_initialization_recovery_tolerates_vanishing_sidecar(tmp_path, monkeypatch):
+    database = tmp_path / "cyber_autoagent.db"
+    database.write_bytes(b"not a sqlite database")
+    Path(f"{database}-wal").write_bytes(b"wal sidecar")
+
+    def recover(store):
+        store._replace_with_fresh_database()
+        return True
+
+    monkeypatch.setattr(mod.SQLiteApplicationStore, "_recover_database", recover)
+    real_copy2 = mod.shutil.copy2
+
+    def vanishing_copy(source, destination, **kwargs):
+        if str(destination).endswith(("-wal", "-shm", "-journal")):
+            raise FileNotFoundError(2, "No such file or directory", str(source))
+        return real_copy2(source, destination, **kwargs)
+
+    monkeypatch.setattr(mod.shutil, "copy2", vanishing_copy)
+
+    store = mod.SQLiteApplicationStore(str(database), logical_target="target")
+
+    assert store._sqlite_integrity_check(str(database)).lower() == "ok"
+    assert len(list(tmp_path.glob("cyber_autoagent.corrupt-*.db"))) == 1
 
 
 def test_read_only_plan_store_does_not_create_missing_database(tmp_path, monkeypatch):
@@ -6389,7 +6790,7 @@ def test_memory_client_propagates_damaged_plan_instead_of_returning_none(monkeyp
 
 
 @pytest.mark.parametrize("damaged", [False, True])
-def test_sqlite_recovery_validates_candidate_before_installing(tmp_path, monkeypatch, damaged):
+def test_sqlite_recovery_validates_candidate_before_installing(tmp_path, damaged):
     from modules.storage.workflow_json import StoredWorkflowDataError
 
     database = tmp_path / "source.db"
@@ -6397,22 +6798,17 @@ def test_sqlite_recovery_validates_candidate_before_installing(tmp_path, monkeyp
     plan = mod.OperationPlan(objective="Check scope", current_phase=1, total_phases=1,
                              phases=[mod.PlanPhase(id=1, title="Inspect", status="active")])
     store.store_plan("operation", plan)
-    with sqlite3.connect(database) as connection:
-        if damaged:
+    if damaged:
+        # Close (checkpoint) so the damaged row lives in the main file, not only
+        # in a WAL that the fake sidecar below would overwrite.
+        from contextlib import closing
+
+        with closing(sqlite3.connect(database)) as connection:
             connection.execute("UPDATE plans SET plan_data='secret-value{'")
             connection.commit()
-        sql = "\n".join(connection.iterdump())
     original_bytes = database.read_bytes()
     sidecar = Path(f"{database}-wal")
     sidecar.write_bytes(b"preserved source sidecar")
-    original_run = mod.subprocess.run
-
-    def recover_command(args, **kwargs):
-        if args[-1] == ".recover":
-            return SimpleNamespace(returncode=0, stdout=sql)
-        return original_run(args, **kwargs)
-
-    monkeypatch.setattr(mod.subprocess, "run", recover_command)
     if damaged:
         with pytest.raises(StoredWorkflowDataError, match="field=plan_data"):
             store._recover_database()
@@ -6423,6 +6819,7 @@ def test_sqlite_recovery_validates_candidate_before_installing(tmp_path, monkeyp
         assert not sidecar.exists()
         assert store.get_plan("operation").objective == "Check scope"
     assert not list(tmp_path.glob("source.recovered-*.db"))
+    assert not list(tmp_path.glob("source.dump-*"))
 
 
 @pytest.mark.parametrize("target_type,target", [("network", "https://target.test"),
