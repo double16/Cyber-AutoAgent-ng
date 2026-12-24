@@ -411,3 +411,21 @@ def test_pending_selection_from_previous_contract_is_recomputed(prepared):
     assert not resumed.state["attempted"]
     resumed.before_model(p.event)
     assert p.select.call_count == 1
+
+
+def test_delivery_failure_is_diagnostic_and_suppressed_until_input_changes(prepared, monkeypatch):
+    hook = delivery.AutomaticGuidanceHook(prepared.context)
+    supply = Mock(side_effect=ValueError("sensitive error detail"))
+    monkeypatch.setattr(hook, "_supply", supply)
+    original = list(prepared.agent.messages)
+    hook.before_model(prepared.event)
+    hook.before_model(prepared.event)
+    assert supply.call_count == 1
+    assert prepared.agent.messages == original
+    failure = next(event for event in prepared.events if event.get("status") == "unavailable")
+    assert failure["category"] == "ValueError"
+    assert failure["stage"] == "automatic_delivery"
+    assert "sensitive error detail" not in json.dumps(failure)
+    prepared.context.lookup.purpose = "Changed task input"
+    hook.before_model(prepared.event)
+    assert supply.call_count == 2

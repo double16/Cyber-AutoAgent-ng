@@ -848,3 +848,31 @@ def test_idor_specialist_requests_respect_proxy(monkeypatch):
     assert len(recorded_proxies) == 2
     assert recorded_proxies[0] == {"http": "http://127.0.0.1:8080", "https": "http://127.0.0.1:8080"}
     assert recorded_proxies[1] == {"http": "http://127.0.0.1:8080", "https": "http://127.0.0.1:8080"}
+
+
+def test_idor_specialist_requests_respect_no_proxy(monkeypatch):
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:8080")
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+    monkeypatch.delenv("HTTP_PROXY", raising=False)
+    monkeypatch.delenv("HTTPS_PROXY", raising=False)
+    monkeypatch.delenv("https_proxy", raising=False)
+    monkeypatch.delenv("ALL_PROXY", raising=False)
+    monkeypatch.delenv("all_proxy", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
+    recorded_proxies = []
+
+    def mock_request(*args, **kwargs):
+        recorded_proxies.append(kwargs.get("proxies"))
+        return FakeResponse("{}", 200)
+
+    monkeypatch.setattr(ids.requests, "request", mock_request)
+
+    # Loopback login and scan requests must bypass the proxy, remote ones must not.
+    ids._perform_login("http://127.0.0.1:12345/login", {"user": "pass"})
+    rc = ids.RequestConfig(target_url="http://127.0.0.1:12345/api")
+    ids._send_request(rc, "http://127.0.0.1:12345/api", "GET", None, None, False)
+    ids._perform_login("http://remote.example.test/login", {"user": "pass"})
+
+    assert recorded_proxies[0] is None
+    assert recorded_proxies[1] is None
+    assert recorded_proxies[2] == {"http": "http://127.0.0.1:8080", "https": "http://127.0.0.1:8080"}

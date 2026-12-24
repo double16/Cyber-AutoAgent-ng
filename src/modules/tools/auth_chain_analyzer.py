@@ -597,7 +597,7 @@ def _http_request(
             allow_redirects=False,
             stream=stream,
             verify=verify_tls,
-            proxies=resolve_request_proxies(),
+            proxies=resolve_request_proxies(url=url),
         )
     except requests.RequestException:
         return None

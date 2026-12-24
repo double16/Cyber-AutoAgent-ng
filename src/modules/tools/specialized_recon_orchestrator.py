@@ -15,6 +15,7 @@ from urllib.parse import parse_qs, urljoin, urlparse, urlunparse
 import requests
 import urllib3
 from strands import tool
+from strands.types.tools import ToolContext
 
 from modules.tools.result_cache import (
     build_result_cache_key,
@@ -167,18 +168,21 @@ def _coerce_str(arg: bytes | str | None) -> str:
     return str(arg)
 
 
-@tool
+@tool(context="tool_context")
 def specialized_recon_orchestrator(
         target: str,
         recon_type: str = "comprehensive",
         output_file: str | None = None,
         inventory_manifest: str | None = None,
+        material_ref: str | None = None,
+        tool_context: ToolContext | None = None,
 ) -> str:
     """
     Orchestrates automated web recon for a target. It scans for subdomains, live hosts/tech stack, crawled endpoints, JS files, URL/form parameters, and hidden/high-value services.
 
     Input:
     - Accepts URL or domain; normalizes to domain or IP address.
+    - material_ref: optional task-local prepare_mapping_authentication reference for authenticated crawling.
     - output_file: path to write results to disk.
     - inventory_manifest: path for validated inventory manifest.
 
@@ -211,6 +215,63 @@ def specialized_recon_orchestrator(
     - recommendations
     - metadata (limits + coverage), errors (per-phase)
     """
+    if material_ref:
+        from modules.tools.authenticated_crawl import crawl
+        from modules.tools.mapping_material import _resolve
+
+        entry = _resolve(material_ref)
+        if inventory_manifest and not output_file:
+            raise ValueError("Authenticated inventory conversion requires output_file")
+        journal = (getattr(tool_context.agent.callback_handler, "tool_outcome_journal", None)
+                   if tool_context is not None else None)
+        crawl_file = f"{output_file}.katana.jsonl" if output_file else None
+        result = crawl(entry.values, target, {"output_file": crawl_file} if crawl_file else {},
+                       journal=journal, authentication={
+            "operation_id": entry.owner[0], "task_uid": entry.owner[1],
+            "credential_id": entry.credential_id, "target": entry.values["target"],
+        })
+        publication = None
+        if inventory_manifest:
+            from modules.tools.recon_inventory_manifest import (
+                recon_output_to_inventory_manifest,
+                resolve_inventory_target,
+            )
+
+            resolved_target, target_id = resolve_inventory_target(target)
+            publication = recon_output_to_inventory_manifest(
+                source_artifact=crawl_file, output_file=inventory_manifest, source_format="katana",
+                target=resolved_target, target_id=target_id,
+            )
+        records = []
+        for line in result["output"].splitlines():
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(record, dict):
+                endpoint = record.get("request", {}).get("endpoint")
+                if endpoint:
+                    records.append(endpoint)
+        endpoints = list(dict.fromkeys(records))
+        results = {
+            "target": target, "recon_type": recon_type, "subdomains": [], "live_hosts": [target],
+            "technologies": [], "endpoints": endpoints,
+            "js_files": [value for value in endpoints if urlparse(value).path.endswith(".js")],
+            "parameters": sorted({key for value in endpoints for key in parse_qs(urlparse(value).query)}),
+            "intelligence": {}, "errors": [], "next_steps": [], "recommendations": [],
+            "meta": {"format": "recon_result_v1", "generated_by": "specialized_recon_orchestrator",
+                     "authentication": {"credential_id": entry.credential_id, "mode": "authenticated"},
+                     "limits": result["limits"], "coverage": {"endpoints_discovered": len(endpoints)},
+                     "crawl_output_file": crawl_file},
+        }
+        from modules.utils.redaction import redact
+
+        if publication is not None:
+            results["inventory_manifest"] = publication
+        results["crawl_artifact_ref"] = f"artifact:{os.path.abspath(crawl_file)}" if crawl_file else None
+        result_str = json.dumps(redact(results))
+        _write_result_file(output_file, result_str)
+        return result_str
     if not target:
         raise ValueError("target is required")
 
@@ -835,7 +896,7 @@ def _advanced_subdomain_enum(target: str, errors: list[dict[str, Any]] | None = 
     # Method 4: Certificate transparency fallback using requests
     try:
         url = f"https://crt.sh/?q=%.{target}&output=json"
-        resp = requests.get(url, timeout=30, verify=False, proxies=resolve_request_proxies())
+        resp = requests.get(url, timeout=30, verify=False, proxies=resolve_request_proxies(url=url))
         if resp.ok and resp.text:
             try:
                 cert_data = resp.json()
@@ -909,11 +970,11 @@ def _analyze_live_hosts(hosts: list[str], errors: list[dict[str, Any]] | None = 
                         live_analysis["technologies"].append(str(tech).lower())
     else:
         # Fallback to simple requests checks
-        proxies = resolve_request_proxies()
         for host in hosts[:LIVE_HOSTS_LIMIT]:  # Limit to first 10 for performance
             for protocol in ["https", "http"]:
                 try:
                     test_url = f"{protocol}://{host}"
+                    proxies = resolve_request_proxies(url=test_url)
                     # HEAD first, then GET as fallback (some servers block HEAD)
                     try:
                         r = requests.head(test_url, timeout=5, verify=False, allow_redirects=True, proxies=proxies)

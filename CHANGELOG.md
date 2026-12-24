@@ -2,6 +2,13 @@
 
 ### Features
 
+- Add `inventory_from_browser_observations` to convert session-bound HAR and rendered-HTML artifacts into a validated inventory manifest, with bound discovery context, provenance-aware merging, secret masking, and per-source conversion lineage.
+- Align assembled prompts with controller-owned lineage, identity verification, and deterministic evidence-repair routing, removing agent-managed bookkeeping.
+- Detect rejected credentials, invalidate them, and schedule same-role replacement instead of retrying rejected logins.
+- Treat verified-identity access denial as a satisfied interactive-discovery observation when identity and cited evidence are re-verified.
+- Record producer artifact lineage and validate inventory evidence through complete producer chains to identity-bound execution evidence.
+- Add optional Arize Phoenix observability alongside Langfuse (opt-in via `ENABLE_PHOENIX=true` and the `phoenix` Compose profile).
+- Configure independent chat and embedding endpoints and credentials.
 - Add a web technique for image metadata extraction, manipulation and synthetic fixture creation
   with ImageMagick and ExifTool, including controlled downstream application injection tests.
 - Upgrade Stagehand to >=4.5.0,<5 with provider callbacks, schema validation, and JSON repair fallback.
@@ -23,6 +30,15 @@
 
 ### Fixes
 
+- Honor `NO_PROXY` when resolving request proxies, so loopback and other bypass-listed hosts are not sent through a configured proxy.
+- Fail only the affected task when a stored execution gap's identity is no longer assigned instead of terminating the operation.
+- Imply `--continue` when `--reset-failed` or `--reset-phases` is passed, so reset-only invocations resume the latest operation for the target.
+- Degrade report generation when report inputs are unavailable: degrade individual plan, task, finding-record, credential-usage, and evidence reads, retry acceptance results through a read-only/immutable fallback (immutable reads marked checkpointed-only), and explicitly mark unavailable enrichment or evidence instead of reporting no evidence collected.
+- Fail closed immediately when the acceptance store is unavailable during task creation instead of retrying proposal generation.
+- Make runtime SQLite recovery fail safely without an external `sqlite3` executable: tolerate vanishing sidecars, bound duplicate recovery attempts, and preserve the original error when recovery fails.
+- Accept lineage-bound inventory manifests produced from retained browser captures during interactive-discovery recovery, and offer the browser-observation converter in publication-only recovery.
+- Reject execution gaps that invent requirement or item IDs, with errors naming the frozen requirement and item options and the required gap fields.
+- Keep the full non-browser tool set and the cycle's normal run policy after the interactive discovery ceiling, while browser and authenticated tools remain bounded.
 - Spool continuous HAR entries to disk, publish atomically, and bound queued captures and retained response bodies.
 - Bound shell stdout/stderr previews and saved capture sizes; pretty-print continuous browser HAR output.
 - Include Chromium process logs in the forensics skill's browser failure investigation playbook.
@@ -48,6 +64,8 @@
   for a hypothesis deliverable. Preserve historical acceptance contracts when repairing missing output.
 - Reuse terminal authentication discovery gaps until relevant inputs change or the prerequisite is explicitly reset;
   invalidate approvals when their observation artifacts change or become unavailable.
+- Reduce Python test-suite wall-clock time by mocking external recon tools, making browser delays injectable, and running
+  CI tests in parallel with pytest-xdist.
 
 ## v0.10.0
 

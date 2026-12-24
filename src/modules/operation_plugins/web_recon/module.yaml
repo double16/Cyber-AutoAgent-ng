@@ -15,6 +15,13 @@ supported_targets:
   - api-endpoint
   - authentication-service
 tools:
+  - client_bundle_inventory
+  - api_manifest_inventory
+  - inventory_from_browser_observations
+  - mapping_fetch_artifact
+  - authenticated_mapping_tool
+  - prepare_mapping_authentication
+  - invoke_authenticated_tool
   - http_request
   - 'browser_*'
   - '*_search'
@@ -32,7 +39,7 @@ planning:
       technique_contexts: [reconnaissance]
     - phase_id: 2
       task_creation_mode: snapshot_dependent
-      technique_contexts: [vulnerability_verification]
+      technique_contexts: [reconnaissance]
     - phase_id: 3
       task_creation_mode: snapshot_dependent
       technique_contexts: [reconnaissance]
@@ -64,15 +71,12 @@ planning:
     - phase_id: 2
       mode: fanout
       exclude_public_static_assets: true
-      min_mapping_tasks: 3
+      min_mapping_tasks: 2
       mapping_workstreams:
         - unauthenticated_posture
         - authenticated_access_coverage
-        - read_only_authorization_comparison
       authentication_matrix_workstreams:
         authenticated_access_coverage: [none]
-        read_only_authorization_comparison: [account, role]
       required_methods_by_workstream:
         unauthenticated_posture: [request, analyze]
         authenticated_access_coverage: [request, analyze]
-        read_only_authorization_comparison: [request, analyze]

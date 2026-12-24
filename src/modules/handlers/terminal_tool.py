@@ -24,6 +24,7 @@ class TerminalToolHook(HookProvider):
         self.successful_tools: set[str] = set()
         self.called_tools: set[str] = set()
         self.tool_count = 0
+        self.inspection_count = 0
         self.checkpoint_count = 0
         self.progress_key = ""
 
@@ -33,6 +34,7 @@ class TerminalToolHook(HookProvider):
         self.successful_tools.clear()
         self.called_tools.clear()
         self.tool_count = 0
+        self.inspection_count = 0
         self.checkpoint_count = 0
         self.progress_key = policy.progress_key() if policy.progress_key else ""
 
@@ -65,6 +67,17 @@ class TerminalToolHook(HookProvider):
 
     def _before_tool(self, event: BeforeToolCallEvent) -> None:
         """Cancel queued calls after a terminal result in this sequential batch."""
+        policy = self.policy
+        if (policy is not None and policy.inspection_classifier
+                and event.tool_use.get("name") not in policy.recovery_allowed_tool_names):
+            event.cancel_tool = "Tool unavailable during publication closure; use the listed closure tools."
+            return
+        if (policy is not None and policy.max_inspection_calls
+                and self.inspection_count >= policy.max_inspection_calls
+                and (policy.inspection_classifier(event.tool_use) if policy.inspection_classifier
+                     else event.tool_use.get("name") in policy.inspection_tool_names)):
+            event.cancel_tool = "Inspection limit reached; edit, validate, and record acceptance using retained evidence."
+            return
         state = event.invocation_state.get("request_state")
         if isinstance(state, dict) and any(
             key in state
@@ -81,6 +94,8 @@ class TerminalToolHook(HookProvider):
                     "successful tool calls without publication progress. Return control to the workflow controller "
                     "for the publication-only pass; this checkpoint does not mark the task complete."
                 )
+            elif isinstance(terminal, dict) and terminal.get("reason") == "tool_limit_exhausted":
+                event.cancel_tool = "Tool-call limit exhausted; return control without claiming completion."
             else:
                 event.cancel_tool = "Worker completed; return control to the workflow controller."
 
@@ -88,8 +103,19 @@ class TerminalToolHook(HookProvider):
         policy = self.policy
         if policy is None:
             return False
+        if (policy.max_inspection_calls and self.inspection_count >= policy.max_inspection_calls
+                and (policy.inspection_classifier(event.tool_use) if policy.inspection_classifier
+                    else tool_name in policy.inspection_tool_names)):
+            # Canceled inspection attempts must not consume publication closure calls.
+            return False
+        if (policy.inspection_classifier and tool_name not in policy.recovery_allowed_tool_names):
+            return False
         self.called_tools.add(tool_name)
-        if tool_name not in policy.ignored_terminal_tool_names:
+        if (policy.inspection_classifier(event.tool_use) if policy.inspection_classifier
+                    else tool_name in policy.inspection_tool_names):
+            self.inspection_count += 1
+        if (tool_name not in policy.ignored_terminal_tool_names
+                and not (policy.inspection_classifier and policy.inspection_classifier(event.tool_use))):
             self.tool_count += 1
         success = _result_success(event.result, event.exception)
         if success:
@@ -110,12 +136,20 @@ class TerminalToolHook(HookProvider):
             satisfied = any(matches) if policy.required_tool_match == "any" else all(matches)
             if satisfied and self.tool_count >= policy.min_tool_calls:
                 reason = policy.terminal_reason
+        if (not reason and policy.stop_after_inspection and policy.max_inspection_calls
+                and self.inspection_count >= policy.max_inspection_calls):
+            reason = "inspection_limit_reached"
+        if not reason and policy.max_tool_calls and self.tool_count >= policy.max_tool_calls:
+            reason = "tool_limit_exhausted"
         if not reason:
             return False
         state = event.invocation_state.setdefault("request_state", {})
         if isinstance(state, dict):
             state["stop_event_loop"] = True
             state[POLICY_TERMINAL_STATE_KEY] = {"reason": reason}
+            if reason == "tool_limit_exhausted":
+                state[POLICY_TERMINAL_STATE_KEY]["tool_calls"] = self.tool_count
+                state[POLICY_TERMINAL_STATE_KEY]["inspection_calls"] = self.inspection_count
         return True
 
     def _after_tool(self, event: AfterToolCallEvent) -> None:
@@ -133,8 +167,10 @@ class TerminalToolHook(HookProvider):
         try:
             payload: Any = json.loads(_result_text(event.result))
         except (json.JSONDecodeError, TypeError):
+            self._policy_terminal(event, tool_name)
             return
         if not isinstance(payload, dict) or payload.get("complete") is not True:
+            self._policy_terminal(event, tool_name)
             return
         request_state = event.invocation_state.setdefault("request_state", {})
         if isinstance(request_state, dict):

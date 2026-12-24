@@ -49,9 +49,9 @@ import os
 import re
 import shutil
 import sqlite3
-import subprocess
 import tempfile
 import threading
+import time
 import uuid
 from collections.abc import Callable, Iterable
 from contextlib import closing
@@ -70,7 +70,6 @@ from typing import (  # noqa: UP035 - `List` preserves a runtime tool schema con
 )
 from urllib.parse import parse_qsl, urljoin, urlsplit, urlunsplit
 
-import litellm
 import yaml
 from langchain_aws import BedrockEmbeddings
 from langchain_google_genai import GoogleGenerativeAIEmbeddings
@@ -91,12 +90,17 @@ from qdrant_client import QdrantClient
 from qdrant_client.http import models as qdrant_models
 from strands import tool
 
-from modules.authentication_requirements import AuthenticationRequirement, validate_comparison_requirement
+from modules.authentication_requirements import (
+    AuthenticationRequirement,
+    normalize_role_declarations,
+    validate_comparison_requirement,
+)
 from modules.config.system.logger import get_logger
 from modules.config.types import get_default_base_dir
 from modules.handlers.utils import filter_none_values, sanitize_toon_value
 from modules.storage import SQLiteMigrationRunner
 from modules.storage.credential_encryption import CredentialEncryptionError, CredentialPayloadCipher
+from modules.storage.embeddings import LiteLLMEmbeddings as _LiteLLMEmbeddings
 from modules.storage.qdrant import QDRANT_WRITE_LOCK as _QDRANT_WRITE_LOCK
 from modules.storage.workflow_json import (
     StoredWorkflowDataError,
@@ -213,6 +217,7 @@ def current_workflow_tasks(tasks: Iterable["Task"]) -> list["Task"]:
 
 DISCOVERY_PROCEDURE_LIMIT_KEYS = (
     "max_duration_minutes",
+    "max_elapsed_duration_minutes",
     "max_requests",
     "max_items",
     "max_depth",
@@ -451,6 +456,9 @@ def inventory_manifest_contract_text() -> str:
         "items must be a non-empty list with unique IDs; every item requires non-empty id, target_id, value, "
         f"kind ({kinds}), and an optional attributes object; unassessed_gaps must be a list. "
         "The extraction summary is controller-owned and may be omitted by the producer. "
+        "Optional attributes.role_declarations is a list of {role, evidence_refs} objects scoped by target_id. "
+        "Each role is non-empty and needs current-operation artifact evidence references. Declarations describe "
+        "observed application roles, not credentials, sessions, access policy, or proposed identity prerequisites. "
         "Put item metadata in attributes, not in a metadata field. Optional attributes.interaction is protocol-neutral "
         "and may contain interface, operations, inputs, success_signals, failure_signals, evidence_refs, "
         "operation_provenance (observed|inferred), operation_provenance_by_operation "
@@ -567,6 +575,8 @@ class ExecutionRequirement:
     id: str
     description: str
     subject_ref: str
+    capabilities: tuple[str, ...] = ()
+    item_ids: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         normalized_id = re.sub(r"\s+", "-", str(self.id or "").strip().lower())
@@ -576,6 +586,10 @@ class ExecutionRequirement:
             raise ValueError("execution requirement description required")
         if not str(self.subject_ref or "").strip():
             raise ValueError("execution requirement subject_ref required")
+        for name, values in (("capabilities", self.capabilities), ("item_ids", self.item_ids)):
+            if not isinstance(values, (tuple, list)) or any(not isinstance(v, str) or not v.strip() for v in values):
+                raise ValueError(f"execution requirement {name} must contain nonempty strings")
+            object.__setattr__(self, name, tuple(dict.fromkeys(values)))
         object.__setattr__(self, "id", normalized_id)
         object.__setattr__(self, "description", str(self.description).strip())
         object.__setattr__(self, "subject_ref", str(self.subject_ref).strip())
@@ -590,10 +604,17 @@ class ExecutionRequirement:
             id=str(obj.get("id", "")),
             description=str(obj.get("description", "")),
             subject_ref=str(obj.get("subject_ref", "")),
+            capabilities=obj.get("capabilities", ()),
+            item_ids=obj.get("item_ids", ()),
         )
 
-    def to_dict(self) -> dict[str, str]:
-        return {"id": self.id, "description": self.description, "subject_ref": self.subject_ref}
+    def to_dict(self) -> dict[str, Any]:
+        value = {"id": self.id, "description": self.description, "subject_ref": self.subject_ref}
+        if self.capabilities:
+            value["capabilities"] = list(self.capabilities)
+        if self.item_ids:
+            value["item_ids"] = list(self.item_ids)
+        return value
 
 
 @dataclass(frozen=True)
@@ -681,6 +702,9 @@ class DiscoveryProcedure:
             if not isinstance(value, int) or value <= 0:
                 raise ValueError("discovery procedure limits must be positive integers")
             limits[name] = value
+        if ("max_elapsed_duration_minutes" in limits
+                and limits["max_elapsed_duration_minutes"] < limits.get("max_duration_minutes", 2)):
+            raise ValueError("hard elapsed duration must be at least the base duration")
         if self.stop_condition != "first_limit_reached":
             raise ValueError("discovery procedure stop_condition must be first_limit_reached")
         if self.gap_policy != "record_unassessed":
@@ -1774,10 +1798,28 @@ class SQLiteApplicationStore:
 
         return recovered_call
 
-    def __init__(self, db_path: str, logical_target: str, read_only: bool = False):
+    def __init__(
+        self,
+        db_path: str,
+        logical_target: str,
+        read_only: bool = False,
+        *,
+        max_runtime_recoveries: int = 3,
+        runtime_recovery_cooldown_seconds: float = 60.0,
+        runtime_recovery_clock: Callable[[], float] | None = None,
+    ):
+        if max_runtime_recoveries < 0:
+            raise ValueError("max_runtime_recoveries must not be negative")
+        if runtime_recovery_cooldown_seconds < 0:
+            raise ValueError("runtime_recovery_cooldown_seconds must not be negative")
         self.db_path = db_path
         self.logical_target = logical_target
         self.read_only = read_only
+        self._max_runtime_recoveries = max_runtime_recoveries
+        self._runtime_recovery_cooldown_seconds = runtime_recovery_cooldown_seconds
+        self._runtime_recovery_clock = runtime_recovery_clock or time.monotonic
+        self._runtime_recovery_attempts = 0
+        self._runtime_recovery_last_attempt_at: float | None = None
         self._credential_cipher = CredentialPayloadCipher.from_environment()
         self._lock = threading.RLock()
         self._terminal_operations: set[str] = set()
@@ -1789,29 +1831,64 @@ class SQLiteApplicationStore:
             self._initialize_writable_database()
 
     def _recover_runtime_database(self, error: Exception) -> bool:
-        """Attempt one fail-closed repair after a live SQLite failure."""
+        """Attempt one fail-closed repair after a live SQLite failure.
+
+        Recovery attempts are bounded per store: after
+        ``max_runtime_recoveries`` unsuccessful attempts, further attempts are
+        skipped (without taking another backup) until the cooldown elapses.
+        A successful recovery resets the budget. Exhausting the budget still
+        fails closed: the caller re-raises the original error.
+        """
 
         if self.read_only or self._runtime_recovery_in_progress:
             return False
+        now = self._runtime_recovery_clock()
+        if self._max_runtime_recoveries <= 0 or (
+            self._runtime_recovery_attempts >= self._max_runtime_recoveries
+            and (
+                self._runtime_recovery_last_attempt_at is None
+                or now - self._runtime_recovery_last_attempt_at < self._runtime_recovery_cooldown_seconds
+            )
+        ):
+            logger.warning(
+                "SQLite runtime recovery budget exhausted database=%s attempts=%s max=%s "
+                "original_error=%s: %s",
+                Path(self.db_path).name,
+                self._runtime_recovery_attempts,
+                self._max_runtime_recoveries,
+                type(error).__name__,
+                error,
+            )
+            return False
+        self._runtime_recovery_attempts += 1
+        self._runtime_recovery_last_attempt_at = now
         self._runtime_recovery_in_progress = True
         try:
             backup = self._backup_database_for_recovery()
             recovered = self._recover_database()
             integral = recovered and self._sqlite_integrity_check(self.db_path).lower() == "ok"
+            if integral:
+                self._runtime_recovery_attempts = 0
+                self._runtime_recovery_last_attempt_at = None
             logger.warning(
-                "SQLite runtime recovery database=%s backup=%s recovered=%s error=%s",
+                "SQLite runtime recovery database=%s backup=%s recovered=%s original_error=%s: %s",
                 Path(self.db_path).name,
                 backup.name,
                 integral,
                 type(error).__name__,
+                error,
+                exc_info=(type(error), error, error.__traceback__),
             )
             return integral
         except (OSError, sqlite3.DatabaseError) as recovery_error:
             logger.error(
-                "SQLite runtime recovery failed database=%s original=%s recovery=%s",
+                "SQLite runtime recovery failed database=%s original_error=%s: %s recovery_error=%s: %s",
                 Path(self.db_path).name,
                 type(error).__name__,
+                error,
                 type(recovery_error).__name__,
+                recovery_error,
+                exc_info=True,
             )
             return False
         finally:
@@ -1842,7 +1919,14 @@ class SQLiteApplicationStore:
         return source.with_name(f"{source.stem}.corrupt-{timestamp}{source.suffix}")
 
     def _backup_database_for_recovery(self) -> Path:
-        """Preserve the database and sidecars before an automatic recovery attempt."""
+        """Preserve the database and sidecars before an automatic recovery attempt.
+
+        The main file is copied first. Sidecars are best-effort: a sidecar
+        that vanishes between the existence check and the copy (for example
+        when the last connection checkpoints and removes it) must not abort
+        recovery, so a ``FileNotFoundError`` for a sidecar is logged and
+        skipped while the remaining sidecars are still attempted.
+        """
 
         source = Path(self.db_path)
         backup = self._recovery_backup_path(self.db_path)
@@ -1850,12 +1934,66 @@ class SQLiteApplicationStore:
             shutil.copy2(source, backup)
         for suffix in ("-wal", "-shm", "-journal"):
             sidecar = Path(f"{source}{suffix}")
-            if sidecar.exists():
+            if not sidecar.exists():
+                continue
+            try:
                 shutil.copy2(sidecar, Path(f"{backup}{suffix}"))
+            except FileNotFoundError:
+                logger.warning(
+                    "SQLite recovery sidecar vanished before backup database=%s sidecar=%s",
+                    Path(self.db_path).name,
+                    suffix,
+                )
         return backup
 
+    @staticmethod
+    def _dump_database_for_recovery(source: Path) -> str:
+        """Dump ``source`` with Python's sqlite3 module, without an external CLI.
+
+        The source and any sidecars are first copied to a private temporary
+        directory, because opening a WAL database can checkpoint, recover,
+        or remove its sidecars; dumping the copy leaves the original files
+        untouched when a recovery candidate later fails validation. A
+        normal read of the copy is tried first so uncheckpointed WAL
+        content is kept when it is readable. If that fails (for example a
+        damaged WAL or shared-memory sidecar), fall back to an immutable,
+        main-file-only read, which salvages checkpointed data. Raise the
+        last error when neither read can produce a dump.
+        """
+
+        with tempfile.TemporaryDirectory(prefix=f"{source.stem}.dump-", dir=source.parent) as dump_dir:
+            copy = Path(dump_dir) / source.name
+            shutil.copy2(source, copy)
+            for suffix in ("-wal", "-shm", "-journal"):
+                sidecar = Path(f"{source}{suffix}")
+                try:
+                    if sidecar.exists():
+                        shutil.copy2(sidecar, Path(f"{copy}{suffix}"))
+                except FileNotFoundError:
+                    continue
+            last_error: Exception = sqlite3.DatabaseError(f"unable to dump database for recovery: {source}")
+            for connect in (
+                lambda: sqlite3.connect(str(copy)),
+                lambda: sqlite3.connect(f"{copy.resolve().as_uri()}?immutable=1", uri=True),
+            ):
+                try:
+                    with closing(connect()) as connection:
+                        return "\n".join(connection.iterdump())
+                except (sqlite3.DatabaseError, OSError) as error:
+                    last_error = error
+            raise last_error
+
     def _recover_database(self) -> bool:
-        """Recover the current database through sqlite3 .recover and atomically validate the result."""
+        """Recover the current database via a Python iterdump and validate the result atomically.
+
+        The dump is restored into a temporary candidate, migrated,
+        checkpointed, integrity-checked, and validated before it replaces
+        the source, so a candidate that fails any check leaves the source
+        and its sidecars untouched. Dump or restore failures return
+        ``False`` (matching the previous non-zero CLI exit handling);
+        workflow-record validation errors propagate. No ``sqlite3``
+        executable is required.
+        """
 
         source = Path(self.db_path)
         with tempfile.NamedTemporaryFile(
@@ -1863,22 +2001,16 @@ class SQLiteApplicationStore:
         ) as temporary:
             recovered_path = Path(temporary.name)
         try:
-            recovered_sql = subprocess.run(
-                ["sqlite3", str(source), ".recover"],
-                check=False,
-                capture_output=True,
-                text=True,
-            )
-            if recovered_sql.returncode != 0 or not recovered_sql.stdout.strip():
+            try:
+                recovered_sql = self._dump_database_for_recovery(source)
+            except (sqlite3.DatabaseError, OSError):
                 return False
-            restored = subprocess.run(
-                ["sqlite3", str(recovered_path)],
-                input=recovered_sql.stdout,
-                check=False,
-                capture_output=True,
-                text=True,
-            )
-            if restored.returncode != 0:
+            if not recovered_sql.strip() or "CREATE TABLE" not in recovered_sql.upper():
+                return False
+            try:
+                with closing(sqlite3.connect(recovered_path)) as connection, connection:
+                    connection.executescript(recovered_sql)
+            except (sqlite3.DatabaseError, OSError):
                 return False
             SQLiteMigrationRunner(str(recovered_path)).migrate()
             with closing(sqlite3.connect(recovered_path)) as connection, connection:
@@ -1891,6 +2023,8 @@ class SQLiteApplicationStore:
             os.replace(recovered_path, source)
             return True
         finally:
+            for suffix in ("-wal", "-shm", "-journal"):
+                Path(f"{recovered_path}{suffix}").unlink(missing_ok=True)
             recovered_path.unlink(missing_ok=True)
 
     @classmethod
@@ -1954,11 +2088,13 @@ class SQLiteApplicationStore:
             if not recovered:
                 self._replace_with_fresh_database()
             logger.warning(
-                "SQLite initialization recovery database=%s backup=%s recovered=%s error=%s",
+                "SQLite initialization recovery database=%s backup=%s recovered=%s error=%s: %s",
                 Path(self.db_path).name,
                 backup.name,
                 recovered,
                 type(error).__name__,
+                error,
+                exc_info=(type(error), error, error.__traceback__),
             )
             if self._sqlite_integrity_check(self.db_path).lower() != "ok":
                 raise RuntimeError("SQLite initialization recovery did not produce an integral database")
@@ -3222,6 +3358,24 @@ class SQLiteApplicationStore:
                     json.dumps(task.target_ids),
                 ))
 
+    def reset_interrupted_tasks(self, operation_id: str) -> list[dict[str, Any]]:
+        """Atomically queue interrupted work before a new controller session starts."""
+        with self._lock, closing(self._connect()) as conn, conn:
+            self._require_operation_writable(operation_id)
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute(
+                "SELECT task_uid, phase FROM tasks WHERE logical_target = ? "
+                "AND operation_id = ? AND status = 'active'",
+                (self.logical_target, operation_id),
+            ).fetchall()
+            conn.execute(
+                "UPDATE tasks SET status = 'pending', status_reason = ?, updated_at = ? "
+                "WHERE logical_target = ? AND operation_id = ? AND status = 'active'",
+                ("Interrupted work queued for resumed session", datetime.now().isoformat(),
+                 self.logical_target, operation_id),
+            )
+        return [{"task_uid": row[0], "phase": row[1]} for row in rows]
+
     def patch_task(
         self,
         operation_id: str,
@@ -3664,17 +3818,8 @@ class SQLiteApplicationStore:
                 ],
             )
 
-    def get_acceptance_results(self, operation_id: str, task_uid: str) -> list[AcceptanceResult]:
-        """Return the current acceptance ledger for one task."""
-
-        with self._lock, closing(self._connect()) as conn, conn:
-            rows = conn.execute(
-                "SELECT criterion_id, status, disposition, summary, evidence_refs, coverage "
-                "FROM task_acceptance_results WHERE logical_target = ? "
-                "AND operation_id = ? AND task_uid = ? "
-                "ORDER BY criterion_id",
-                (self.logical_target, operation_id, task_uid),
-            ).fetchall()
+    @staticmethod
+    def _acceptance_results_from_rows(rows: Any) -> list[AcceptanceResult]:
         return [
             AcceptanceResult(
                 criterion_id=row[0],
@@ -3686,6 +3831,42 @@ class SQLiteApplicationStore:
             )
             for row in rows
         ]
+
+    def get_acceptance_results(self, operation_id: str, task_uid: str) -> list[AcceptanceResult]:
+        """Return the current acceptance ledger for one task."""
+
+        with self._lock, closing(self._connect()) as conn, conn:
+            rows = conn.execute(
+                "SELECT criterion_id, status, disposition, summary, evidence_refs, coverage "
+                "FROM task_acceptance_results WHERE logical_target = ? "
+                "AND operation_id = ? AND task_uid = ? "
+                "ORDER BY criterion_id",
+                (self.logical_target, operation_id, task_uid),
+            ).fetchall()
+        return self._acceptance_results_from_rows(rows)
+
+    def _get_acceptance_results_immutable(self, operation_id: str, task_uid: str) -> list[AcceptanceResult]:
+        """Read acceptance results from the main database file only.
+
+        ``immutable=1`` ignores ``-wal``/``-shm``/``-journal`` sidecars, so
+        checkpointed data can be salvaged when a read-only open cannot create
+        shared-memory files. This never writes to the database. Because
+        uncheckpointed WAL records are invisible to this read, the result may
+        be partial; callers must surface it as a checkpointed-only read rather
+        than a complete acceptance ledger.
+        """
+
+        with closing(
+            sqlite3.connect(f"{Path(self.db_path).resolve().as_uri()}?immutable=1", uri=True)
+        ) as conn:
+            rows = conn.execute(
+                "SELECT criterion_id, status, disposition, summary, evidence_refs, coverage "
+                "FROM task_acceptance_results WHERE logical_target = ? "
+                "AND operation_id = ? AND task_uid = ? "
+                "ORDER BY criterion_id",
+                (self.logical_target, operation_id, task_uid),
+            ).fetchall()
+        return self._acceptance_results_from_rows(rows)
 
     def has_acceptance_memory_publication(
         self,
@@ -4304,6 +4485,52 @@ def _get_database_store(read_only: bool | None = None) -> ApplicationStore:
             read_only=requested_read_only,
         )
     return _DATABASE_STORE
+
+
+def _fresh_read_only_application_store() -> ApplicationStore:
+    """Construct a fresh read-only store without disturbing the shared store.
+
+    Unlike ``_get_database_store(read_only=True)``, this does not replace the
+    cached store, so a later mutable access does not need to re-initialise or
+    recover the database. Read-only construction performs no migration,
+    recovery, or writes.
+    """
+
+    config = _MEMORY_CONFIG or {}
+    logical_target = str(
+        config.get("logical_target") or config.get("target_name") or "default_target"
+    )
+    return create_application_store(
+        _application_database_path(config),
+        logical_target=logical_target,
+        read_only=True,
+    )
+
+
+def list_task_acceptance_results_read_only(
+    operation_id: str, task_uid: str
+) -> tuple[list[AcceptanceResult], str]:
+    """Return acceptance results through a fresh read-only store.
+
+    Report-only degradation path. Tries a read-only (``mode=ro``) store
+    first, then an immutable main-file-only read when that open fails (for
+    example when WAL shared-memory files cannot be created). Neither attempt
+    uses the shared mutable store or triggers migration/recovery. The
+    immutable attempt's error propagates when both attempts fail so the
+    caller can mark acceptance enrichment unavailable.
+
+    Returns ``(results, source)`` where ``source`` is ``"read_only_fallback"``
+    for a complete read-only read or ``"immutable_fallback"`` for a
+    main-file-only read. The immutable read ignores ``-wal``/``-shm``/
+    ``-journal`` sidecars and may therefore miss uncheckpointed WAL data, so
+    callers must not present it as a complete read.
+    """
+
+    store = _fresh_read_only_application_store()
+    try:
+        return store.get_acceptance_results(operation_id, task_uid), "read_only_fallback"
+    except (sqlite3.DatabaseError, OSError):
+        return store._get_acceptance_results_immutable(operation_id, task_uid), "immutable_fallback"
 
 
 def persist_operation_model_metrics(
@@ -6928,6 +7155,7 @@ class _StrictTaskWireModel(BaseModel):
 
 
 class TaskProposalLimits(_StrictTaskWireModel):
+    max_elapsed_duration_minutes: PositiveInt | None = None
     max_duration_minutes: PositiveInt | None = None
     max_requests: PositiveInt | None = None
     max_items: PositiveInt | None = None
@@ -7246,6 +7474,7 @@ class TaskProposalValidationError(ValueError):
         message: str,
         *,
         proposal_index: int | None = None,
+        affected_proposal_indexes: list[int] | None = None,
         criterion_index: int | None = None,
         criterion_id: str = "",
         criterion_description: str = "",
@@ -7258,7 +7487,11 @@ class TaskProposalValidationError(ValueError):
             "criterion_description": criterion_description,
             "source": source,
         }
+        if affected_proposal_indexes is not None:
+            self.diagnostic["affected_proposal_indexes"] = affected_proposal_indexes
         detail_parts = [message]
+        if affected_proposal_indexes is not None:
+            detail_parts.append(f"affected_proposal_indexes={affected_proposal_indexes}")
         if proposal_index is not None:
             detail_parts.append(f"proposal_index={proposal_index}")
         if criterion_index is not None:
@@ -7306,6 +7539,18 @@ class TaskProposalRepairGuard:
 
         diagnostic = getattr(error, "diagnostic", {})
         proposal_index = diagnostic.get("proposal_index") if isinstance(diagnostic, dict) else None
+        if isinstance(diagnostic, dict) and "affected_proposal_indexes" in diagnostic:
+            indexes = diagnostic["affected_proposal_indexes"]
+            if (
+                isinstance(indexes, list) and indexes
+                and all(type(index) is int and 0 <= index < len(self.baseline) for index in indexes)
+                and len(set(indexes)) == len(indexes)
+            ):
+                self.valid_indexes.difference_update(indexes)
+            else:
+                self.valid_indexes.clear()
+                self.baseline.clear()
+            return
         if type(proposal_index) is int and 0 <= proposal_index < len(self.baseline):
             self.valid_indexes.discard(proposal_index)
         else:
@@ -8142,8 +8387,6 @@ def _reconcile_inventory_manifest(path: str, manifest: dict[str, Any]) -> dict[s
         "candidate_count": len(candidates),
         "added_count": added,
     }
-    if added:
-        _write_inventory_manifest_atomically(path, manifest)
     return manifest
 
 
@@ -8271,17 +8514,53 @@ def _normalize_inventory_interaction(item_id: str, attributes: dict[str, Any]) -
     return changed
 
 
+class PublicationValidationError(ValueError):
+    """A publication requires artifact correction before acceptance can be recorded."""
+
+    def __init__(self, message: str, diagnostics: list[dict[str, Any]]):
+        super().__init__(message)
+        self.diagnostics = diagnostics
+
+
+def _publish_inventory_snapshot(reference: str, manifest: dict[str, Any]) -> str:
+    """Publish a transformed inventory without overwriting its source."""
+    source = _artifact_path_from_ref(reference)
+    with open(source, encoding="utf-8") as stream:
+        if json.load(stream) == manifest:
+            return canonical_artifact_reference(reference)
+    canonical = json.dumps(manifest, sort_keys=True, separators=(",", ":"))
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    directory = os.path.join(_operation_output_root(), "artifacts", "inventory_snapshots")
+    os.makedirs(directory, exist_ok=True)
+    destination = os.path.join(directory, f"{digest}.json")
+    if os.path.exists(destination):
+        with open(destination, encoding="utf-8") as stream:
+            if json.load(stream) != manifest:
+                raise ValueError(f"Inventory snapshot collision: {destination}")
+    else:
+        _write_inventory_manifest_atomically(destination, manifest)
+    published = canonical_artifact_reference(destination)
+    logger.info("Published inventory snapshot source=%s output=%s sha256=%s", reference, published, digest)
+    return published
+
+
 def _load_inventory_manifest(
     reference: str,
     *,
     reconcile: bool = False,
-    persist_normalization: bool = True,
+    persist_normalization: bool = False,
+    document: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], str]:
+    """Read a normalized compatibility view without writing the source.
+
+    persist_normalization remains accepted for legacy callers; publication is explicit.
+    reconcile adds retained discoveries to the returned view only.
+    """
     path = _artifact_path_from_ref(reference)
     try:
         with open(path, "rb") as manifest_file:
             raw_manifest = manifest_file.read()
-        manifest = json.loads(raw_manifest)
+        manifest = json.loads(raw_manifest) if document is None else json.loads(json.dumps(document))
     except (OSError, json.JSONDecodeError) as error:
         raise ValueError(f"Invalid inventory manifest: {reference}") from error
     if not isinstance(manifest, dict):
@@ -8295,9 +8574,7 @@ def _load_inventory_manifest(
     except Exception:
         target_values = {}
     items = manifest.get("items")
-    normalized_root = False
-    if _normalize_inventory_target_ids(items, target_values):
-        normalized_root = True
+    _normalize_inventory_target_ids(items, target_values)
     removed_count = 0
     if isinstance(items, list):
         filtered_items = [item for item in items if not _is_out_of_scope_inventory_item(item, target_values)]
@@ -8305,7 +8582,6 @@ def _load_inventory_manifest(
         if removed_count:
             manifest["items"] = filtered_items
             items = filtered_items
-            normalized_root = True
     gaps = manifest.get("unassessed_gaps")
     missing_schema_version = "schema_version" not in manifest
     compatibility_shape = (
@@ -8320,9 +8596,6 @@ def _load_inventory_manifest(
     )
     if missing_schema_version and compatibility_shape:
         manifest["schema_version"] = INVENTORY_MANIFEST_SCHEMA_VERSION
-        normalized_root = True
-    if normalized_root and persist_normalization:
-        _write_inventory_manifest_atomically(path, manifest)
     if removed_count:
         logger.info(
             "Removed out-of-scope inventory items reference=%s removed_count=%d",
@@ -8352,7 +8625,6 @@ def _load_inventory_manifest(
         )
     allowed_kinds = set(INVENTORY_MANIFEST_ITEM_KINDS)
     item_ids = []
-    normalized_inventory = False
     validated_items = []
     for item_index, item in enumerate(items):
         if not isinstance(item, dict):
@@ -8374,9 +8646,30 @@ def _load_inventory_manifest(
                 "must be an object"
             )
             continue
+        if "role_declarations" in attributes:
+            try:
+                declarations = normalize_role_declarations(attributes["role_declarations"])
+                for declaration in declarations:
+                    declaration["evidence_refs"] = sorted({
+                        canonical_artifact_reference(reference) for reference in declaration["evidence_refs"]
+                    })
+                attributes["role_declarations"] = declarations
+            except ValueError as error:
+                diagnostics.append(f"inventory manifest item {item_id} attributes.role_declarations: {error}")
+        for reference_field in ("input_binding_evidence", "implementation_refs"):
+            if reference_field not in attributes:
+                continue
+            references = attributes[reference_field]
+            if not isinstance(references, list) or not all(
+                isinstance(reference, str) and reference.startswith(("artifact:", "artifact_id:"))
+                for reference in references
+            ):
+                diagnostics.append(
+                    f"inventory manifest item {item_id} reference_field attributes.{reference_field} "
+                    "must be a list of artifact-reference strings"
+                )
         try:
-            if _normalize_inventory_interaction(item_id, attributes):
-                normalized_inventory = True
+            _normalize_inventory_interaction(item_id, attributes)
         except ValueError as error:
             diagnostics.append(str(error))
             continue
@@ -8415,7 +8708,6 @@ def _load_inventory_manifest(
         )
     for item, normalized_value in normalized_values:
         item["value"] = normalized_value
-        normalized_inventory = True
     endpoint_keys = set()
     deduplicated_items = []
     duplicate_endpoint_count = 0
@@ -8424,10 +8716,10 @@ def _load_inventory_manifest(
             deduplicated_items.append(item)
             continue
         route = _normalized_route(str(item.get("value") or ""))
-        key = (str(item.get("target_id") or ""), route[0] if route else "")
+        key = (str(item.get("target_id") or ""), route[0] if route else "",
+               item.get("attributes", {}).get("semantic_key"))
         if route and key in endpoint_keys:
             duplicate_endpoint_count += 1
-            normalized_inventory = True
             continue
         if route:
             endpoint_keys.add(key)
@@ -8441,8 +8733,6 @@ def _load_inventory_manifest(
         )
     if reconcile:
         manifest = _reconcile_inventory_manifest(path, manifest)
-    elif normalized_inventory and persist_normalization:
-        _write_inventory_manifest_atomically(path, manifest)
     canonical = json.dumps(manifest, sort_keys=True, separators=(",", ":"))
     return manifest, hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
@@ -8520,12 +8810,9 @@ def _freeze_and_validate_acceptance(contract: AcceptanceContract, existing_tasks
     for reference in basis.source_refs:
         prefix, value = reference.split(":", 1)
         if prefix == "artifact":
-            artifact_path = _artifact_path_from_ref(reference)
-            producers = [task for task in existing_tasks if artifact_path in _task_evidence_artifact_paths(task)]
-            # Replanned/replaced tasks may retain inherited evidence references. An artifact is
-            # usable once at least one task that produced or persisted it is complete.
-            if producers and not any(task.status == "done" for task in producers):
-                raise ValueError(f"Acceptance basis producer task is not done: {reference}")
+            # Artifact availability does not declare a dependency on tasks citing it.
+            # Explicit task references and controller source selection enforce completion.
+            _artifact_path_from_ref(reference)
         elif prefix == "task":
             task = next((item for item in existing_tasks if item.task_uid == value), None)
             if task is None or task.status != "done":
@@ -8545,10 +8832,11 @@ def _freeze_and_validate_acceptance(contract: AcceptanceContract, existing_tasks
     if len(artifact_refs) != 1:
         raise ValueError("coverage acceptance basis requires exactly one inventory manifest artifact")
     _manifest, snapshot_hash = _load_inventory_manifest(artifact_refs[0])
+    published_ref = _publish_inventory_snapshot(artifact_refs[0], _manifest)
     frozen_basis = AcceptanceBasis(
         kind="snapshot",
         description=basis.description,
-        source_refs=basis.source_refs,
+        source_refs=[published_ref if ref == artifact_refs[0] else ref for ref in basis.source_refs],
         snapshot_hash=snapshot_hash,
         item_ids=basis.item_ids,
     )
@@ -8602,7 +8890,10 @@ def _normalize_task_proposal(proposal: TaskProposal) -> _NormalizedTaskProposal:
     """Discard required wire fields that do not apply to the inferred proposal mode."""
 
     basis_kind = proposal.inferred_basis_kind
-    limits = proposal.limits.model_dump(exclude_none=True) if basis_kind == "procedure" else None
+    limits = (
+        proposal.limits.model_dump(exclude_none=True, exclude={"description"})
+        if basis_kind == "procedure" else None
+    )
     return _NormalizedTaskProposal(proposal=proposal, basis_kind=basis_kind, limits=limits)
 
 
@@ -8891,10 +9182,12 @@ def _phase_specific_coverage_criterion(
     phase_objective: str,
     route_label: str,
     item_ids: list[str],
+    execution_requirements: tuple[ExecutionRequirement, ...] = (),
 ) -> AcceptanceCriterion:
     """Bind every expanded route task to its active phase's distinct work."""
 
-    criterion = _coverage_acceptance_criterion(group_kind, proposal_intent)
+    criterion = replace(_coverage_acceptance_criterion(group_kind, proposal_intent),
+                        execution_requirements=execution_requirements)
     phase_label = str(phase_title or "active phase").strip()
     phase_work = _route_scoped_phase_objective(phase_objective)
     if not phase_work:
@@ -8907,6 +9200,7 @@ def _phase_specific_coverage_criterion(
             f"{phase_work}. {criterion.description} for this assigned route only."
         ),
         evidence_requirements=criterion.evidence_requirements,
+        execution_requirements=criterion.execution_requirements,
     )
 
 
@@ -9155,7 +9449,9 @@ def _coverage_route_groups(
             route = _normalized_route(str(item["value"])) if kind == "endpoint" else None
         if route is not None:
             route_key, label = route
-            group_key = (str(item["target_id"]), f"route:{route_key}")
+            owner = endpoints_by_id.get(str(item.get("attributes", {}).get("endpoint_id")), item)
+            semantic_key = owner.get("attributes", {}).get("semantic_key", "")
+            group_key = (str(item["target_id"]), f"route:{route_key}:{semantic_key}")
             task_kind = "endpoint"
         else:
             group_key = (str(item["target_id"]), f"{kind}:{item_id}")
@@ -9195,6 +9491,7 @@ def _completed_coverage_item_ids(
     snapshot_hash: str,
     phase: int,
     coverage_family: str,
+    manifest: dict[str, Any] | None = None,
 ) -> set[str]:
     completed: set[str] = set()
     store = _get_database_store()
@@ -9203,15 +9500,33 @@ def _completed_coverage_item_ids(
         if (
             task.phase != phase
             or task.acceptance.mode != "coverage"
-            or task.acceptance.basis.snapshot_hash != snapshot_hash
             or _task_coverage_family(task) != coverage_family
         ):
             continue
+        remapped = None
+        if task.acceptance.basis.snapshot_hash != snapshot_hash:
+            if manifest is None:
+                continue
+            current_keys = {
+                (item["target_id"], item["kind"], item.get("attributes", {}).get("semantic_key")): item["id"]
+                            for item in manifest["items"] if item.get("attributes", {}).get("semantic_key")}
+            try:
+                reference = next(ref for ref in task.acceptance.basis.source_refs if ref.startswith("artifact:"))
+                previous, digest = _load_inventory_manifest(reference)
+                if digest != task.acceptance.basis.snapshot_hash:
+                    continue
+            except (OSError, ValueError, StopIteration):
+                continue
+            remapped = {item["id"]: current_keys.get((item["target_id"], item["kind"],
+                        item.get("attributes", {}).get("semantic_key"))) for item in previous["items"]}
         results = list_results(task.task_uid) if callable(list_results) else store.get_acceptance_results(
             _operation_id(), task.task_uid
         )
         for result in results:
-            completed.update(item.item_id for item in result.coverage)
+            if remapped is None:
+                completed.update(item.item_id for item in result.coverage)
+            else:
+                completed.update(remapped[item.item_id] for item in result.coverage if remapped.get(item.item_id))
     return completed
 
 
@@ -9366,6 +9681,18 @@ def _create_tasks_from_proposals(
     op_id = _operation_id()
     plan = _get_active_plan()
     current_phase = plan.current_phase
+    if expected_snapshot_ref is not None:
+        existing = _get_database_store().get_tasks(op_id)
+        proposals = [_resolve_proposal_snapshot_refs(proposal, existing) for proposal in proposals]
+        affected = [
+            index for index, proposal in enumerate(proposals)
+            if proposal.snapshot_refs != [expected_snapshot_ref]
+        ]
+        if affected:
+            raise TaskProposalValidationError(
+                f"task-creation batch requires snapshot reference {expected_snapshot_ref}",
+                affected_proposal_indexes=affected,
+            )
 
     existing_tasks = _get_database_store().get_tasks(op_id)
     staged_tasks: list[Task] = []
@@ -9558,6 +9885,7 @@ def _create_tasks_from_proposals(
                 snapshot_hash,
                 current_phase,
                 coverage_family,
+                manifest=manifest,
             )
             route_groups = []
             title_prefixes = {
@@ -9604,6 +9932,19 @@ def _create_tasks_from_proposals(
                             phase_objective,
                             route_label,
                             remaining_ids,
+                            execution_requirements=tuple(ExecutionRequirement(
+                                id=f"assess-the-assigned-endpoint-execution-{index}",
+                                description=("Execute the assigned frozen item; capture alone does not "
+                                             "establish semantic support."),
+                                subject_ref=f"target:{group_target_id}",
+                                capabilities=tuple(
+                                    phase_task_contract.required_methods_by_workstream[proposal.workstream]
+                                ),
+                                item_ids=(item_id,),
+                            ) for index, item_id in enumerate(remaining_ids, 1))
+                            if phase_task_contract and phase_task_contract.required_methods_by_workstream.get(
+                                proposal.workstream
+                            ) else (),
                         )],
                     )
                 except ValueError as error:
@@ -10124,7 +10465,7 @@ def _validate_acceptance_result_evidence(
                 if not _is_inventory_manifest_candidate(reference):
                     continue
                 try:
-                    _load_inventory_manifest(reference, reconcile=task.acceptance.basis.kind == "procedure")
+                    _load_inventory_manifest(reference)
                 except ValueError as error:
                     rejected.append(f"{reference}: {error}")
                 else:
@@ -10140,7 +10481,7 @@ def _validate_acceptance_result_evidence(
                 raise ValueError(
                     f"Acceptance criterion {criterion.id} requires {requirement.min_count} "
                     f"inventory_manifest evidence reference(s); received {matching}.{diagnostic} "
-                    "Repair the identified item fields in the same artifact, preserve its artifact:artifacts/... "
+                    "Repair the identified item fields in a new artifact, submit its returned artifact:artifacts/... "
                     "reference, and resubmit. Required root fields: schema_version=1, non-empty items, and "
                     "unassessed_gaps list."
                 )
@@ -10407,6 +10748,17 @@ def _record_task_acceptance(task_uid: str, results: list[AcceptanceResult]) -> s
     if existing:
         if {result.criterion_id for result in existing} != known_ids:
             raise ValueError("Existing acceptance ledger is incomplete and cannot be modified")
+        if task.recovery_context.get("inventory_resolution"):
+            submitted = _snapshot_task_acceptance_artifacts(task, normalized_results)
+            old_refs = {ref for result in existing for ref in result.evidence_refs}
+            new_refs = {ref for result in submitted for ref in result.evidence_refs}
+            if new_refs != old_refs:
+                raise PublicationValidationError(
+                    "Acceptance publication conflict: immutable accepted evidence cannot be replaced. "
+                    "Use a publication-repair replacement task with fresh acceptance.",
+                    [{"code": "accepted_publication_conflict", "accepted_refs": sorted(old_refs),
+                      "submitted_refs": sorted(new_refs)}],
+                )
         _store_task_acceptance_evidence(task, existing)
         memory_published, memory_created, memory_warning = _publish_task_acceptance_memory(
             task,
@@ -10699,6 +11051,7 @@ def build_record_task_acceptance_tool(
     task: Task | None = None,
     execution_evidence_resolver: Callable[[Task, AcceptanceCriterion], dict[str, list[str]]] | None = None,
     acceptance_reconciler: Callable[[Task, dict[str, Any]], dict[str, Any]] | None = None,
+    publication_validator: Callable[[Task, list[str]], None] | None = None,
 ) -> Any:
     """Build a model-facing acceptance tool bound to one controller-selected task."""
 
@@ -10780,6 +11133,8 @@ def build_record_task_acceptance_tool(
         disposition: str,
         summary: str,
         evidence_refs: list[str],
+        publication_ref: str = "",
+        execution_gaps: list[dict[str, str]] | None = None,
     ) -> str:
         status = _normalize_acceptance_status_alias(status)
         disposition = _normalize_acceptance_disposition_alias(disposition)
@@ -10809,6 +11164,51 @@ def build_record_task_acceptance_tool(
                 receipts[requirement_id] = list(
                     dict.fromkeys([*receipts.get(requirement_id, []), *references])
                 )
+        if execution_gaps:
+            from modules.tools.execution_gaps import (
+                FROZEN_EXECUTION_GAP_IDENTITIES_KEY,
+                execution_gap_identity_snapshot,
+                frozen_execution_gap_identities,
+                validate_execution_gaps,
+            )
+
+            gaps = validate_execution_gaps(current_task, execution_gaps)
+            if disposition != "observation":
+                raise ValueError("Execution gaps require disposition observation")
+            for gap in gaps:
+                reference = _canonical_evidence_reference(gap["evidence_ref"])
+                if reference not in {_canonical_evidence_reference(ref) for ref in evidence_refs}:
+                    raise ValueError("Gap evidence_ref must be included in evidence_refs")
+                if not reference.startswith("artifact:"):
+                    raise ValueError("Gap evidence must be a current-operation artifact")
+                gap["evidence_ref"] = _snapshot_task_artifact_reference(current_task, reference)
+            current_task = next(
+                item for item in _get_database_store().get_tasks(_operation_id())
+                if item.task_uid == current_task.task_uid
+            )
+            context = dict(current_task.recovery_context)
+            # Previous gaps keep the snapshot frozen when they were recorded;
+            # legacy gaps without one fall back to the current assignment.
+            previous_gaps = validate_execution_gaps(
+                current_task, context.get("execution_gaps", []),
+                allowed_identities=frozen_execution_gap_identities(current_task),
+            )
+            merged = {
+                (gap["requirement_id"], gap["item_id"], gap["identity"]): gap
+                for gap in [*previous_gaps, *gaps]
+            }
+            context["execution_gaps"] = list(merged.values())
+            context[FROZEN_EXECUTION_GAP_IDENTITIES_KEY] = execution_gap_identity_snapshot(current_task)
+            context.pop("pending_controller_acceptance", None)
+            _get_database_store().store_task(
+                _operation_id(), replace(
+                    current_task, recovery_context=context,
+                    evidence=list(dict.fromkeys([*current_task.evidence, *(gap["evidence_ref"] for gap in gaps)])),
+                ),
+            )
+            if any(not receipts.get(req.id) for req in criterion.execution_requirements):
+                return json.dumps({"complete": False, "status": "partial_failure",
+                                   "execution_gaps": gaps, "message": "Gap recorded; execution remains incomplete."})
         missing_requirements = [
             requirement for requirement in criterion.execution_requirements if not receipts.get(requirement.id)
         ]
@@ -10883,6 +11283,15 @@ def build_record_task_acceptance_tool(
                     f"task_uid={current_task.task_uid} source_reference={unavailable_source}"
                 ) from error
             raise
+        if publication_ref:
+            if not current_task.recovery_context.get("inventory_resolution"):
+                raise ValueError("publication_ref is supported only for inventory resolution")
+            selected = _canonical_evidence_reference(publication_ref)
+            if selected not in evidence_refs:
+                raise ValueError("publication_ref must be included in evidence_refs")
+            evidence_refs = [selected]
+        if status == "satisfied" and publication_validator is not None:
+            publication_validator(current_task, evidence_refs)
         execution_evidence_refs = [
             reference
             for requirement in criterion.execution_requirements
@@ -10932,6 +11341,15 @@ Current task-created finding candidates: {finding_refs_text}. For finding_candid
 references that the acceptance represents.
 
     Task identity, its single criterion, and frozen coverage item IDs are supplied by the workflow controller.
+    Mapping and interactive-discovery exception: use execution_gaps with disposition observation and
+    status inaccessible to record deliberately unexecuted assigned coverage. This is a normal
+    incomplete submission, not terminal acceptance.
+    Each gap requires exactly requirement_id, item_id, identity, reason (unsafe_to_execute, identity_unavailable, or limit_exhausted),
+    explanation, and evidence_ref included in evidence_refs. requirement_id must be a frozen execution
+    requirement and item_id must be one of its frozen item IDs, or its exact subject_ref when it has none;
+    invented item IDs are rejected. Identity is a bound credential ID,
+    anonymous for baseline mapping, or role:<name> if an assigned role has no bound credential.
+    Never claim execution for a recorded gap.
     Successfully recorded results are immutable. Their concrete summaries and evidence references are automatically
     published as one operation observation for later task-prompt selection. A publication warning does not invalidate
     the acceptance ledger.
@@ -10940,53 +11358,82 @@ references that the acceptance represents.
 
     Valid payload example for this bound task: {json.dumps(task_specific_example, sort_keys=True)}
     """
+    properties = {
+        "status": {
+            "type": "string",
+            "enum": [
+                "satisfied",
+                "assessed_negative",
+                "inaccessible",
+                "excluded",
+                "duplicate",
+            ],
+            "description": (
+                f"Terminal result for frozen criterion {criterion.id}. "
+                "Use only a canonical advertised value."
+            ),
+        },
+        "disposition": {
+            "type": "string",
+            "enum": [
+                "no_vulnerability",
+                "observation",
+                "finding_candidate",
+                "existing_finding",
+            ],
+            "description": (
+                "Security disposition. Confirmed security behavior requires finding_candidate or "
+                "existing_finding; negative and informational results use no_vulnerability or observation."
+            ),
+        },
+        "summary": {
+            "type": "string",
+            "description": f"Concrete observed result for: {criterion.description}",
+        },
+        "execution_gaps": {
+            "type": "array", "items": {
+                "type": "object", "additionalProperties": False,
+                "properties": {
+                    **{key: {"type": "string"} for key in (
+                        "requirement_id", "item_id", "identity", "explanation", "evidence_ref"
+                    )},
+                    "reason": {
+                        "type": "string",
+                        "enum": ["unsafe_to_execute", "identity_unavailable", "limit_exhausted"],
+                    },
+                },
+                "required": ["requirement_id", "item_id", "identity", "reason", "explanation", "evidence_ref"],
+            },
+            "description": (
+                "Mapping and interactive-discovery only: each gap requires exactly requirement_id, "
+                "item_id, identity, reason, explanation, and evidence_ref, with a frozen "
+                "requirement_id and a frozen item_id (its exact subject_ref when the requirement "
+                "has no item_ids); invented item IDs are rejected. Record unsafe_to_execute, "
+                "identity_unavailable, or limit_exhausted with evidence; use disposition "
+                "observation. This leaves execution incomplete."
+            ),
+        },
+        "evidence_refs": {
+            "type": "array",
+            "items": {"type": "string"},
+            "minItems": 1,
+            "description": (
+                f"Durable references satisfying {required_evidence}. Use artifact:, memory:, or finding:; "
+                "raw commands, URLs, tool IDs, and inline output are invalid."
+            ),
+        },
+    }
+    if task.recovery_context.get("inventory_resolution"):
+        properties["publication_ref"] = {
+            "type": "string",
+            "description": "Exact inventory-resolution publication from evidence_refs; omit only when unambiguous.",
+        }
     return tool(
         record_task_acceptance,
         inputSchema={
             "json": {
                 "type": "object",
-                "properties": {
-                    "status": {
-                        "type": "string",
-                        "enum": [
-                            "satisfied",
-                            "assessed_negative",
-                            "inaccessible",
-                            "excluded",
-                            "duplicate",
-                        ],
-                        "description": (
-                            f"Terminal result for frozen criterion {criterion.id}. "
-                            "Use only a canonical advertised value."
-                        ),
-                    },
-                    "disposition": {
-                        "type": "string",
-                        "enum": [
-                            "no_vulnerability",
-                            "observation",
-                            "finding_candidate",
-                            "existing_finding",
-                        ],
-                        "description": (
-                            "Security disposition. Confirmed security behavior requires finding_candidate or "
-                            "existing_finding; negative and informational results use no_vulnerability or observation."
-                        ),
-                    },
-                    "summary": {
-                        "type": "string",
-                        "description": f"Concrete observed result for: {criterion.description}",
-                    },
-                    "evidence_refs": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "minItems": 1,
-                        "description": (
-                            f"Durable references satisfying {required_evidence}. Use artifact:, memory:, or finding:; "
-                            "raw commands, URLs, tool IDs, and inline output are invalid."
-                        ),
-                    },
-                },
+                "properties": properties,
                 "required": ["status", "disposition", "summary", "evidence_refs"],
             }
         },
@@ -11116,22 +11563,6 @@ def memory_retrieve(
         return f"Error: {e!s}"
 
 
-class _LiteLLMEmbeddings:
-    """Minimal embedding adapter for providers routed through LiteLLM."""
-
-    def __init__(self, model: str) -> None:
-        if not model:
-            raise ValueError("A LiteLLM embedding model is required")
-        self.model = model
-
-    def embed_query(self, text: str) -> list[float]:
-        response = litellm.embedding(model=self.model, input=[text])
-        data = response.data if hasattr(response, "data") else response["data"]
-        item = data[0]
-        embedding = item.embedding if hasattr(item, "embedding") else item["embedding"]
-        return list(embedding)
-
-
 class QdrantMemoryClient:
     """Qdrant-backed semantic memory with mandatory target scoping."""
 
@@ -11156,7 +11587,11 @@ class QdrantMemoryClient:
         self.embeddings = self.config.get("embeddings") or self._build_embeddings()
         self.qdrant_url = str(os.getenv("QDRANT_URL", "")).strip()
         self.qdrant = self._build_client()
-        self._ensure_collection()
+        try:
+            self._ensure_collection()
+        except Exception:
+            self.close()
+            raise
         if not silent:
             location = os.getenv("QDRANT_URL") or _get_memory_base_path(self.config)
             print(f"[+] Memory Backend: Qdrant ({'service' if os.getenv('QDRANT_URL') else 'local'})")
@@ -11209,13 +11644,26 @@ class QdrantMemoryClient:
         return QdrantClient(path=path)
 
     def _ensure_collection(self) -> None:
-        if not self.qdrant.collection_exists(self.collection_name):
+        identity = {
+            "provider": self.config.get("embedding_provider"),
+            "model": self.config.get("embedding_model"),
+        }
+        if self.qdrant.collection_exists(self.collection_name):
+            info = self.qdrant.get_collection(self.collection_name)
+            vectors = info.config.params.vectors
+            if not isinstance(vectors, qdrant_models.VectorParams) or vectors.size != self.embedding_dimensions:
+                raise ValueError("Qdrant embedding dimensions differ; select a new collection or re-embed")
+            previous = (info.config.metadata or {}).get("embedding_identity")
+            if previous and previous != identity:
+                raise ValueError("Qdrant embedding model differs; select a new collection or re-embed")
+        else:
             self.qdrant.create_collection(
                 collection_name=self.collection_name,
                 vectors_config=qdrant_models.VectorParams(
                     size=self.embedding_dimensions,
                     distance=qdrant_models.Distance.COSINE,
                 ),
+                metadata={"embedding_identity": identity},
             )
         if not self.qdrant_url:
             return

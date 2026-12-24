@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import http.client
+import ipaddress
 import logging
 import os
 import re
@@ -39,6 +40,15 @@ DEFAULT_LANGFUSE_NO_PROXY_HOSTS: tuple[str, ...] = (
     "127.0.0.1",
     "langfuse-web",
     "cyber-langfuse",
+    "::1",
+)
+
+# Default hostnames, IPs, and service names to bypass when configuring proxy exclusion for Phoenix
+DEFAULT_PHOENIX_NO_PROXY_HOSTS: tuple[str, ...] = (
+    "localhost",
+    "127.0.0.1",
+    "phoenix",
+    "cyber-phoenix",
     "::1",
 )
 
@@ -121,21 +131,22 @@ def extract_proxy_endpoints(
     return endpoints
 
 
-def extract_langfuse_hosts(
-    langfuse_host: str | None = None,
-    environ: dict[str, str] | None = None,
-) -> list[str]:
-    """
-    Extract hostnames, domain names, or IP addresses associated with Langfuse
-    for inclusion in NO_PROXY / no_proxy environment variables.
-    """
-    env = os.environ if environ is None else environ
-    hosts: list[str] = list(DEFAULT_LANGFUSE_NO_PROXY_HOSTS)
+def _strip_otlp_traces_path(raw: str | None) -> str | None:
+    """Reduce a collector endpoint to its base URL (drops a trailing /v1/traces)."""
+    if raw and "/v1/traces" in raw:
+        return raw.split("/v1/traces", 1)[0]
+    return raw
 
-    # Check explicitly passed langfuse_host or from env
-    target_host = langfuse_host or env.get("LANGFUSE_HOST") or env.get("LANGFUSE_BASE_URL")
-    if target_host and target_host.strip():
-        cleaned = target_host.strip()
+
+def _extract_hosts(raw_host: str | None, default_hosts: tuple[str, ...]) -> list[str]:
+    """
+    Extract hostnames, domain names, or IP addresses associated with an
+    observability backend for inclusion in NO_PROXY / no_proxy environment variables.
+    """
+    hosts: list[str] = list(default_hosts)
+
+    if raw_host and raw_host.strip():
+        cleaned = raw_host.strip()
         if "://" not in cleaned:
             cleaned = f"//{cleaned}"
         try:
@@ -153,6 +164,32 @@ def extract_langfuse_hosts(
             pass
 
     return hosts
+
+
+def extract_langfuse_hosts(
+    langfuse_host: str | None = None,
+    environ: dict[str, str] | None = None,
+) -> list[str]:
+    """
+    Extract hostnames, domain names, or IP addresses associated with Langfuse
+    for inclusion in NO_PROXY / no_proxy environment variables.
+    """
+    env = os.environ if environ is None else environ
+    target_host = langfuse_host or env.get("LANGFUSE_HOST") or env.get("LANGFUSE_BASE_URL")
+    return _extract_hosts(target_host, DEFAULT_LANGFUSE_NO_PROXY_HOSTS)
+
+
+def extract_phoenix_hosts(
+    phoenix_host: str | None = None,
+    environ: dict[str, str] | None = None,
+) -> list[str]:
+    """
+    Extract hostnames, domain names, or IP addresses associated with Phoenix
+    for inclusion in NO_PROXY / no_proxy environment variables.
+    """
+    env = os.environ if environ is None else environ
+    target_host = phoenix_host or env.get("PHOENIX_HOST") or env.get("PHOENIX_COLLECTOR_ENDPOINT")
+    return _extract_hosts(_strip_otlp_traces_path(target_host), DEFAULT_PHOENIX_NO_PROXY_HOSTS)
 
 
 def build_no_proxy_string(
@@ -186,6 +223,37 @@ def build_no_proxy_string(
     return ",".join(entries)
 
 
+def _configure_proxy_bypass(
+    hosts: list[str],
+    label: str,
+    environ: dict[str, str] | None = None,
+    logger: Any | None = None,
+) -> str:
+    """
+    Ensure the given hosts (plus default localhost/docker hosts) are excluded
+    from http_proxy and https_proxy by updating NO_PROXY and no_proxy.
+
+    Updates both NO_PROXY and no_proxy in the target environment dict (defaults to os.environ).
+    Returns the updated NO_PROXY string.
+    """
+    env = os.environ if environ is None else environ
+
+    # Check both NO_PROXY and no_proxy to gather any pre-existing entries
+    existing_no = env.get("NO_PROXY") or env.get("no_proxy") or ""
+    updated_no_proxy = build_no_proxy_string(
+        existing_no_proxy=existing_no,
+        additional_hosts=hosts,
+    )
+
+    env["NO_PROXY"] = updated_no_proxy
+    env["no_proxy"] = updated_no_proxy
+
+    if logger:
+        logger.debug("Configured %s proxy bypass (NO_PROXY=%s)", label, updated_no_proxy)
+
+    return updated_no_proxy
+
+
 def configure_langfuse_proxy_bypass(
     environ: dict[str, str] | None = None,
     langfuse_host: str | None = None,
@@ -200,21 +268,24 @@ def configure_langfuse_proxy_bypass(
     """
     env = os.environ if environ is None else environ
     langfuse_hosts = extract_langfuse_hosts(langfuse_host=langfuse_host, environ=env)
+    return _configure_proxy_bypass(langfuse_hosts, "Langfuse", environ=env, logger=logger)
 
-    # Check both NO_PROXY and no_proxy to gather any pre-existing entries
-    existing_no = env.get("NO_PROXY") or env.get("no_proxy") or ""
-    updated_no_proxy = build_no_proxy_string(
-        existing_no_proxy=existing_no,
-        additional_hosts=langfuse_hosts,
-    )
 
-    env["NO_PROXY"] = updated_no_proxy
-    env["no_proxy"] = updated_no_proxy
+def configure_phoenix_proxy_bypass(
+    environ: dict[str, str] | None = None,
+    phoenix_host: str | None = None,
+    logger: Any | None = None,
+) -> str:
+    """
+    Ensure Phoenix endpoints (and default localhost/docker hosts) are excluded
+    from http_proxy and https_proxy by updating NO_PROXY and no_proxy.
 
-    if logger:
-        logger.debug("Configured Langfuse proxy bypass (NO_PROXY=%s)", updated_no_proxy)
-
-    return updated_no_proxy
+    Updates both NO_PROXY and no_proxy in the target environment dict (defaults to os.environ).
+    Returns the updated NO_PROXY string.
+    """
+    env = os.environ if environ is None else environ
+    phoenix_hosts = extract_phoenix_hosts(phoenix_host=phoenix_host, environ=env)
+    return _configure_proxy_bypass(phoenix_hosts, "Phoenix", environ=env, logger=logger)
 
 
 def _parse_proxy_string(proxy_str: str) -> tuple[str, int] | None:
@@ -572,8 +643,69 @@ def install_ca_certificate_to_store(
     return True
 
 
+def _split_no_proxy_entry(entry: str) -> tuple[str, int | None]:
+    """Split a NO_PROXY entry into a lowercased host and an optional port."""
+    if entry.startswith("["):
+        closing = entry.find("]")
+        if closing != -1:
+            rest = entry[closing + 1 :]
+            if rest.startswith(":") and rest[1:].isdigit():
+                return entry[1:closing].lower(), int(rest[1:])
+            return entry[1:closing].lower(), None
+        return entry.lower(), None
+    if entry.count(":") == 1:
+        host, port = entry.rsplit(":", 1)
+        if port.isdigit():
+            return host.lower(), int(port)
+    return entry.lower(), None
+
+
+def _no_proxy_bypasses(url: str, env: dict[str, str]) -> bool:
+    """Return True when ``url``'s host is listed in NO_PROXY/no_proxy.
+
+    Matching follows ``requests`` semantics: exact host or ``host:port``, or a
+    leading-dot / bare suffix match for hostnames, plus exact-IP and CIDR
+    matches for IP literals. ``*`` bypasses every host.
+    """
+    parsed = urllib.parse.urlsplit(url)
+    hostname = parsed.hostname
+    if not hostname:
+        return True
+    try:
+        url_port = parsed.port
+    except ValueError:
+        url_port = None
+    no_proxy = env.get("no_proxy") or env.get("NO_PROXY") or ""
+    entries = [entry.strip() for entry in no_proxy.replace(" ", "").split(",") if entry.strip()]
+    if not entries:
+        return False
+    if "*" in entries:
+        return True
+    try:
+        host_address = ipaddress.ip_address(hostname)
+    except ValueError:
+        host_address = None
+    for entry in entries:
+        if "/" in entry:
+            try:
+                network = ipaddress.ip_network(entry, strict=False)
+            except ValueError:
+                continue
+            if host_address is not None and host_address in network:
+                return True
+            continue
+        host, port = _split_no_proxy_entry(entry)
+        if port is not None and port != url_port:
+            continue
+        bare_host = host.lstrip(".")
+        if hostname == bare_host or hostname.endswith("." + bare_host):
+            return True
+    return False
+
+
 def resolve_request_proxies(
     environ: dict[str, str] | None = None,
+    url: str | None = None,
 ) -> dict[str, str] | None:
     """
     Resolve proxy configuration for requests sessions / calls.
@@ -581,11 +713,19 @@ def resolve_request_proxies(
     Inspects HTTP_PROXY, HTTPS_PROXY (and lowercase variants http_proxy, https_proxy,
     ALL_PROXY, all_proxy) from the environment (defaulting to os.environ).
 
+    When ``url`` is given, NO_PROXY/no_proxy entries are honored: a URL whose
+    host bypasses the proxy returns None instead of a proxy dict. Callers that
+    pass proxies explicitly to ``requests`` must use this, otherwise an
+    explicit ``proxies=`` argument overrides ``requests``' own NO_PROXY
+    handling and loopback hosts would be sent through the proxy.
+
     Returns:
         A dict with 'http' and/or 'https' keys mapping to proxy URLs, or None if
-        no proxy is configured.
+        no proxy is configured or the URL bypasses the proxy.
     """
     env = os.environ if environ is None else environ
+    if url and _no_proxy_bypasses(url, env):
+        return None
 
     http_val = (env.get("http_proxy") or env.get("HTTP_PROXY") or "").strip()
     https_val = (env.get("https_proxy") or env.get("HTTPS_PROXY") or "").strip()

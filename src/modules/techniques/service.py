@@ -939,8 +939,9 @@ class TechniqueService:
             revision = use["revision_id"]
             from modules.techniques.feedback import evaluate_feedback
 
-            decision_tools = tools_factory() if tools_factory is not None else tools
-            feedback = evaluate_feedback(self, use, context, decision_tools, task_context=task_context)
+            feedback = evaluate_feedback(
+                self, use, context, tools, task_context=task_context, tools_factory=tools_factory,
+            )
 
             from modules.utils.redaction import redact_text
 

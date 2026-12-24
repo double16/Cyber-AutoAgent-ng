@@ -35,7 +35,7 @@ The controller creates agents for specific jobs:
 - **phase_evaluator**: returns phase status: `continue`, `done`, `partial_failure`, or `blocked`
 
 Task-creation repair distinguishes schema validity from controller approval. Proposal-local rejection
-diagnostics identify an index: that proposal remains editable while unaffected proposals retain their
+diagnostics identify an index or affected index list: those proposals remain editable while unaffected proposals retain their
 previous values and positions. Batch-wide or unindexed rejections unlock the complete batch, including
 its proposal count. Every retry is fully revalidated before any task is persisted. Repeat detection
 compares the current effective submission, including corrections preserved by the repair guard.
@@ -184,6 +184,25 @@ submission. Repairs retain durable task-local evidence, use fresh actor cycles, 
 rejected payload is repeated.
 Once that ledger exists, the evaluator's semantic verdict is terminal because the ledger cannot
 be revised. Python persists `done`, `partial_failure`, or `blocked` without replaying completed acceptance.
+For inventory publication corrections requested after acceptance, Python queues one linked replacement
+task with the same frozen criteria and source assignments. It has a fresh acceptance ledger and writes
+a new artifact copy. The parent remains incomplete until the replacement passes semantic review, then
+becomes `superseded`; its original acceptance and evidence remain unchanged. A failed replacement does
+not create another publication-repair descendant. Rejected publications without recorded acceptance
+can be corrected within the original task.
+
+Publication repair permits one SDK invocation with up to 12 model turns and 12 tool calls. Its tools
+support retained-artifact inspection, editing, validation, and acceptance; observation storage is supplied
+only when required by the frozen contract. Reads and plans to edit do not establish completion. The
+controller requires a changed publication whose digest matches a successful current-repair validation,
+followed by task-bound acceptance. Reaching a turn or tool limit leaves the task incomplete; successful
+completion on the final allowed call takes precedence. Ordinary text synthesis retains its own limits.
+
+Mapping review accepts source-declared contracts, schema-supported symbolic inputs, explicitly declared
+responses, and justified subject gaps where the frozen criterion permits them. These establish mapping
+results without application execution. Runtime behavior, successful responses, and authorization comparisons
+require their own execution evidence. Initial, evaluator, and repair guidance share these distinctions;
+runtime comparison requirements are omitted from source-mapping reviews.
 
 An invalid optional memory citation is a reference-correction problem when available current-operation evidence
 already covers the frozen evidence kinds and minimum counts. The correction turn receives available canonical
@@ -1111,8 +1130,15 @@ acceptance records or establish a semantic failure. Input-budget events expose e
 
 Evaluator `repair.execution_receipt_gaps` names frozen execution requirement IDs and is separate from
 semantic `repair.evidence_gaps`. Unknown IDs are invalid. Python reconciles stale receipt objections
-only when those receipts are satisfied and no semantic gaps remain. Tool execution establishes
-availability, not that a comparison exercised its intended operation. Web comparison policy requires
+only when those receipts are satisfied and no semantic gaps remain. Execution receipts, producer
+lineage (structured `artifact_lineage` recorded on task-local tool outcomes, re-validated for subject,
+identity, schema, and digests), and acceptance reconciliation are controller-owned: no receipt tool is
+exposed to agents, and assembled prompts carry one canonical statement of these rules instead of
+asking agents to reconstruct lineage or infer browser identity from HTTP authentication. Evaluators
+route on the controller diagnostic's distinct `reason`: `missing_output` and `unresolved_lineage` are
+publication-only, `missing_execution` requires only the frozen method and subject, `missing_identity`
+requires only the named missing identities, and `contract_inconsistent`/`source_error` are blocked.
+Tool execution establishes availability, not that a comparison exercised its intended operation. Web comparison policy requires
 the inventory-defined method and required inputs; matching generic errors are inconclusive unless
 there is supporting evidence of legitimate denial or resource concealment. The evaluator retains
 semantic judgment, and permitted corrective execution remains within the frozen task scope.
@@ -1512,7 +1538,6 @@ any operation is unknown. For example:
 
 HTTP comparison assertions require observed provenance for their own method. Hypothesis contexts
 render the individual provenance values so an observed GET cannot upgrade a source-declared DELETE.
-Existing frozen source manifests and snapshot digests are preserved.
 
 Authentication proof follows anonymous redirects only within the credential target boundary. If the
 next destination leaves that boundary, Python retains the redirect response for the existing
@@ -1668,7 +1693,6 @@ Correction feedback names the exact deficient references and available content r
 corrections reuse retained results with tools closed. If necessary content is missing, the reviewer
 returns an explicit frozen-source prerequisite gap, which uses the existing inspection-recovery path.
 Evidence or decision contract failures are reported separately from output schema failures.
-Existing operation results are unchanged until their tasks are explicitly rerun.
 
 Incomplete publications resume with a publication-only pass for missing subjects. Python packages their
 frozen records, same-target parent records, and related retained inspections, leaving complete records in a
@@ -1819,3 +1843,452 @@ Python runs in a fresh interpreter per call with a default 120-second timeout; s
 results to files rather than relying on persistent variables. HTTP execution receipts are captured
 inside that interpreter. Web search uses DDGS with sensitive-query checks and semantic caching.
 Tavily and the legacy environment tool are no longer registered.
+
+### Request-usage inventory and authenticated mapping
+
+An HTTP inventory unit represents a discovered request combination, not just an endpoint path.
+`attributes.request_usage` holds a stable usage ID, method, URL template, query/path parameters,
+headers, and body representation. Literal, symbolic, absent, and structured inputs remain distinct.
+Endpoint items sharing `attributes.endpoint_group` may have different `semantic_key` values; merge,
+coverage grouping, and task freezing preserve those differences. Compatibility method/input summaries
+must not be crossed to manufacture requests.
+
+```mermaid
+flowchart LR
+    Contracts[OpenAPI / Swagger] --> Usages[Request usages with provenance]
+    Clients[JavaScript / HTML / traffic] --> Usages
+    Context[Validated identity context] --> Acquisition[Scoped source acquisition]
+    Acquisition --> Contracts
+    Acquisition --> Clients
+    Usages --> Snapshot[Immutable task snapshot]
+    Snapshot --> Resolve[Resolve symbolic prerequisites]
+    Resolve --> Capture[Request and response capture]
+```
+
+`api_manifest_inventory` attempts conventional OpenAPI/Swagger locations and explicit documentation
+references for assigned API surfaces. It accepts OpenAPI 3.x and Swagger 2.0 JSON/YAML, records declared
+required inputs, body alternatives and security requirements, and resolves bounded in-scope references.
+Contracts are authoritative declarations, not evidence that the server executed an operation or enforced
+its declared security. Conflicting source/observed usages remain separate evidence.
+
+`mapping_fetch_artifact` acquires HTML or JavaScript through the selected HTTP context and writes a
+hash-bound acquisition sidecar. Both acquisition tools retry connection/time-out failures and HTTP
+408, 429, 500, 502, 503, and 504 up to three total attempts with 0.5/1-second backoff.
+Authentication denials, invalid inputs and contract parsing failures are not retried. The final response
+is retained and successful HTTP acquisition metadata records the attempt count. Retries keep the same
+opaque identity; external/browser tools and authorization comparison requests are unchanged. `client_bundle_inventory` carries this provenance into usages; older
+artifacts without acquisition metadata have unknown discovery context. Saved HTML and API contracts
+can also be converted with `recon_output_to_inventory_manifest` using `html` and `openapi` formats.
+
+`inventory_from_browser_observations` converts retained browser HAR and rendered-HTML artifacts
+into one validated inventory manifest without performing browser execution. It binds every source
+to the active task's frozen interactive-discovery URL, credentials, and identity generation;
+HAR usages with a real response status are observed, HTML usages are inferred, and sensitive
+field values are masked. Conversion is accepted only through per-source `inventory_conversion`
+lineage from artifacts exposed by prior `browser_goto_url` outcomes.
+
+Authenticated tools accept opaque credential IDs bound to their task. HTTP tools inject controller-owned
+cookies, headers and authentication query parameters; source parsers need only artifacts. Runtime
+discovery can use `prepare_mapping_authentication` to obtain private task-scoped JSON, header and
+cookie files. Agents configure newly available shell tools from their help using scripts that read
+these files. Derived configuration belongs in the same private directory, with mode 0600. Task exit
+(including failure/cancellation) cleans up that directory; context replacement invalidates old files.
+For tools without shared filesystem access, `invoke_authenticated_tool` resolves explicit JSON-pointer
+bindings into a tool selected from the agent's current registry, validates its runtime schema, and
+returns redacted results. For example, use inputs `{"url": null, "headers": null}` and bindings
+`{"/url": "/url", "/headers": "/headers"}`. Available source fields are `url`, `headers`, `header_lines`,
+`cookie`, `cookies` (a name/value object), and `params`. Secret-free header, cookie and query parameter
+names are returned to help construct bindings. Tool-specific configuration remains the agent's
+responsibility; no per-tool adapter is required. The agent must configure scope, redirects and proxy options appropriately:
+generic dispatch cannot enforce arbitrary external-tool network behavior. Local paths are not assumed
+to be readable by remote MCP servers. Credentials are resolved only for the task-authorized identity;
+material export does not prove execution or coverage. Private material files are not evidence.
+
+The existing `register_mapping_authentication_adapter` / `authenticated_mapping_tool` path remains
+optional. Browser adapters must independently validate the selected browser session: HTTP material
+export does not establish browser authentication. Missing contexts never fall back to anonymous access.
+
+Missing role credentials, authentication failures, and incompatible tool contexts leave coverage unknown.
+A newly validated role schedules supplemental mapping, publishing an additional inventory snapshot;
+existing task snapshots remain immutable. Successful discovery under one role does not cover another
+unavailable role. Coverage completion requires the relevant mapping evidence, not credential checkout
+or a successful login alone. Inventory and API documents cannot substitute for actual HTTP comparison
+captures in evaluator citations. `authenticated_http_request` returns a `capture_ref` for each
+request, independently of console buffering. Captures retain application inputs, identity references,
+response evidence and fingerprints; controller-owned authentication material is not copied into
+request headers. HAR and these request captures can be converted using `http_capture` format.
+
+Retained SDK conversations resume with a `None` prompt. Explicit recovery instructions remain
+nonempty user messages. Invocation-level tool recovery exhaustion returns to the workflow controller
+for task disposition before any subsequent model invocation; completed tool outcomes remain retained.
+
+Frozen web request usages are matched independently of endpoint paths. Structured JSON, URL-encoded and
+multipart bodies are checked against declared fields, preserving repeated fields and blank values. Multipart
+captures must include valid boundaries; file metadata is checked only when the source explicitly declares it.
+Binary captures without recoverable bytes remain coverage gaps. Investigation views prioritize
+assigned usage metadata and classify different source methods/bodies as related context. Related
+operations do not contribute assigned input candidates or source excerpts. Execution receipt matching
+requires the assigned method, authority, path and declared inputs/body, and retains concrete symbolic
+bindings in task recovery metadata. Unknown legacy records remain readable; their missing inputs
+cannot be reconstructed by guessing. JSON schema bodies require matching media types and valid
+JSON shapes; schema validation does not retrieve remote references. Unsupported encodings and
+ambiguous repeated query inputs remain execution gaps requiring a suitable adapter. HTTP status
+does not affect this execution-availability check. Navigation accessibility assignments are split from API usage
+assignments and require their explicit GET request. The controller classifies discovery subjects as active,
+completed, retryable, or exhausted; pending work prevents concurrent duplicates, and exhausted recovery retains
+explicit unresolved gaps.
+
+Comparison tasks cannot complete through mechanical missing-observation replay. Evaluators must
+establish intended behavior or an access policy using current-task artifacts. A claim of observed
+intended success citing only unsuccessful HTTP responses is downgraded to inconclusive. Independent
+policy evidence still requires semantic review. This does not infer a vulnerability or prove correct
+access enforcement from status codes.
+
+Comparison evidence review aggregates all citations. Contextual, unreadable, and unsupported
+references remain separate from recognized HTTP responses and never erase unsuccessful exchanges.
+
+New snapshot tasks derive execution requirements from the module's
+`required_methods_by_workstream` catalog. Optional requirement `capabilities` and `item_ids` bind
+proof to the assigned frozen usages; legacy requirements keep their original serialized form.
+For web usages, each assigned credential (and an anonymous side when required) must execute the
+matching request. Controller-owned read-only captures record receipts directly. These receipts
+prove execution availability independently of acceptance or authorization support.
+
+The evaluator may cite optional `operation_support.policy_evidence_refs` when using
+`established_access_policy`. These references must be independent of the comparison captures and
+come from current-task controller-observed request artifacts. Worker summaries, inventory files,
+and cross-task captures do not qualify. The source flag in the evaluator's citation catalog proves
+provenance only; the evaluator must still establish an explicit applicable policy. Unsupported
+policy claims become inconclusive without another model call. This deliberately leaves a gap
+when policy exists only in an unprovenanced document.
+
+
+### Bounded evaluator citations and structured finalization
+
+Comparison evaluators receive a controller-owned evidence registry with short IDs such as
+`ev:<registry-digest>:E1`. The registry binds the operation, task, frozen acceptance manifest and
+sorted authorized artifact references. It stays unchanged during bounded retries. Its exact mapping
+and binding are retained in task recovery context for internal diagnosis. Persisted comparison
+assessments contain canonical artifact paths, not model aliases.
+
+The model-facing schema enumerates exact IDs and bounds each citation array by registry size.
+Python independently rejects unknown, foreign or stale IDs, resolves valid IDs, and removes duplicates
+before canonical validation. Citation membership establishes source availability only. Relevance,
+intended-operation support and independent policy authority remain separate semantic requirements.
+Memory references may support general review reasoning but are not comparison artifact citations.
+
+For ordinary task evaluators, investigation receives evidence context and a notes-only contract;
+decision instructions are supplied during tool-free finalization. Each stage uses live prompt fitting.
+Finalization retries retain successful inspected evidence without repeating investigation. Full worker
+technique playbooks are not automatically delivered to evaluators. Web evaluation uses module-owned
+review policy; modules without one retain their existing policy constraints.
+
+Native output-limit diagnostics classify the actual failed provider output separately from reasoning.
+An unfinished JSON array with repeated complete strings is output repetition, not reasoning exhaustion.
+The existing bounded retry requests a minimal selection from the same registry; it does not increase
+the output allowance for repetition or publish truncated decisions. Sensitive internal diagnostics
+retain bounded excerpts; logs and trace exports retain their existing secret-redaction boundary.
+
+Technique agents inherit operation and task correlation from the active technique event scope.
+Standalone calls have no operation session unless explicitly supplied. Native output repetition
+recovery retains inspected evidence and retries once without increasing its generation allowance.
+
+Execution recovery takes precedence over missing-output repair. Recovery retains the frozen workstream
+and authentication requirement, and web-owned matching records missing input fields and identity gaps
+in task recovery context with observed artifact references. These diagnostics do not establish semantic
+support or satisfy execution requirements. Authorized request providers remain available during repair.
+
+Web baseline ownership checks every assigned item before issuing a request. Legacy parameter records
+with unresolved inputs require executor resolution rather than a bare controller request. Path placeholders
+without declared path parameters are contract inconsistencies, including when the same name is declared
+in the query. Source declarations and frozen snapshots remain unchanged. Request matching rejects those
+inconsistencies; repair diagnostics retain them separately from authorization conclusions.
+Builder and critic task views render the typed anonymous baseline scope without changing stored acceptance.
+Execution repair records absent capabilities and stops when no supplied provider can execute them;
+unknown runtime providers remain eligible for discovery. Failed requests with contradictory source
+declarations schedule one bounded, deduplicated inventory investigation per parent contract. Investigation
+does not supersede the assessment. After successful investigation, a successor assessment is created only
+when every parent item maps uniquely to a source-backed usage in a newly validated snapshot. Ambiguous,
+unchanged, or still inconsistent inventories leave the original coverage gap unresolved. Successors retain
+replacement lineage while clearing prior receipts, evidence, and authenticated contexts.
+
+Snapshot execution receipts do not require a discovery procedure. Explicit execution requirements
+continue to require matched task-local execution and durable current-operation output. Controller
+requirement diagnostics are persisted for bounded execution repair.
+
+For active operation tasks, raw `http_request` results include `capture_ref` pointing to an atomic
+request/response artifact. Captures bind the task and tool invocation, including HTTP error responses.
+Transport failures produce no completed exchange. Raw requests carrying recognizable authentication
+material have unknown identity; credential-backed authenticated requests retain their validated identity.
+If capture storage fails, the response remains available with `capture_error` so repair can preserve it
+without repeating the request.
+
+The controller records `execution_requirement_diagnostics` per requirement, including assigned item IDs,
+matched invocations, missing capabilities, output availability, and request/identity mismatches. Repair
+prompts render only unresolved rows from that resolution pass. Matching does not run again during prompt
+rendering, and mismatches from multiple requirements remain available together. Completed execution with
+missing output requires output repair; unavailable inputs, identities, or providers remain coverage gaps.
+These diagnostics establish provenance and availability, while semantic acceptance is assessed separately.
+
+### SPA discovery and application request assignments
+
+SPA routes remain inventory evidence even when no browser has visited them. A route declaration
+can support a navigation accessibility task; it does not declare the API operation used by that page.
+Bundle producers mark these endpoint subjects with `attributes.http_subject_kind=navigation` and
+standalone parameters with `discovery_candidate`. Canonical application combinations remain under
+`attributes.request_usage`, including their method, URL, parameters, headers, body and source provenance.
+
+Before new web coverage templates are persisted or expanded into identity comparisons, the web adapter
+classifies their frozen subjects. Navigation work explicitly requests GET accessibility and retains its
+response; a SPA shell establishes accessibility only. Standalone parameters and subjects lacking a
+request contract receive scoped source-analysis work that publishes an inventory manifest containing
+resolved usages or explicit gaps. They do not inherit an executable request from endpoint summaries.
+Assignment diagnostics retain each subject's classification and reason, plus the source snapshot digest.
+Equivalent source-resolution work is deduplicated across identity workstreams. Completed resolution
+manifests become supplemental inputs to subsequent task creation; existing snapshots stay immutable.
+
+Application authorization tasks use executor-owned sequencing: establish a captured successful owner
+request with suitable concrete inputs before replay as another identity. Controller receipts establish
+execution only. Neither a transport success nor HTTP 200 proves intended application behavior, and
+matching generic errors cannot establish enforcement. Valid OpenAPI/Swagger declarations retain their
+authority over declared request formats; conflicting observed usages keep separate provenance. Role
+credentials, authentication, and compatible tool contexts remain prerequisites, with missing contexts
+recorded as coverage gaps.
+
+Saved bundle analysis includes `extraction_summary` with operation, unresolved-request, API-path and
+SPA-route counts plus request-analysis status. This summary is derived from the complete extraction;
+it does not establish successful application behavior or exhaustive request resolution. Evaluators use
+the frozen mapping criteria and documented limitations without adding a login-execution requirement.
+Repair separates missing execution receipts from semantic evidence gaps, names the unmet criterion,
+and reuses matched captures when only durable output is missing. Per-requirement recovery diagnostics
+are rendered once instead of repeating aggregate request and identity mismatch lists.
+
+Technique feedback remains separate from executor conversation. Technique recommendation updates and
+retrieved guidance can still add executor context; this change does not alter that architecture or
+claim to eliminate all causes of context reduction.
+
+
+### Evaluator acquisition facts and repair disposition
+
+Web API acquisition publishes an `acquisition_summary` in both the saved manifest and tool result.
+It separates successfully acquired contracts from failed candidate locations and counts declared request
+usages. Evaluator review facts are rebuilt from task-local structured acquisition records, including
+manifests saved before the summary field existed. Contract provenance establishes declarations, not
+successful application behavior. Conflicting worker summaries require review of the cited contract.
+
+Evaluators receive frozen criterion IDs, procedure methods, gap policy, and authentication requirements.
+Mapping records discovered interfaces and unresolved roles, tenants, and credentials; successful login
+is required only when the frozen task requires it. Missing documentation can be synthesized from
+retained evidence without adding authentication execution to the task.
+
+Explicit `repair.kind: none` requires empty executor instructions. Terminal evidence limitations may
+remain without repair. `acceptance` repairs closure or synthesizes missing artifacts from retained
+evidence; `execution` obtains additional evidence within frozen scope. Contradictory instructions enter
+the existing bounded schema correction path, without inferring a repair kind from prose. Investigation
+messages and their module policy remain available during structured finalization and retries; prompt
+fitting removes advisory history before required review facts.
+
+### Inventory isolation and explicit repair disposition
+
+An evaluator may return `done` with `repair.kind: none` and retained coverage limitations.
+The controller preserves that disposition; required execution receipts remain a separate gate.
+Inventory synthesis validates sources individually before merging. Rejected sources retain their
+reference, hash, and validation diagnostic as coverage gaps while valid inventory stays available.
+If no usable inventory remains, one correction task uses retained artifacts to produce a new validated
+artifact. Unchanged inputs are not retried. Unavailable prerequisites block dependent phases without
+turning an expected evidence failure into an operation exception.
+
+JavaScript extraction locations bind to the analyzed artifact and its SHA-256, with bounded excerpts
+from the same bytes. Formatted-source offsets must never be applied to the original minified bundle.
+These bindings establish provenance, not whether an unresolved request is application code.
+
+Source validation merges complementary endpoint records before canonical deduplication. Synthesis tracks
+provider artifact references per workstream; rejecting its only usable inventory source leaves that
+workstream incomplete and requests correction, even when other workstreams provide valid inventory.
+
+When `allow_partial_synthesis` is enabled, valid inventory remains consumable with incomplete workstreams
+recorded in `mapping_coverage`. Tasks with an explicit prerequisite on an incomplete workstream are
+blocked; other snapshot tasks can assess the available items. Strict synthesis contracts still require
+correction before acceptance. Missing identities and suitable request inputs retain their own gates.
+
+Discovery mapping completion requires explicit subject correlation. Resolved usage attributes carry
+`source_subject_ids`; structured unresolved gaps carry `item_id`, `target_id`, and `reason`.
+Accepted completion records retain per-subject outcomes and the manifest digest. Legacy completion
+flags without subject outcomes do not establish investigation completion. Recovery records retain a
+stable `inventory_retry_root` and an immediate `replacement_of` link, with at most two replacements.
+
+Discovery publication structure is checked before semantic evaluation. Missing subject identifiers or
+blank gap reasons enter the existing bounded acceptance repair without executing target requests.
+Evaluator review facts bind field-presence checks and errors to each accepted artifact and digest;
+these facts do not establish source support or security impact. Original and frozen copies must be
+reviewed separately. Artifact searches default to literal text, including `|`; use `search_regex=true`
+for alternation. Results echo `search_pattern` and `search_mode` so empty searches are interpreted
+according to the actual query.
+
+### Request contract validation
+
+HTTP request usages retain the canonical structured shape. Both `parameters` and
+`headers` are lists of entries with `name`, `location`, and a structured `value`.
+Legacy declaration-only entries may omit `value`; omitted locations default to query. These
+remain unresolved for direct replay and require suitable captured inputs for evidence matching.
+Body declarations also retain the existing `schema` and `structured` states. Symbolic expressions
+may be omitted when unknown; an explicitly supplied expression must be a string.
+For example, an unknown required header is represented as:
+
+```json
+{"name": "Accept", "location": "header", "value": {"state": "symbolic", "expression": "required Accept value"}}
+```
+
+A known value uses `{"state": "literal", "value": "application/json"}`.
+Dictionary-shaped header mappings and alternate `query` mappings are rejected.
+Malformed discovery publications return field diagnostics through bounded acceptance
+repair; symbolic inputs remain unresolved and are never replayed as placeholder literals.
+
+Publication repair uses retained evidence, edits a new manifest copy, validates it, and replaces the
+acceptance artifact reference. Automatic technique guidance is omitted during evaluator synthesis
+repair; normal execution retains it. Tool availability is rendered separately for each cycle.
+
+Inventory conversion reports inventory-schema validity only. Request-contract task acceptance additionally
+checks assigned subject linkage, structured usage evidence, and explicit unresolved coverage gaps.
+
+Inventory transformations publish content-addressed copies before task creation or acceptance
+freezing. Scope filtering returns an in-memory view and preserves the source. Acceptance checks
+never reconcile newly discovered endpoints into evidence. Later discoveries belong in supplemental
+publications; they do not rebase existing tasks or their frozen digests. Normalization, including
+legacy compatibility handling, never rewrites the source; frozen digest mismatches remain errors.
+
+A typed publication validation rejection routes the next actor cycle to artifact repair. That cycle
+uses retained artifacts and supplied read/search/edit/validate/acceptance tools. If an editor or
+validator is unavailable, the controller records the capability gap and ends the task partially
+failed. Acceptance-only recovery remains available for correcting submissions backed by valid
+artifacts. Restricted closure prompts advertise only their selected tools.
+
+### Request input resolution
+
+Web coverage separates a valid request declaration from a concrete request ready for execution.
+Controller assignment routes symbolic or schema-only inputs through scoped `request_inputs` resolution
+before execution or identity fan-out. Resolution uses existing scoped artifacts, preserves the original
+inventory, and publishes a supplemental manifest with source links and `input_binding_evidence` artifact
+references. Validated gaps complete resolution while request execution and authorization remain
+unassessed. New concrete usages are executed from new frozen snapshots; historical task contracts and
+acceptance records are never rewritten. Equivalent unresolved subjects are not repeatedly assigned;
+new source or binding evidence can support supplemental resolution.
+
+```mermaid
+flowchart LR
+    A[Frozen request declaration] --> B{Inputs concrete?}
+    B -->|Yes| C[Execution task]
+    B -->|No| D[Scoped input resolution]
+    D --> E[Supplemental manifest with binding evidence]
+    E --> F[New frozen snapshot]
+    F --> C
+    D --> G[Validated gap: execution unassessed]
+```
+
+A resolved usage retains `attributes.source_subject_ids` and `attributes.usage_evidence`, and adds
+`attributes.input_binding_evidence`, for example `["artifact:artifacts/owned-fixture.json"]`.
+Literal body values represent the captured wire string, including JSON serialization and a matching
+Content-Type header when required. A gap retains the source declaration and an `unassessed_gaps`
+entry with the assigned `item_id`, `target_id`, and a reason grounded in inspected evidence. The
+controller checks structural linkage and request compatibility; semantic review checks suitability
+and whether the cited artifacts support the selected bindings.
+
+Artifact references establish operation-local availability, not task dependencies. Explicit `task:`
+references require completed tasks, and controller inventory batches select eligible completed producers.
+Resetting a consumer phase preserves its evidence and acceptance history without making those consumers
+dependencies of replacement tasks using the same immutable snapshot.
+
+Technique feedback evaluators and independent reviewers receive separate bounded artifact readers and searchers.
+Each role may perform four reads and four searches, with two of each per artifact and 8,000-character
+result limits. Both tools share the task artifact allowlist. Corrections and finalization use retained
+evidence without inspection tools; historical worker capabilities do not grant current tool access.
+
+Publication repair allows 12 tool calls, including at most eight inspection calls. Each attempt
+receives a unique output path; completion still requires changed validation and acceptance.
+
+Technique matching and automatic delivery emit task-correlated stage and exception-category diagnostics
+without exporting exception messages. Unchanged failed inputs are suppressed within the hook instance;
+changed lookup context can retry. Capture failures are isolated and deduplicated, preserving other
+observations and the executor's original input and tool results.
+
+Eligible missing acceptance is reconciled from task-local evidence before requesting worker correction.
+Replayed acceptance still passes ordinary evidence guards and task evaluation.
+
+Missing-acceptance replay runs after worker evidence retention and pending-submission reconciliation,
+before the missing-criteria decision. Rejected unchanged inputs are suppressed within that task run;
+artifact content, contract, or execution-receipt changes permit reconsideration. Explicit semantic
+submissions and specialized acceptance owners retain precedence. Replay events identify cycle and
+criterion; successful recording does not independently establish semantic completion.
+
+### Mapping observations and authorization verification
+
+Mapping exercises each assigned request and identity independently. Identical responses, denials,
+and application errors are valid observations when method, inputs and identity match the frozen
+assignment. Missing identities, transport failures and unsafe unexecuted requests leave mapping
+partially failed. Knowing intended access policy is not a prerequisite for observing responses.
+
+Python retains mapping assessments with capture references, response status and content type,
+body hashes, differences and explicit coverage gaps. Body equality is unknown when a controller
+capture is truncated. Assessments do not establish authorization enforcement or a vulnerability.
+Hypothesis generation freezes relevant assessments and their capture references as investigation
+inputs, including observations from incomplete tasks, and may propose conditional future tests.
+Authorization verification still requires appropriate baselines and evidence of the access boundary.
+
+Publication repair exposes one task-bound `submit_publication_repair(items, unassessed_gaps, summary)`
+tool plus targeted inspection tools. Python chooses unique candidate and validated artifact paths,
+retains rejected submissions, validates schema, assigned coverage, reference availability and freshness,
+then records observation acceptance through the existing acceptance service. Validation metadata stays
+in the controller; the model does not manage filenames, digests or separate validation receipts.
+Independent semantic review still determines whether the evidence supports the publication.
+
+Each repair permits ten inspection calls, two submissions and twenty model turns. Exhausting inspection
+blocks further reads while preserving unused submissions. A rejected first submission returns stage,
+subject/field diagnostics and the submitted entries for one correction attempt. Unsupported content
+remains incomplete. Templates contain only assigned source entries and frozen identifiers; Python does
+not invent request inputs, evidence or gap reasons. Existing tool response limits continue to apply.
+
+Repair events distinguish schema validity, assignment coverage, recorded acceptance and pending semantic
+review. Completion checks include all recorded outcomes. Task journals still retain artifact references
+and digests separately from bounded summaries for other converter-based workflows.
+
+Request repair preserves matching captures, corrects diagnosed method/input/body mismatches, and exercises
+missing identities. Mapping scope comes from assigned inventory IDs and targets. Historical evidence and
+acceptance remain unchanged; a fresh operation or explicitly requested phase reset can regenerate
+contracts. A literal-search miss alone does not contradict a composed source expression; reviewers inspect
+bound expressions and preserve unresolved bindings as justified gaps where the criterion permits them.
+
+Gap-only repair submissions retain the exact assigned entries from the frozen snapshot in the new
+publication. Missing frozen entries remain errors. Repair submission instructions are supplied only
+to the repair cycle; normal task prompts retain their existing publication tools.
+
+Inventory merge rejects invalid source manifests with source-specific coverage gaps instead of
+terminating planning. Canonical artifact-reference metadata is validated before publication;
+malformed subjects are not executable. Historical evidence is never rewritten to satisfy validation.
+Task review uses accepted publication references and current digests, distinct from frozen source
+inventories. Explicit unresolved outcomes preserve symbolic declarations without claiming execution.
+Comparison investigation and final decision prompts share the same task-scoped citation registry
+and artifact-reader catalog. Invalid citations remain errors with eligible IDs supplied for correction.
+
+Phase resets archive tasks as `replanned`. Archived tasks do not suppress fresh inventory
+assignments or consume their retry attempts. Task creation checks remaining snapshot subjects
+after submission and retains an incomplete result when bounded correction attempts leave gaps.
+
+Creation accounting also checks required mapping workstreams and applicable identity comparisons.
+Resolution assignments and validated current resolution outcomes account for discovery subjects
+without claiming execution. Correction prompts use the remaining subject batch; snapshot submissions
+are idempotent so retained assignments survive correction. The `task_creation_coverage` event reports
+eligible, accounted, missing, and newly created counts separately.
+
+Fresh reset assignments use distinct task IDs when the original IDs are archived, preserving
+prior task records while keeping assignment deduplication stable within the new workflow.
+
+Phase evaluators receive aggregate acceptance state and optional controller-generated detail files.
+The files freeze task and acceptance records and eligible memories for that evaluation. Bounded
+read_artifact and search_artifact access is optional; zero reads never prevents completion or incurs
+a penalty. Existing coverage and semantic completion rules still apply.
+
+Mapping uses separate anonymous coverage and one authenticated account per declared role for each
+inventory partition. Matching responses are valid observations. Missing executions remain coverage
+gaps. Hypothesis-driven tests retain anonymous-versus-role, same-role account, and different-role
+comparisons and their identity requirements through execution and validation. Two-account provisioning
+remains available for those tests.

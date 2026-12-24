@@ -185,12 +185,16 @@ npm run typecheck
 
 Environment variables passed to Python container:
 
-| Variable             | Purpose                 |
-|----------------------|-------------------------|
-| `AWS_REGION`         | Bedrock provider region |
-| `PYTHONUNBUFFERED=1` | Immediate stdout flush  |
-| `FORCE_COLOR=1`      | ANSI color preservation |
-| `LANGFUSE_HOST`      | Observability endpoint  |
+| Variable             | Purpose                                |
+|----------------------|----------------------------------------|
+| `AWS_REGION`         | Bedrock provider region                |
+| `PYTHONUNBUFFERED=1` | Immediate stdout flush                 |
+| `FORCE_COLOR=1`      | ANSI color preservation                |
+| `LANGFUSE_HOST`      | Observability endpoint                 |
+| `ENABLE_PHOENIX`     | Enable Phoenix trace export (opt-in)   |
+| `PHOENIX_HOST`       | Phoenix server URL                     |
+| `PHOENIX_PROJECT_NAME` | Project name stamped on traces       |
+| `PHOENIX_API_KEY`    | Optional authenticated Phoenix access  |
 
 ## Troubleshooting
 

@@ -1,6 +1,7 @@
 """Exercise the real HTTPX TLS boundary against a locally signed HTTPS source."""
 
 import ipaddress
+import shutil
 import ssl
 import subprocess
 import threading
@@ -81,6 +82,11 @@ def test_real_source_tls_honors_ca_overrides_and_rejects_unknown_ca(local_source
     if trust == "file":
         monkeypatch.setenv("SSL_CERT_FILE", str(certificate))
     else:
+        # The hashed-CA directory layout must use the OpenSSL CLI's digest, as
+        # that is the lookup Python's ssl module performs; it is an offline
+        # call on the test-generated certificate, not a recon tool.
+        if shutil.which("openssl") is None:
+            pytest.skip("openssl is required for the hashed CA directory layout")
         directory = tmp_path / "hashed-ca"
         directory.mkdir()
         digest = subprocess.run(

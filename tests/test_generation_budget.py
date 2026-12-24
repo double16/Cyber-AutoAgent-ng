@@ -247,7 +247,8 @@ def test_actual_provider_wire_serialization(monkeypatch, provider, completion_ke
     assert model._output_tokens == 8192
 
 
-def test_litellm_native_structured_output_forwards_actual_generation_limit(monkeypatch):
+@pytest.mark.parametrize("reasoning", [None, "low"])
+def test_litellm_native_structured_output_forwards_actual_generation_limit(monkeypatch, reasoning):
     import strands.models.litellm as sdk
 
     monkeypatch.setattr("modules.handlers.conversation_budget.estimate_prompt_tokens", lambda *_a, **_kw: 35000)
@@ -259,16 +260,23 @@ def test_litellm_native_structured_output_forwards_actual_generation_limit(monke
         return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content='{"status":"done"}'))])
 
     monkeypatch.setattr(sdk.litellm, "acompletion", completion)
-    model = sdk.LiteLLMModel(model_id="fixture", params={"max_tokens": 8192, "temperature": 0.2},
+    model = sdk.LiteLLMModel(model_id="fixture",
+                             client_args={"api_base": "http://localhost:10100/inference/v1", "api_key": "chat-fixture"},
+                             params={"max_tokens": 8192, "temperature": 0.2},
                              context_window_limit=40000)
+    if reasoning is not None:
+        model.client_args["reasoning_effort"] = reasoning
     model._output_tokens = 8192
     model._cyber_llm_role = "task_executor"
     attach_generation_budget(model, "litellm", "fixture", None)
     result = asyncio.run(_consume(model.structured_output(Result, [{"role": "user", "content": [{"text": "task"}]}])))
+    assert captured[0].get("reasoning_effort") == reasoning
     assert result[0]["output"].status == "done"
     assert captured[0]["max_tokens"] == 4200
     assert captured[0]["temperature"] == 0.2
     assert captured[0]["stream"] is False
+    assert captured[0]["api_base"] == "http://localhost:10100/inference/v1"
+    assert captured[0]["api_key"] == "chat-fixture"
     assert "max_tokens" not in model.client_args
 
 
@@ -407,3 +415,53 @@ def test_litellm_native_mode_bypasses_catalog_tool_fallback(monkeypatch):
     assert captured[0]["response_format"] is Result
     assert not captured[0].get("tools")
     assert "response_format" not in model.config["params"]
+
+
+@pytest.mark.parametrize("kind", ["reasoning_loop", "reasoning_exhaustion"])
+@pytest.mark.parametrize("fail_twice", [False, True])
+def test_structured_reasoning_recovery_is_bounded_and_preserves_contract(kind, fail_twice):
+    from strands.types.exceptions import MaxTokensReachedException
+
+    from modules.agents.multi_agent_workflow import MultiAgentWorkflowController, WorkflowInvariantError
+    from modules.config.models.invocation import invocation_output_tokens, invocation_reasoning
+    from modules.config.types import BudgetConfig
+    from modules.handlers.max_token_recovery import MaxTokenClassification
+    from tests.test_multi_agent_workflow import FakeState, _plan, _runtime
+
+    calls = []
+    events = []
+
+    def runner(role, prompt, *_args):
+        calls.append((invocation_output_tokens(role), invocation_reasoning(role), prompt))
+        if len(calls) == 1 or fail_twice:
+            error = MaxTokensReachedException("limit")
+            error.max_token_classification = MaxTokenClassification(kind, 0.9, "hash", 2000,
+                                                                   is_reasoning_induced=True)
+            raise error
+        return '{"status":"done"}'
+
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(), budget=BudgetConfig(max_duration_minutes=60), state_store=FakeState(_plan()),
+        text_runner=runner,
+    )
+    controller._emit_workflow_event = events.append
+    contract = controller._plan_critic_prompt({
+        "objective": "assess", "constraints": ["authorized scope only"], "current_phase": 1,
+        "phases": [{"title": "Inventory", "completion_criteria": ["Produce a bounded inventory"]}],
+    }, ["Preserve negative controls"])
+    if fail_twice:
+        with pytest.raises(WorkflowInvariantError, match="structured decision incomplete"):
+            controller._run_json_text_agent("plan_critic", contract, [], "system", output_model_override=Result)
+    else:
+        assert controller._run_json_text_agent("plan_critic", contract, [], "system",
+                                               output_model_override=Result) == {"status": "done"}
+    assert len(calls) == 2
+    assert calls[1][1] == "none"
+    assert calls[0][0] == calls[1][0]
+    assert contract in calls[1][2]
+    assert "Do not reconstruct" in calls[1][2]
+    assert "Preserve negative controls" in calls[1][2]
+    assert "semantically equivalent criteria" in calls[1][2]
+    assert "authorized scope only" in calls[1][2]
+    assert [event["requested_reasoning"] for event in events
+            if event["type"] == "structured_generation_recovery"] == ["none"]

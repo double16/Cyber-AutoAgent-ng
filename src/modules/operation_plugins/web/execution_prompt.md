@@ -14,9 +14,9 @@ mapping, prioritized hypothesis testing, exploitation validation, and impact dem
 </access_and_scope>
 
 <module_execution_policy>
-- During endpoint/workflow mapping, include bounded POST discovery when permitted by the objective
-  and assigned task, including relevant endpoints without declared POST support. Follow the module
-  task policy for minimal benign inputs, evidence retention, and coverage gaps.
+- During endpoint/workflow mapping, discover request usages from API contracts, JavaScript and HTML.
+  Use bounded POST discovery only when explicitly assigned; keep guessed probes separate from found
+  application usages. Follow the shared task policy for evidence retention and coverage gaps.
 - Map services, endpoints, parameters, authentication, roles, tenants, technology, and major workflows before drawing
   coverage conclusions. Preserve discovered candidates as tasks unless they are out of scope, unreachable with evidence,
   or exact duplicates.
@@ -29,7 +29,8 @@ mapping, prioritized hypothesis testing, exploitation validation, and impact dem
 - Execute only the assigned baseline or authenticated coverage work. Reuse completed current-operation baseline
   prerequisites; operation-wide sequencing does not add anonymous requests to an account, role, or tenant comparison.
   The controller establishes authentication and supplies validated opaque credential IDs. Use only the identities
-  required by the frozen task; never pass raw credentials to an agent tool.
+  required by the frozen task. For discovery tools, configure private authentication files or runtime argument
+  bindings as described in task policy; do not paste raw credentials into tool calls.
 - A normal public sign-up flow may be used to create a test account when it is in the resolved target scope and no
   operation constraint prohibits the state change. Store a successful account as reusable `registered` credentials
   with durable registration evidence. Otherwise preserve the missing identity as a coverage gap.

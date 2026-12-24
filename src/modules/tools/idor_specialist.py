@@ -34,9 +34,8 @@ import requests
 import urllib3
 from strands import ToolContext, tool
 
-from modules.utils.proxy import resolve_request_proxies
-
 from modules.tools.credentials import build_checked_out_idor_login_contexts, record_checked_out_credential_usage
+from modules.utils.proxy import resolve_request_proxies
 
 module_path = Path(__file__).resolve().parent / "advanced_payload_coordinator.py"
 
@@ -442,7 +441,7 @@ def _perform_login(
             "timeout": timeout,
             "verify": False,
             "allow_redirects": True,
-            "proxies": resolve_request_proxies(),
+            "proxies": resolve_request_proxies(url=login_url),
         }
 
         if auth_type == "oauth" or auth_type == "jwt":
@@ -906,7 +905,7 @@ def _send_request(
             "timeout": request_config.timeout,
             "allow_redirects": True,
             "verify": False,
-            "proxies": resolve_request_proxies(),
+            "proxies": resolve_request_proxies(url=url),
         }
 
         # Request Type logic from IDORChecker.py

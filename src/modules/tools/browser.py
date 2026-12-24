@@ -6,6 +6,7 @@ import contextvars
 import csv
 import datetime
 import functools
+import inspect
 import json
 import logging
 import os
@@ -39,6 +40,12 @@ from strands import tool
 from tldextract import tldextract
 
 from modules import __version__
+from modules.tools.artifact_lineage import (
+    BROWSER_CAPTURE,
+    artifact_lineage_marker,
+    file_digest,
+    make_lineage_link,
+)
 from modules.tools.browser_stagehand import REDIRECT_STATUSES, StagehandConfig
 from modules.tools.browser_stagehand import BrowserSession as Stagehand
 
@@ -57,15 +64,51 @@ _BROWSER_RETRIABLE_ERRORS = (
     "Target crashed",
 )
 _PAGE_CHANGE_POLL_INTERVAL_SECONDS = 0.25
+_NEW_ACTION_PAGES_SETTLE_SECONDS = 1.0
 _MAX_PAGE_CHANGE_TIMEOUT_SECONDS = 60
 _FORM_CONTROL_DIAGNOSTIC_LIMIT = 100
 _FORM_ACTION_EVENT_CAPTURE_KEY = "__cyber_autoagent_form_action_events__"
 _ACTION_RESULT_FIELD_MISSING = object()
 _LAST_INTERACTION_RECEIPTS: list[dict[str, Any]] = []
+_HAR_SAVED_PATTERN = re.compile(r"\[Full HAR saved to ([^\]]+)\]")
+
+
+def _browser_capture_marker(path: str, subject: str = "") -> str:
+    """Return a controller-only lineage marker for one browser-captured file."""
+
+    if not path or not os.path.isfile(path):
+        return ""
+    link = make_lineage_link(
+        output_ref=f"artifact:{path}",
+        producer_role=BROWSER_CAPTURE,
+        output_digest=file_digest(path),
+        subject=subject,
+    )
+    return artifact_lineage_marker([link]) if link is not None else ""
+
+
+def _har_lineage_marker(summary: str) -> str:
+    """Return lineage for a HAR file named in a capture summary, if present."""
+
+    match = _HAR_SAVED_PATTERN.search(summary or "")
+    return _browser_capture_marker(match.group(1)) if match else ""
 
 
 class BrowserTabAmbiguity(RuntimeError):
     """An action opened several tabs without a unique next working page."""
+
+
+_BROWSER_IDENTITY_GENERATION = 0
+
+
+def browser_identity_generation() -> int:
+    """Return an opaque generation invalidated when browser authentication can be lost."""
+    return _BROWSER_IDENTITY_GENERATION
+
+
+def _invalidate_browser_identity() -> None:
+    global _BROWSER_IDENTITY_GENERATION
+    _BROWSER_IDENTITY_GENERATION += 1
 
 
 def latest_browser_interaction_receipts() -> list[dict[str, Any]]:
@@ -81,8 +124,87 @@ def set_browser_interaction_receipts(receipts: list[dict[str, Any]]) -> None:
     _LAST_INTERACTION_RECEIPTS = [dict(receipt) for receipt in receipts]
 
 
+# Narrow, case-insensitive phrases that unambiguously indicate a rejected
+# credential. Only the canonical phrase is ever retained; response bodies,
+# headers, and secret values are never stored in receipts.
+_LOGIN_ERROR_MARKERS = (
+    "user not found",
+    "no such user",
+    "account not found",
+    "invalid credentials",
+    "invalid password",
+)
+_LOGIN_ERROR_MARKER_SCAN_LIMIT = 8192
+
+
+def _login_error_marker_from_text(text: Any) -> str:
+    """Return the canonical allowlisted error marker in bounded text, or empty."""
+
+    if not isinstance(text, str):
+        return ""
+    lowered = text[:_LOGIN_ERROR_MARKER_SCAN_LIMIT].lower()
+    for marker in _LOGIN_ERROR_MARKERS:
+        if marker in lowered:
+            return marker
+    return ""
+
+
+async def _response_error_marker(response: Any) -> str:
+    """Extract a secret-free login error marker from a 4xx/5xx response body.
+
+    Playwright response bodies are fetched whole, so scanning is bounded by
+    truncating before matching, and only an allowlisted phrase is returned.
+    Text/JSON content types are scanned; other declared types and unreadable
+    bodies degrade to no marker, preserving status-only receipt behaviour.
+    """
+
+    try:
+        status = getattr(response, "status", None)
+    except Exception:
+        return ""
+    if isinstance(status, bool) or not isinstance(status, int) or not 400 <= status <= 599:
+        return ""
+    try:
+        headers = getattr(response, "headers", None)
+        if inspect.isawaitable(headers):
+            headers = await headers
+    except Exception:
+        headers = None
+    if isinstance(headers, Mapping):
+        for name, value in headers.items():
+            if str(name).lower() != "content-type" or not isinstance(value, str) or not value.strip():
+                continue
+            content_type = value.split(";", 1)[0].strip().lower()
+            if not (
+                content_type.startswith("text/")
+                or content_type == "application/json"
+                or content_type.endswith("+json")
+            ):
+                return ""
+            break
+    try:
+        body = getattr(response, "text", None)
+    except Exception:
+        return ""
+    if isinstance(body, str):
+        return _login_error_marker_from_text(body)
+    if not callable(body):
+        return ""
+    try:
+        text = body()
+        if inspect.isawaitable(text):
+            text = await text
+    except Exception:
+        return ""
+    return _login_error_marker_from_text(text)
+
+
 async def _interaction_response_receipts(requests: Sequence[Request]) -> list[dict[str, Any]]:
-    """Collect same-action response metadata without retaining headers or bodies."""
+    """Collect same-action response metadata without retaining headers or bodies.
+
+    Error responses may contribute only a bounded, allowlisted ``error_marker``
+    derived from the body; callers that know a login URL gate on it there.
+    """
 
     requests = tuple(requests)
     receipts: list[dict[str, Any]] = []
@@ -93,13 +215,84 @@ async def _interaction_response_receipts(requests: Sequence[Request]) -> list[di
                 if response is None:
                     continue
                 parsed = urlsplit(request.url)
-                receipts.append(
-                    {
-                        "method": request.method,
-                        "url": urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", "")),
-                        "status": response.status,
-                    }
-                )
+                receipt: dict[str, Any] = {
+                    "method": request.method,
+                    "url": urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", "")),
+                    "status": response.status,
+                }
+                marker = await _response_error_marker(response)
+                if marker:
+                    receipt["error_marker"] = marker
+                receipts.append(receipt)
+    return receipts
+
+
+_RENDERED_LOGIN_PAGE_SCRIPT = """
+limit => {
+    const body = document.body;
+    const text = body ? (body.innerText || "") : "";
+    const loginFormPresent = Array.from(
+        document.querySelectorAll('form input[type="password"]')
+    ).some(element => {
+        const rect = element.getBoundingClientRect();
+        const style = getComputedStyle(element);
+        return rect.width > 0 && rect.height > 0
+            && style.visibility !== "hidden" && style.display !== "none";
+    });
+    return { text: text.slice(0, limit), login_form_present: loginFormPresent };
+}
+"""
+
+
+async def _rendered_login_page_state(page: Any) -> dict[str, Any]:
+    """Return secret-free post-action rendered-page state for a possible 200 rejection.
+
+    Only the normalized final URL, whether a visible login form (a form with a
+    password input) is present, and an allowlisted canonical marker derived
+    from visible page text are retained. Page HTML, field values, and secrets
+    are never returned; any probe failure degrades to no annotation.
+    """
+
+    try:
+        raw_url = getattr(page, "url", "")
+        parsed = urlsplit(str(raw_url)) if isinstance(raw_url, str) and raw_url else None
+        final_url = (
+            urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", ""))
+            if parsed is not None else ""
+        )
+        result = await page.evaluate(_RENDERED_LOGIN_PAGE_SCRIPT, _LOGIN_ERROR_MARKER_SCAN_LIMIT)
+    except Exception:
+        return {}
+    if not isinstance(result, dict):
+        return {}
+    state: dict[str, Any] = {
+        "final_url": final_url,
+        "login_form_present": result.get("login_form_present") is True,
+    }
+    marker = _login_error_marker_from_text(result.get("text"))
+    if marker:
+        state["rendered_error_marker"] = marker
+    return state
+
+
+async def _annotate_receipts_with_rendered_page(
+    receipts: list[dict[str, Any]], page: Any,
+) -> list[dict[str, Any]]:
+    """Attach rendered-page state to receipts only when a 200 response occurred.
+
+    Scanning 200 bodies indiscriminately would load whole response bodies;
+    the rendered DOM (visible text only) is the cleaner source for the
+    re-rendered-login-form case. Non-200 receipt batches keep status/marker
+    behaviour unchanged, and probe failures leave receipts untouched.
+    """
+
+    if not any(isinstance(receipt.get("status"), int) and not isinstance(receipt.get("status"), bool)
+               and receipt["status"] == 200 for receipt in receipts):
+        return receipts
+    state = await _rendered_login_page_state(page)
+    if state:
+        for receipt in receipts:
+            receipt.update(state)
     return receipts
 
 
@@ -139,13 +332,38 @@ def _browser_action_category(action: str) -> str:
     return "other"
 
 
-async def _new_action_pages(context, previous_pages):
+async def _new_action_pages(
+    context, previous_pages, *, settle_delay_seconds: float = _NEW_ACTION_PAGES_SETTLE_SECONDS
+):
     """Allow cross-client target notifications to settle before selecting a tab."""
-    await asyncio.sleep(1)
+    if settle_delay_seconds > 0:
+        await asyncio.sleep(settle_delay_seconds)
     return [
         page for page in context.pages
         if page not in previous_pages and not page.is_closed()
     ]
+
+
+async def _wait_for_page_change(
+    page: Any,
+    before_content: str,
+    *,
+    timeout_seconds: float = 10,
+    poll_interval_seconds: float = _PAGE_CHANGE_POLL_INTERVAL_SECONDS,
+) -> dict[str, Any]:
+    """Poll ``page`` until its rendered content changes or the timeout elapses."""
+    deadline = asyncio.get_running_loop().time() + timeout_seconds
+    while True:
+        latest_content = await page.content()
+        summary = _page_change_summary(before_content, latest_content)
+        if summary["changed"]:
+            summary["timed_out"] = False
+            return summary
+        if asyncio.get_running_loop().time() >= deadline:
+            summary["timed_out"] = True
+            return summary
+        if poll_interval_seconds > 0:
+            await asyncio.sleep(poll_interval_seconds)
 
 
 def _stagehand_action_failure_reason(message: str) -> str:
@@ -854,11 +1072,14 @@ class BrowserService(EventEmitter):
 
     def _mark_crashed(self, *_):
         """Invalidate the renderer without replaying an interrupted action."""
+        _invalidate_browser_identity()
         self._crashed = True
         logger.error("Browser renderer crashed; explicit navigation is required for recovery")
 
     async def reset(self, *, strict: bool = False):
         """Reset the Stagehand session if the browser context becomes invalid."""
+
+        _invalidate_browser_identity()
 
         async def _inner_close():
             if self._initialized:
@@ -1454,6 +1675,7 @@ async def get_browser():
 async def reset_authentication_browser_session() -> None:
     """Clear authentication state without destroying the shared browser service."""
 
+    _invalidate_browser_identity()
     set_browser_interaction_receipts([])
     async with get_browser() as browser:
         async def _reset() -> None:
@@ -1638,6 +1860,8 @@ async def browser_goto_url(url: str):
         reset_notice: str | None = None
 
         async def _http_fallback(reason: str) -> str:
+            _invalidate_browser_identity()
+
             async def _impl() -> str:
                 parsed = urlparse(url)
                 origin = (
@@ -1766,7 +1990,7 @@ async def browser_goto_url(url: str):
                 ) as interaction_context:
                     async with browser.timeout():
                         await browser.page.goto(url)
-                    snapshot = await _save_rendered_page(browser)
+                    snapshot = await _save_rendered_page(browser, subject=url)
 
                     observations = "\n".join(
                         obs.description for obs in await browser.page.observe(
@@ -1776,7 +2000,10 @@ async def browser_goto_url(url: str):
                             )
                     )
                     summary = await interaction_context.summarize()
-                    return f"<observations>\n{observations}\n</observations>\n{snapshot}\n{summary}"
+                    har_marker = _har_lineage_marker(summary)
+                    return f"<observations>\n{observations}\n</observations>\n{snapshot}\n{summary}" + (
+                        f"\n{har_marker}" if har_marker else ""
+                    )
 
             return await browser.run_in_browser_loop(_impl)
 
@@ -1823,7 +2050,7 @@ async def browser_goto_url(url: str):
         return await _http_fallback("retry attempts exhausted")
 
 
-async def _save_rendered_page(browser: BrowserService) -> str:
+async def _save_rendered_page(browser: BrowserService, subject: str = "") -> str:
     """Save the current DOM before another interaction can replace it."""
 
     if not browser.artifacts_dir:
@@ -1833,7 +2060,8 @@ async def _save_rendered_page(browser: BrowserService) -> str:
     html_artifact_file = os.path.join(browser.artifacts_dir, f"browser_page_{time.time_ns()}.html")
     with open(html_artifact_file, "w", encoding="utf-8") as artifact:
         artifact.write(page_html)
-    return f"HTML content saved to artifact: {html_artifact_file}"
+    marker = _browser_capture_marker(html_artifact_file, subject)
+    return f"HTML content saved to artifact: {html_artifact_file}" + (f"\n{marker}" if marker else "")
 
 
 @tool
@@ -1856,7 +2084,12 @@ async def browser_get_page_html() -> str:
     """
     logger.info("browser_get_page_html")
     async with get_browser() as browser:
-        return await browser.run_in_browser_loop(lambda: _save_rendered_page(browser))
+        try:
+            page_url = str(getattr(browser.page, "url", "") or "")
+        except Exception:
+            page_url = ""
+        subject = page_url if page_url.startswith(("http://", "https://")) else ""
+        return await browser.run_in_browser_loop(lambda: _save_rendered_page(browser, subject=subject))
 
 
 @tool
@@ -1887,7 +2120,12 @@ async def browser_take_screenshot() -> str:
             logger.warning("browser_take_screenshot: %s", message)
             return message
         logger.info("browser_take_screenshot: %s", screenshot_artifact_file)
-        return f"Screenshot saved to artifact: {screenshot_artifact_file}"
+        try:
+            subject = str(browser.page.url)
+        except Exception:
+            subject = ""
+        marker = _browser_capture_marker(screenshot_artifact_file, subject)
+        return f"Screenshot saved to artifact: {screenshot_artifact_file}" + (f"\n{marker}" if marker else "")
 
 
 @tool
@@ -1986,6 +2224,9 @@ async def browser_perform_action(
     action: str,
     wait_for_page_change: bool = False,
     page_change_timeout_seconds: int = 10,
+    *,
+    settle_delay_seconds: float = _NEW_ACTION_PAGES_SETTLE_SECONDS,
+    page_change_poll_interval_seconds: float = _PAGE_CHANGE_POLL_INTERVAL_SECONDS,
 ):
     """
     Perform one atomic interaction on the current page in the shared browser
@@ -2036,6 +2277,8 @@ async def browser_perform_action(
         raise ValueError(
             f"page_change_timeout_seconds must be between 1 and {_MAX_PAGE_CHANGE_TIMEOUT_SECONDS}"
         )
+    if settle_delay_seconds < 0 or page_change_poll_interval_seconds < 0:
+        raise ValueError("settle_delay_seconds and page_change_poll_interval_seconds must be >= 0")
     action_category = _browser_action_category(action)
     logger.info("browser_perform_action: %s action", action_category)
     async with get_browser() as browser:
@@ -2062,7 +2305,9 @@ async def browser_perform_action(
                         recovery_url = str(browser.page.url)
                         previous_pages = set(browser.context.pages)
                         act_result = await browser.page.act(action_instruction)
-                        new_pages = await _new_action_pages(browser.context, previous_pages)
+                        new_pages = await _new_action_pages(
+                            browser.context, previous_pages, settle_delay_seconds=settle_delay_seconds
+                        )
                         if len(new_pages) == 1:
                             await browser.stagehand.select_page(new_pages[0])
                             browser._bind_page()
@@ -2176,21 +2421,14 @@ async def browser_perform_action(
                     raise RuntimeError(f"Stagehand browser action failed: {failure_reason}")
                 page_change = None
                 if wait_for_page_change:
-                    async def _wait_for_page_change() -> dict[str, Any]:
-                        deadline = asyncio.get_running_loop().time() + page_change_timeout_seconds
-                        latest_content = before_content
-                        while True:
-                            latest_content = await browser.page.content()
-                            summary = _page_change_summary(before_content, latest_content)
-                            if summary["changed"]:
-                                summary["timed_out"] = False
-                                return summary
-                            if asyncio.get_running_loop().time() >= deadline:
-                                summary["timed_out"] = True
-                                return summary
-                            await asyncio.sleep(_PAGE_CHANGE_POLL_INTERVAL_SECONDS)
-
-                    page_change_task = asyncio.create_task(_wait_for_page_change())
+                    page_change_task = asyncio.create_task(
+                        _wait_for_page_change(
+                            browser.page,
+                            before_content,
+                            timeout_seconds=page_change_timeout_seconds,
+                            poll_interval_seconds=page_change_poll_interval_seconds,
+                        )
+                    )
                     try:
                         await browser.page.wait_for_load_state(
                             "networkidle", timeout=page_change_timeout_seconds * 1000
@@ -2212,6 +2450,7 @@ async def browser_perform_action(
                 )
                 summary = await interaction_context.summarize()
                 receipts = await _interaction_response_receipts(interaction_context.requests)
+                receipts = await _annotate_receipts_with_rendered_page(receipts, browser.page)
                 har_match = re.search(r"\[Full HAR saved to ([^\]]+)\]", summary)
                 if har_match:
                     for receipt in receipts:
@@ -2228,7 +2467,10 @@ async def browser_perform_action(
                 f"{json.dumps({'final_url': final_url, **page_change}, sort_keys=True)}\n"
                 "</page_change_result>"
             )
-        return f"<observations>\n{observations}\n</observations>\n{summary}{page_change_result}"
+        har_marker = _har_lineage_marker(summary)
+        return f"<observations>\n{observations}\n</observations>\n{summary}{page_change_result}" + (
+            f"\n{har_marker}" if har_marker else ""
+        )
 
 
 @tool
@@ -2304,3 +2546,17 @@ async def browser_observe_page(instruction: str | None = None) -> list[str]:
         retval = await browser.run_in_browser_loop(_impl)
         logger.info("browser_observe_page: %s", retval)
         return retval
+
+
+
+async def interactive_navigation_state() -> dict:
+    """Return structured navigation metadata without model inference."""
+    async with get_browser() as browser:
+        async def snapshot():
+            return {
+                "url": str(browser.page.url),
+                "links": await browser.page.evaluate(
+                    "() => Array.from(document.querySelectorAll('a[href]'), a => a.href)"
+                ),
+            }
+        return await browser.run_in_browser_loop(snapshot)

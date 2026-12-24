@@ -33,8 +33,12 @@ def invoke_technique_structured(agent, prompt, schema, *, investigate=False, fin
             schema.model_json_schema(), agent.model.config["model_id"],
         ))
         first = allocate_generation(request)
-        retry = allocate_generation(replace(request, preferred_tokens=first.generation_tokens * 2))
-        if retry.generation_tokens <= first.generation_tokens:
+        repetitive = getattr(error, "max_token_classification", None)
+        repetitive = getattr(repetitive, "kind", None) == "output_repetition"
+        retry = first if repetitive else allocate_generation(
+            replace(request, preferred_tokens=first.generation_tokens * 2)
+        )
+        if not repetitive and retry.generation_tokens <= first.generation_tokens:
             raise RuntimeError("Truncated technique decision cannot fit a larger output allocation") from error
         logger.info("Technique truncation recovery initial_tokens=%d retry_tokens=%d",
                     first.generation_tokens, retry.generation_tokens)

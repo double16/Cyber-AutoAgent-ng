@@ -145,3 +145,71 @@ async def test_http_cancellation_before_and_during_body(monkeypatch, cancel_afte
             url="https://example.test",
             tool_context=SimpleNamespace(cancel_signal=signal),
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [200, 400, 404, 500])
+@pytest.mark.parametrize("authentication", ["anonymous", "authorization", "userinfo"])
+async def test_raw_http_task_capture(monkeypatch, tmp_path, status, authentication):
+    import json
+
+    from modules.tools import memory
+
+    client_type = httpx.AsyncClient
+    monkeypatch.setattr(
+        "modules.tools.http_request.httpx.AsyncClient",
+        lambda **kwargs: client_type(transport=httpx.MockTransport(
+            lambda request: httpx.Response(status, text="observed result"),
+        ), **kwargs),
+    )
+    monkeypatch.setattr(memory, "_get_database_store", lambda: object())
+    monkeypatch.setattr(memory, "active_credential_task", lambda *_: SimpleNamespace(task_uid="current-task"))
+    monkeypatch.setattr(memory, "_operation_output_root", lambda: str(tmp_path))
+    result = await http_request(
+        method="GET", url="https://user:secret@example.test" if authentication == "userinfo" else "https://example.test",
+        headers={"Authorization": "Bearer secret"} if authentication == "authorization" else {},
+        tool_context=SimpleNamespace(cancel_signal=None, tool_use={"toolUseId": "observed-call"}),
+    )
+    capture = json.loads((tmp_path / result["capture_ref"].removeprefix("artifact:")).read_text())
+    assert result["status"] == capture["response"]["status"] == status
+    assert capture["task_uid"] == "current-task" and capture["tool_use_id"] == "observed-call"
+    assert capture["authentication_context"]["mode"] == (
+        "anonymous" if authentication == "anonymous" else "unknown"
+    )
+    assert capture["authentication_context"]["credential_id"] == ""
+    assert "secret" not in json.dumps(capture)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["no_task", "disk_failure", "transport_failure"])
+async def test_raw_capture_failure_does_not_fabricate_receipt(monkeypatch, tmp_path, scenario):
+    from modules.tools import memory
+
+    def respond(request):
+        if scenario == "transport_failure":
+            raise httpx.ConnectError("unavailable")
+        return httpx.Response(403, text="observed denial")
+
+    client_type = httpx.AsyncClient
+    monkeypatch.setattr(
+        "modules.tools.http_request.httpx.AsyncClient",
+        lambda **kwargs: client_type(transport=httpx.MockTransport(respond), **kwargs),
+    )
+    monkeypatch.setattr(memory, "_get_database_store", lambda: object())
+    monkeypatch.setattr(memory, "active_credential_task", lambda *_: (
+        None if scenario == "no_task" else SimpleNamespace(task_uid="task")
+    ))
+    monkeypatch.setattr(memory, "_operation_output_root", lambda: str(tmp_path))
+
+    def fail_capture(*args, **kwargs):
+        raise OSError("cannot persist")
+
+    monkeypatch.setattr("modules.tools.http_evidence_capture.capture_http_exchange", fail_capture)
+    context = SimpleNamespace(cancel_signal=None, tool_use={"toolUseId": "call"})
+    if scenario == "transport_failure":
+        with pytest.raises(httpx.ConnectError):
+            await http_request("GET", "https://example.test", tool_context=context)
+    else:
+        result = await http_request("GET", "https://example.test", tool_context=context)
+        assert result["status"] == 403 and "capture_ref" not in result
+        assert result.get("capture_error") == ("durable_capture_unavailable" if scenario == "disk_failure" else None)

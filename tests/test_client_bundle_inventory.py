@@ -106,6 +106,12 @@ def test_client_bundle_inventory_writes_extraction_and_scoped_manifest(
         (artifacts / "inventory-manifest.json").read_text(encoding="utf-8")
     )
     assert result["api_path_count"] == 1
+    assert extraction["extraction_summary"] == {
+        name: result[name] for name in (
+            "request_operation_count", "unresolved_request_count", "request_analysis_status",
+            "spa_route_count", "api_path_count",
+        )
+    }
     assert extraction["api_paths"] == ["/api/products"]
     assert extraction["spa_routes"] == ["/userprofile"]
     assert extraction["auth_storage_keys"] == ["token"]
@@ -115,7 +121,7 @@ def test_client_bundle_inventory_writes_extraction_and_scoped_manifest(
     assert extraction["source_map_references"] == ["app.js.map"]
     assert extraction["external_origins"] == ["https://example.invalid"]
     assert all("example.invalid" not in item["value"] for item in manifest["items"])
-    assert any(
+    assert not any(
         item["value"] == "http://target.test:3000/api/products"
         for item in manifest["items"]
     )
@@ -367,9 +373,12 @@ uncertain({url:`${api.email}/candidate`,method:"POST"});'''
     for manifest in [direct, reconverted]:
         endpoint = next(i for i in manifest["items"] if i["value"] == "https://target.test/api/file/raw")
         interaction = endpoint["attributes"]["interaction"]
-        assert interaction["operations"] == ["GET", "PUT"]
+        assert interaction["operations"] == ["GET"]
+        file_usages = [i["attributes"]["request_usage"] for i in manifest["items"]
+                       if i["value"] == endpoint["value"]]
+        assert {usage["method"] for usage in file_usages} == {"GET", "PUT"}
         assert interaction["operation_provenance"] == "inferred"
-        assert len(interaction["extensions"]["client_source_operations"]) == 2
+        assert endpoint["attributes"]["request_usage"]["parameters"][0]["name"] == "path"
         email = next(i for i in manifest["items"] if i["value"] == "https://target.test/api/email/sendSupportEmail")
         assert email["attributes"]["interaction"]["operations"] == ["GET"]
         assert {i["name"] for i in email["attributes"]["interaction"]["inputs"]} == {
@@ -380,5 +389,52 @@ uncertain({url:`${api.email}/candidate`,method:"POST"});'''
                    for gap in manifest["unassessed_gaps"])
         merged = converter._merge_inventory_manifests([("artifact:artifacts/source.json", manifest),
                                                       ("artifact:artifacts/second.json", manifest)])
-        assert len([i for i in merged["items"] if i["value"] == endpoint["value"]]) == 1
+        assert len([i for i in merged["items"] if i["value"] == endpoint["value"]]) == 2
         assert any(gap.get("callee") == "uncertain" for gap in merged["unassessed_gaps"])
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_bundle_context_provenance_requires_matching_source_hash(tmp_path, monkeypatch, valid):
+    import hashlib
+
+    _operation_root(monkeypatch, tmp_path)
+    monkeypatch.setattr(bundle_tool, "resolve_inventory_target", lambda *_: ("https://target.test", "target-1"))
+    monkeypatch.setattr(bundle_tool, "_format_bundle_with_webcrack", lambda *_: (None, "unavailable"))
+    (tmp_path / "artifacts").mkdir()
+    source = tmp_path / "artifacts/app.js"
+    source.write_text('fetch("/api/file?path=a.txt")')
+    source.with_name("app.js.context.json").write_text(json.dumps({
+        "sha256": hashlib.sha256(source.read_bytes()).hexdigest() if valid else "mismatch",
+        "discovery_context": {"mode": "authenticated", "credential_id": "A"},
+    }))
+    bundle_tool.client_bundle_inventory(
+        "artifact:artifacts/app.js", "artifacts/extraction.json", "artifacts/inventory.json",
+    )
+    payload = json.loads((tmp_path / "artifacts/extraction.json").read_text())
+    assert payload["discovery_context"]["mode"] == ("authenticated" if valid else "unknown")
+
+
+@pytest.mark.parametrize("formatted", [True, False])
+def test_request_locations_bind_to_exact_analysis_bytes(monkeypatch, tmp_path, formatted):
+    import hashlib
+
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    original = b'fetch("/api/raw")'
+    analyzed = '/* café */\nfetch("/api/formatted");\nfetch(dynamicPath);'.encode()
+    (artifacts / "app.js").write_bytes(original)
+    _operation_root(monkeypatch, tmp_path)
+    monkeypatch.setattr(bundle_tool, "resolve_inventory_target", lambda *_: ("https://target.test", "target-1"))
+    monkeypatch.setattr(bundle_tool, "_format_bundle_with_webcrack",
+                        lambda _: (analyzed, "formatted") if formatted else (None, "unavailable"))
+    bundle_tool.client_bundle_inventory("artifact:artifacts/app.js", "artifacts/extracted.json",
+                                        "artifacts/manifest.json")
+    payload = json.loads((artifacts / "extracted.json").read_text())
+    expected = analyzed if formatted else original
+    entries = payload["operations"] + payload["unresolved_requests"]
+    assert entries
+    for entry in entries:
+        assert entry["analysis_sha256"] == hashlib.sha256(expected).hexdigest()
+        assert entry["analysis_artifact"] == payload["analysis_artifact"]
+        location = entry["source_location"]
+        assert entry["source_excerpt"] == expected[location["start_byte"]:location["end_byte"]].decode()

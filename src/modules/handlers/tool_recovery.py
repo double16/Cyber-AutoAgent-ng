@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import logging
@@ -22,7 +23,13 @@ from strands.hooks import (
     HookRegistry,
 )
 
-from modules.tools.artifact_references import extract_artifact_references
+from modules.tools.artifact_lineage import (
+    ArtifactLineageLink,
+    extract_artifact_lineage,
+    normalize_artifact_lineage,
+    strip_lineage_markers,
+)
+from modules.tools.artifact_references import extract_absolute_artifact_paths, extract_artifact_references
 from modules.tools.shell_provenance import shell_execution_provenance
 from modules.utils.redaction import redact
 
@@ -167,7 +174,45 @@ def _result_success(result: Any, exception: Exception | None = None) -> bool:
 def _artifact_references(*values: Any) -> tuple[str, ...]:
     """Capture canonical artifact references from tool results before summaries are bounded."""
 
-    return tuple(extract_artifact_references(*values)[:16])
+    references = extract_artifact_references(*values)
+    # Preserve path candidates before display text is truncated. Authorization and
+    # current-operation ownership remain the controller's responsibility.
+    for value in values:
+        text = value if isinstance(value, str) else json.dumps(value, default=str)
+        for path in extract_absolute_artifact_paths(text):
+            reference = f"artifact:{path}"
+            if reference not in references:
+                references.append(reference)
+    return tuple(references)
+
+
+def _parse_structured_output(value: Any) -> Any | None:
+    """Parse one full, untruncated tool result into structured data, if possible.
+
+    Only strict JSON is accepted, after removing controller-only lineage
+    markers. A bounded summary is never passed here, so a cut-off payload
+    cannot be repaired or guessed from.
+    """
+
+    if isinstance(value, (dict, list)):
+        return copy.deepcopy(value)
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = json.loads(strip_lineage_markers(value))
+    except (TypeError, ValueError):
+        return None
+    return parsed if isinstance(parsed, (dict, list)) else None
+
+
+def _structured_output(*values: Any) -> Any | None:
+    """Return the first structured parse from full (unbounded) tool results."""
+
+    for value in values:
+        parsed = _parse_structured_output(value)
+        if parsed is not None:
+            return parsed
+    return None
 
 
 def _shell_executable(tool_input: dict[str, Any]) -> str:
@@ -418,10 +463,19 @@ class ToolOutcome:
     output_fingerprint: str = ""
     raw_output_summary: str = ""
     artifact_refs: tuple[str, ...] = ()
+    input_artifact_refs: tuple[str, ...] = ()
+    artifact_refs_complete: bool = False
     structured_input: dict[str, Any] | None = None
     execution_receipts: tuple[ExecutionReceipt, ...] = ()
     inspected_source_ranges: tuple[dict[str, Any], ...] = ()
     inspection_result_ref: str = ""
+    artifact_digest: tuple[str, str] | None = None
+    artifact_lineage: tuple[ArtifactLineageLink, ...] = ()
+    invocation_context: dict[str, Any] | None = None
+    # Full structured result parsed from the untruncated raw/output at
+    # construction. Controller decisions parse this, never the bounded
+    # ``output_summary``/``raw_output_summary`` display texts.
+    structured_output: Any | None = None
 
 
 class ToolOutcomeJournal:
@@ -448,6 +502,8 @@ class ToolOutcomeJournal:
         output: Any,
         raw_output: Any = None,
         recovery_role: str = "normal",
+        invocation_context: dict[str, Any] | None = None,
+        artifact_lineage: Iterable[ArtifactLineageLink | dict[str, Any]] | None = None,
     ) -> ToolOutcome:
         self._sequence += 1
         internal_input = tool_input
@@ -459,7 +515,28 @@ class ToolOutcomeJournal:
         else:
             input_summary = str(internal_input)
         artifact_refs = _artifact_references(output, raw_output)
+        input_artifact_refs = _artifact_references(internal_input)
+        # Preserve controller correlation fields before display summaries are truncated.
+        # Parse the structured result once, from the full untruncated
+        # raw/output; bounded summaries below are display-only.
+        structured_output = _structured_output(raw_output, output)
+        artifact_digest = None
+        if isinstance(structured_output, dict):
+            reference, digest = structured_output.get("artifact_ref"), structured_output.get("sha256")
+            if isinstance(reference, str) and reference and isinstance(digest, str) and digest:
+                artifact_digest = (reference, digest)
         execution_receipts = _execution_receipts(tool_name, internal_input, output)
+        # Lineage is producer-recorded only: accept an explicit link set or a
+        # structured payload/marker in the result, never filename/URL matches.
+        # Failed invocations produced no durable output to link.
+        if success:
+            artifact_lineage_links = (
+                normalize_artifact_lineage(artifact_lineage)
+                if artifact_lineage is not None
+                else extract_artifact_lineage(raw_output if raw_output is not None else output)
+            )
+        else:
+            artifact_lineage_links = ()
         inspected_source_ranges = ()
         inspection_result_ref = ""
         if success:
@@ -480,12 +557,17 @@ class ToolOutcomeJournal:
             success=success,
             correctable=correctable,
             input_summary=_bounded_text(input_summary, 6000 if tool_name == "create_tasks" else 500),
-            output_summary=_bounded_text(output),
+            output_summary=_bounded_text(strip_lineage_markers(output) if isinstance(output, str) else output),
             recovery_role=recovery_role,
             input_fingerprint=_value_fingerprint(internal_input),
             output_fingerprint=_value_fingerprint(output),
             raw_output_summary=_bounded_text(raw_output if raw_output is not None else output),
+            artifact_lineage=artifact_lineage_links,
             artifact_refs=artifact_refs,
+            input_artifact_refs=input_artifact_refs,
+            artifact_refs_complete=True,
+            artifact_digest=artifact_digest,
+            invocation_context=copy.deepcopy(invocation_context),
             structured_input=(
                 internal_input
                 if isinstance(internal_input, dict)
@@ -494,6 +576,7 @@ class ToolOutcomeJournal:
             execution_receipts=execution_receipts,
             inspected_source_ranges=inspected_source_ranges,
             inspection_result_ref=inspection_result_ref,
+            structured_output=structured_output,
         )
         self._entries.append(outcome)
         return outcome
@@ -516,7 +599,9 @@ def _normalized_tool_outcome(event: AfterToolCallEvent, recovery_role: str = "no
     tool_name = str(tool_use.get("name", "unknown"))
     tool_input = tool_use.get("input", {})
     raw_output = _result_text(event.result)
-    output = raw_output
+    # Keep controller-only lineage markers out of agent-visible text; the
+    # journal still extracts them from raw_output.
+    output = strip_lineage_markers(raw_output)
     success = _result_success(event.result, event.exception)
     if not success and _is_interpretable_curl_http_result(tool_name, tool_input, output):
         success = True
@@ -549,14 +634,36 @@ class ToolOutcomeRecordingHook(HookProvider):
     ) -> None:
         self.journal = journal
         self.recovery_role = recovery_role
+        self._invocation_contexts: dict[str, tuple[str, dict]] = {}
 
     def register_hooks(self, registry: HookRegistry) -> None:
+        registry.add_callback(BeforeToolCallEvent, self._before_tool, order=HookOrder.SDK_FIRST)
         registry.add_callback(AfterToolCallEvent, self._after_tool, order=HookOrder.SDK_FIRST)
+
+    def _before_tool(self, event: BeforeToolCallEvent) -> None:
+        from modules.utils.task_resources import current_task_resources
+
+        tool_id = str(event.tool_use.get("toolUseId", ""))
+        self._invocation_contexts.pop(tool_id, None)
+        resources = current_task_resources()
+        if resources is None:
+            return
+        context = {}
+        for provider in resources.values.get("invocation_context_providers", {}).values():
+            try:
+                context.update(provider(event.tool_use.get("name", ""), event.tool_use.get("input", {})))
+            except Exception:
+                logger.debug("Invocation context unavailable")
+        fingerprint = _value_fingerprint({"name": event.tool_use.get("name"), "input": event.tool_use.get("input")})
+        self._invocation_contexts[tool_id] = (fingerprint, copy.deepcopy(context))
 
     def _after_tool(self, event: AfterToolCallEvent) -> None:
         tool_id = str(event.tool_use.get("toolUseId", event.tool_use.get("_toolUseId", "")))
         role = self.recovery_role(tool_id) if self.recovery_role is not None else "normal"
-        self.journal.append(**_normalized_tool_outcome(event, role))
+        fingerprint, context = self._invocation_contexts.pop(tool_id, ("", None))
+        observed = _value_fingerprint({"name": event.tool_use.get("name"), "input": event.tool_use.get("input")})
+        self.journal.append(**_normalized_tool_outcome(event, role),
+                            invocation_context=context if fingerprint == observed else None)
 
 
 class EvaluatorArtifactReadLimitHook(HookProvider):

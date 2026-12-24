@@ -45,6 +45,20 @@ def _after(tool_id, name, tool_input, *, status, text):
     )
 
 
+def test_tool_outcome_records_input_artifact_provenance():
+    outcome = ToolOutcomeJournal().append(
+        tool_use_id="convert",
+        tool_name="recon_output_to_inventory_manifest",
+        success=True,
+        correctable=False,
+        tool_input={"source_artifact": "artifact:artifacts/bundle.js"},
+        output={"status": "success", "artifact_ref": "artifact:artifacts/inventory.json"},
+    )
+
+    assert outcome.input_artifact_refs == ("artifact:artifacts/bundle.js",)
+    assert outcome.artifact_refs == ("artifact:artifacts/inventory.json",)
+
+
 
 def _dispatch_after(hook, event):
     if isinstance(hook, TaskFailureRecoveryHook):
@@ -1436,3 +1450,74 @@ def test_outcome_journal_records_invoked_http_subject_only(tool_name, url, succe
     assert receipt.subjects == (url,)
     assert receipt.request_count == 1
     assert receipt.collection is False
+
+
+@pytest.mark.parametrize("payload,expected", [
+    ({"artifact_ref": "artifact:result", "sha256": "a" * 64}, ("artifact:result", "a" * 64)),
+    ({"artifact_ref": "artifact:result"}, None),
+    ({"artifact_ref": 42, "sha256": "digest"}, None),
+    ({"artifact_ref": "artifact:result", "sha256": ""}, None),
+    ([], None),
+    ("not json", None),
+])
+def test_journal_retains_only_artifact_digest_metadata(payload, expected):
+    text = json.dumps(payload) if not isinstance(payload, str) else payload
+    outcome = ToolOutcomeJournal().append(
+        tool_use_id="result", tool_name="generic_tool", success=True, correctable=False,
+        tool_input={}, output="display summary", raw_output=text,
+    )
+    assert outcome.artifact_digest == expected
+
+
+def test_invocation_context_is_controller_owned_and_provider_failure_is_closed():
+    from modules.utils.task_resources import current_task_resources, task_resource_scope
+
+    journal = ToolOutcomeJournal()
+    hook = ToolOutcomeRecordingHook(journal)
+    # Model-supplied metadata is ordinary input, never controller provenance.
+    hook._before_tool(_before("plain", "shell", {"invocation_context": {"authentication": ["forged"]}}))
+    hook._after_tool(_after("plain", "shell", {"invocation_context": {"authentication": ["forged"]}},
+                                status="success", text="authenticated"))
+    assert journal.entries()[0].invocation_context is None
+    with task_resource_scope():
+        def unavailable(*_args):
+            raise ValueError("expired")
+
+        current_task_resources().values["invocation_context_providers"] = {"test": unavailable}
+        hook._before_tool(_before("expired", "shell", {}))
+        hook._after_tool(_after("expired", "shell", {}, status="success", text="authenticated"))
+    assert journal.entries()[-1].invocation_context == {}
+    assert not hook._invocation_contexts
+
+
+def test_invocation_context_cannot_survive_input_rewrite():
+    from modules.utils.task_resources import current_task_resources, task_resource_scope
+
+    journal = ToolOutcomeJournal()
+    hook = ToolOutcomeRecordingHook(journal)
+    with task_resource_scope():
+        current_task_resources().values["invocation_context_providers"] = {
+            "test": lambda *_: {"trusted": "dispatch"},
+        }
+        hook._before_tool(_before("rewritten", "shell", {"command": "authenticated crawl"}))
+        hook._after_tool(_after("rewritten", "shell", {"command": "anonymous crawl"},
+                                status="success", text="done"))
+    assert journal.entries()[0].invocation_context is None
+
+
+@pytest.mark.parametrize("producer", ["browser_goto_url", "shell", "runtime-mcp"])
+def test_outcome_journal_retains_absolute_capture_before_truncation(producer):
+    outcome = ToolOutcomeJournal().append(
+        tool_use_id="navigation", tool_name=producer, success=True, correctable=False,
+        tool_input={"url": "http://target.test"},
+        output="Observed controls " + "x" * 10000 + "\n[Full HAR saved to /app/outputs/op/artifacts/capture.har]",
+    )
+    assert "artifact:/app/outputs/op/artifacts/capture.har" in outcome.artifact_refs
+    assert "capture.har" not in outcome.output_summary
+
+
+def test_artifact_provenance_retains_more_than_sixteen_references():
+    from src.modules.handlers.tool_recovery import _artifact_references
+
+    references = [f"artifact:artifacts/capture_{index}.json" for index in range(20)]
+    assert _artifact_references({"evidence_refs": references}) == tuple(references)

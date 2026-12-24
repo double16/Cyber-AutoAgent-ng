@@ -73,11 +73,9 @@ def test_supported_request_forms(text, path):
         'let path="/api/a"; path++; fetch(path)',
         'const path="/api/a"; function f(path) { fetch(path); }',
         'const path="/api/a"; function f() { const path=unknown; fetch(path); }',
-        "fetch(`/api/${runtime}/raw`)",
         'fetch("http://[bad")',
         'fetch("/api/x",{method:"BAD METHOD"})',
         "const a=b; const b=a; fetch(a)",
-        'fetch("/api" + runtime)',
         "fetch(`\\n/api/x`)",
         "fetch('/api/\\'x' + unknown)",
     ],
@@ -140,18 +138,17 @@ fetch(`/api/${dynamic}`);
     endpoint = manifest["items"][0]
     interaction = endpoint["attributes"]["interaction"]
     assert endpoint["value"] == "https://target.test/api/file/raw"
-    assert interaction["operations"] == ["GET", "PUT"]
+    assert interaction["operations"] == ["GET"]
     assert interaction["operation_provenance"] == "inferred"
-    details = interaction["extensions"]["client_source_operations"]
-    assert len(details) == 2
-    assert {"name": "body", "location": "body", "type": "opaque"} not in details[0]["inputs"]
-    assert {"name": "body", "location": "body", "type": "opaque"} in details[1]["inputs"]
+    usages = [item["attributes"]["request_usage"] for item in manifest["items"] if item["kind"] == "endpoint"]
+    assert [usage["method"] for usage in usages] == ["GET", "PUT", "GET"]
+    assert usages[0]["body"]["state"] == "absent"
+    assert usages[1]["body"]["state"] == "symbolic"
     assert endpoint["attributes"]["implementation_refs"] == ["artifact:artifacts/source.js"]
-    assert manifest["unassessed_gaps"][0]["reason"] == "unresolved_client_request"
-    assert len([item for item in manifest["items"] if item["kind"] == "endpoint"]) == 1
-    assert [item["value"] for item in manifest["items"] if item["kind"] == "parameter"] == ["path"]
-    attach_client_bundle_evidence(manifest, payload)
-    assert len(details) == 2
+    assert any(gap["reason"] == "unresolved_client_request" for gap in manifest["unassessed_gaps"])
+    extraction.attach_request_operations(manifest, payload)
+    assert len([item for item in manifest["items"] if item["kind"] == "endpoint"]) == 3
+
 
 
 @pytest.mark.parametrize(
@@ -206,13 +203,11 @@ def test_inventory_preserves_observed_methods_and_deduplicates_analysis_gaps():
     extraction.attach_request_operations(manifest, payload)
     extraction.attach_request_operations(manifest, payload)
     endpoint = next(i for i in manifest["items"] if i["kind"] == "endpoint")
-    assert endpoint["attributes"]["interaction"]["operations"] == ["HEAD", "GET"]
-    assert endpoint["attributes"]["interaction"]["operation_provenance_by_operation"] == {
-        "HEAD": "observed", "GET": "inferred",
-    }
-    parameter = next(i for i in manifest["items"] if i["kind"] == "parameter")
-    assert parameter["attributes"]["interaction"]["operations"] == ["HEAD", "GET"]
+    assert endpoint["attributes"]["interaction"]["operations"] == ["HEAD"]
+    source = next(i for i in manifest["items"] if i.get("attributes", {}).get("request_usage"))
+    assert source["attributes"]["interaction"]["operations"] == ["GET"]
     assert len(manifest["unassessed_gaps"]) == 1
+
 
 
 def test_converted_source_operations_cannot_rebind_target_or_target_id():
@@ -270,7 +265,7 @@ def test_constant_config_aliases_preserve_method_and_inputs(call):
 
 
 @pytest.mark.parametrize("source", [
-    "request(runtime)", "request()", 'axios.post("/api/x", {name:value})',
+    "request(runtime)", "request()",
     'const config={url:"/api/x",method:"POST"}; config.url="/api/y"; request(config)',
     'const config={url:"/api/x",method:"POST"}; const alias=config; alias.method="DELETE"; request(config)',
     'const config={url:"/api/x",method:"POST"}; Object.assign(config,{method:"DELETE"}); request(config)',
@@ -434,7 +429,7 @@ def test_unresolved_configurations_survive_inventory_conversion():
     payload = {**extraction.extract_client_requests("request(dynamic)"), "target": "https://target.test"}
     manifest = {"items": []}
     attach_client_bundle_evidence(manifest, payload)
-    assert manifest["unassessed_gaps"][0]["reason"] == "unresolved_client_request"
+    assert any(gap["reason"] == "unresolved_client_request" for gap in manifest["unassessed_gaps"])
     assert manifest["unassessed_gaps"][0]["source_location"]["start_byte"] == 0
 
 
@@ -489,9 +484,13 @@ def test_source_parameters_replace_inferred_get_with_declared_or_unknown_method(
         "target_id": "target-1",
     }
     extraction.attach_request_operations(manifest, payload)
-    for item in manifest["items"]:
-        if item["kind"] in {"endpoint", "parameter"}:
-            assert item["attributes"]["interaction"]["operations"] == ([method] if method else [])
+    endpoints = [i for i in manifest["items"] if i["kind"] == "endpoint"]
+    assert len(endpoints) == (1 if method else 0)
+    if method:
+        assert endpoints[0]["attributes"]["interaction"]["operations"] == [method]
+    else:
+        assert manifest["unassessed_gaps"]
+
 
 
 @pytest.mark.parametrize(
@@ -521,3 +520,61 @@ def test_dynamic_fetch_configuration_does_not_invent_get(source):
     result = extraction.extract_client_requests(source)
     assert result["operations"][0]["method"] is None
     assert result["unresolved_requests"][0]["reason"] == "unresolved_method"
+
+
+@pytest.mark.parametrize("source", ["fetch(`/api/${runtime}/raw`)", 'fetch("/api" + runtime)'])
+def test_symbolic_paths_are_inventory_usages_requiring_resolution(source):
+    from modules.tools.http_request_usages import resolve_request
+
+    result = extraction.extract_client_requests(source)
+    assert result["operations"][0]["method"] == "GET"
+    assert result["unresolved_requests"][0]["reason"] == "symbolic_request_path"
+    with pytest.raises(ValueError, match="resolution"):
+        resolve_request(result["operations"][0]["request_usage"])
+
+
+def test_axios_json_urlencoded_and_empty_values_preserve_request_structure():
+    result = extraction.extract_client_requests('''axios.post("/api/x", {name:value});
+fetch("/api/x",{method:"POST",body:JSON.stringify({name:"a", enabled:true, count:2})});
+fetch("/api/x",{method:"POST",body:new URLSearchParams({name:"a"})});
+axios.get("/api/x",{params:{q:"", page:2}});''')
+    usages = [operation["request_usage"] for operation in result["operations"]]
+    assert len(usages) == 4
+    assert usages[0]["method"] == "POST"
+    assert usages[1]["body"]["encoding"] == "json"
+    assert usages[1]["body"]["fields"]["enabled"]["value"] is True
+    assert usages[2]["body"]["encoding"] == "urlencoded"
+    assert usages[3]["parameters"][0]["value"]["value"] == ""
+    assert usages[3]["parameters"][1]["value"]["value"] == 2
+
+
+def test_wrapper_calls_preserve_distinct_literal_query_usages():
+    result = extraction.extract_client_requests('''
+function read(path){return fetch(`/api/file?path=${path}`)}
+read("a.txt"); read("b.txt");
+''')
+    usages = [operation["request_usage"] for operation in result["operations"]]
+    assert [usage["parameters"][0]["value"]["value"] for usage in usages] == ["a.txt", "b.txt"]
+    assert len({usage["id"] for usage in usages}) == 2
+
+
+def test_formdata_append_keeps_runtime_file_and_literal_fields():
+    result = extraction.extract_client_requests('''
+const body = new FormData(); body.append("file", selectedFile); body.append("label", "test");
+fetch("/api/upload", {method:"POST",body});
+''')
+    body = result["operations"][0]["request_usage"]["body"]
+    assert body["encoding"] == "multipart/form-data"
+    assert body["fields"][0]["value"]["state"] == "symbolic"
+    assert body["fields"][1]["value"]["value"] == "test"
+
+
+def test_compiled_anchor_is_a_found_navigation_usage_not_a_bare_constant():
+    source = '''const bare="/api/unbound";
+React.createElement("a", {href:"/api/file?path=a&type=text/plain"});
+x.jsx("a", {href:"/api/file?path=b&type=text/plain"});'''
+    result = extraction.extract_client_requests(source)
+    assert len(result["operations"]) == 2
+    assert all(operation["method"] == "GET" for operation in result["operations"])
+    assert [operation["request_usage"]["parameters"][0]["value"]["value"]
+            for operation in result["operations"]] == ["a", "b"]

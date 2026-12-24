@@ -26,6 +26,25 @@ _OUTPUT_OPTIONS = frozenset({"-o", "--output", "--output-file"})
 _WRAPPER_COMMANDS = frozenset({"command", "env", "exec", "nice", "stdbuf", "sudo", "timeout"})
 
 
+def attributable_process_status(source: str) -> bool:
+    """Whether shell success establishes success of its single executed payload."""
+    tree = _PARSER.parse(source.encode())
+    if tree.root_node.has_error:
+        return False
+    nodes = tuple(_walk(tree.root_node))
+    if any(node.type in {"pipeline", "command_substitution", "subshell", "if_statement",
+                         "while_statement", "for_statement", "function_definition"} for node in nodes):
+        return False
+    commands = literal_shell_commands(source)
+    if len(commands) == 1:
+        return True
+    prefix, separator, remainder = source.partition("&&")
+    leading = literal_shell_commands(prefix)
+    return bool(separator and len(commands) == 2 and len(leading) == 1
+                and len(leading[0]) == 2 and leading[0][0] == "cd"
+                and Path(leading[0][1]).is_absolute() and attributable_process_status(remainder))
+
+
 def shell_execution_provenance(command: str, initial_directory: str = "") -> ShellExecutionProvenance:
     """Parse a command without executing it and collect literal command/output values.
 
@@ -209,3 +228,24 @@ def _literal_path(value: str) -> str:
     if not candidate or any(token in candidate for token in ("$", "`", "*", "?", "[", "]")):
         return ""
     return candidate
+
+
+def literal_shell_commands(command: str) -> tuple[tuple[str, ...], ...]:
+    """Return isolated literal argv, excluding expansions and invalid shell syntax."""
+    tree = _PARSER.parse(command.encode())
+    if tree.root_node.has_error:
+        return ()
+    commands = []
+    for node in _walk(tree.root_node):
+        if node.type != "command":
+            continue
+        if any(child.type in {"command_substitution", "expansion", "simple_expansion", "process_substitution"}
+               for child in _walk(node)):
+            continue
+        try:
+            argv = tuple(shlex.split(_node_text(command, node)))
+        except ValueError:
+            continue
+        if argv:
+            commands.append(argv)
+    return tuple(commands)

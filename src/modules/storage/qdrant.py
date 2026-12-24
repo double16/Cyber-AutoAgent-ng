@@ -14,31 +14,46 @@ def build_embeddings(config: dict, constructors: dict | None = None) -> Any:
     if config.get("embeddings") is not None:
         return config["embeddings"]
     if constructors is None:
-        from modules.tools.memory import (
-            BedrockEmbeddings,
-            GoogleGenerativeAIEmbeddings,
-            OllamaEmbeddings,
-            _LiteLLMEmbeddings,
-        )
+        from langchain_aws import BedrockEmbeddings
+        from langchain_google_genai import GoogleGenerativeAIEmbeddings
+        from langchain_ollama import OllamaEmbeddings
+
+        from modules.storage.embeddings import LiteLLMEmbeddings
 
         constructors = {
             "bedrock": BedrockEmbeddings,
             "gemini": GoogleGenerativeAIEmbeddings,
             "ollama": OllamaEmbeddings,
-            "litellm": _LiteLLMEmbeddings,
+            "litellm": LiteLLMEmbeddings,
         }
-    provider = str(config.get("embedding_provider") or os.getenv("CYBER_AGENT_PROVIDER", "bedrock")).lower()
+    provider = str(
+        config.get("embedding_provider") or os.getenv("CYBER_AGENT_EMBEDDING_PROVIDER")
+        or os.getenv("CYBER_AGENT_PROVIDER", "bedrock")
+    ).strip().lower()
+    if provider not in {"ollama", "gemini", "litellm", "bedrock"}:
+        raise ValueError("Unsupported embedding provider")
     model = str(config.get("embedding_model") or os.getenv("CYBER_AGENT_EMBEDDING_MODEL", ""))
+    if not model.strip():
+        raise ValueError("An embedding model is required")
     if provider == "ollama":
         return constructors[provider](
             model=model,
-            base_url=str(config.get("ollama_base_url") or os.getenv("OLLAMA_HOST", "http://localhost:11434")),
+            base_url=str(
+                config.get("embedding_api_base") or config.get("ollama_base_url")
+                or os.getenv("OLLAMA_HOST", "http://localhost:11434")
+            ),
             client_kwargs={"trust_env": False},
         )
     if provider == "gemini":
         return constructors[provider](model=model, client_args={"trust_env": False})
     if provider == "litellm":
-        return constructors[provider](model)
+        return constructors[provider](
+            model,
+            **{
+                key: config[f"embedding_{key}"] for key in ("api_base", "api_key")
+                if config.get(f"embedding_{key}")
+            },
+        )
     from botocore.config import Config
 
     return constructors["bedrock"](

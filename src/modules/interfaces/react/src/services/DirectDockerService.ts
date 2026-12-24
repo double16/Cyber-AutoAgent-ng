@@ -447,6 +447,12 @@ export class DirectDockerService extends EventEmitter {
         env.push(`AZURE_API_VERSION=${config.azureApiVersion}`);
         env.push(`OPENAI_API_VERSION=${config.azureApiVersion}`); 
       }
+      if (config.llmApiBase !== undefined) env.push(`CYBER_AGENT_LLM_API_BASE=${config.llmApiBase ?? ''}`);
+      if (config.llmApiKey !== undefined) env.push(`CYBER_AGENT_LLM_API_KEY=${config.llmApiKey ?? ''}`);
+      if (config.embeddingProvider !== undefined) env.push(`CYBER_AGENT_EMBEDDING_PROVIDER=${config.embeddingProvider ?? ''}`);
+      if (config.embeddingApiBase !== undefined) env.push(`CYBER_AGENT_EMBEDDING_API_BASE=${config.embeddingApiBase ?? ''}`);
+      if (config.embeddingApiKey !== undefined) env.push(`CYBER_AGENT_EMBEDDING_API_KEY=${config.embeddingApiKey ?? ''}`);
+      if (config.embeddingDimensions !== undefined) env.push(`CYBER_AGENT_EMBEDDING_DIMENSIONS=${config.embeddingDimensions ?? ''}`);
       if (config.embeddingModel) {
         env.push(`CYBER_AGENT_EMBEDDING_MODEL=${config.embeddingModel}`);
       }
@@ -509,7 +515,7 @@ export class DirectDockerService extends EventEmitter {
       const maskEnv = (vars: string[]) => {
         const SENSITIVE = new Set([
           'AWS_SECRET_ACCESS_KEY', 'AWS_BEARER_TOKEN_BEDROCK', 'AWS_SESSION_TOKEN', 'AWS_EXTERNAL_ID',
-          'OPENAI_API_KEY',
+          'OPENAI_API_KEY', 'CYBER_AGENT_LLM_API_KEY', 'CYBER_AGENT_EMBEDDING_API_KEY',
           'ANTHROPIC_API_KEY', 'GEMINI_API_KEY', 'XAI_API_KEY', 'COHERE_API_KEY',
           'AZURE_API_KEY', 'LANGFUSE_SECRET_KEY'
         ]);
@@ -583,6 +589,29 @@ export class DirectDockerService extends EventEmitter {
         this.emit('event', {
           type: 'output',
           content: `[Observability] Disabled by user configuration in ${currentDeploymentMode} mode`,
+          timestamp: Date.now()
+        });
+      }
+
+      // Phoenix observability settings from config (opt-in)
+      env.push(`ENABLE_PHOENIX=${config.phoenixObservability ? 'true' : 'false'}`);
+      if (config.phoenixObservability) {
+        if (config.phoenixHost) {
+          env.push(`PHOENIX_HOST=${config.phoenixHost}`);
+        }
+        env.push(`PHOENIX_PROJECT_NAME=${config.phoenixProjectName || 'cyber-autoagent'}`);
+        if (config.phoenixApiKey) {
+          env.push(`PHOENIX_API_KEY=${config.phoenixApiKey}`);
+        }
+        this.emit('event', {
+          type: 'output',
+          content: '[Observability] Enabled Phoenix trace export',
+          timestamp: Date.now()
+        });
+      } else {
+        this.emit('event', {
+          type: 'output',
+          content: '[Observability] Phoenix disabled by user configuration',
           timestamp: Date.now()
         });
       }

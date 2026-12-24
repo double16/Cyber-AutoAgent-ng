@@ -39,6 +39,17 @@ FINALIZATION_GUIDANCE = (
 )
 
 
+
+class StructuredReviewPrompt(str):
+    """Explicit investigation inputs separate from the final decision contract."""
+
+    def __new__(cls, finalization: str, investigation: str, *, decision_contract: str | None = None):
+        value = super().__new__(cls, finalization)
+        value.investigation = investigation
+        value.decision_contract = decision_contract if decision_contract is not None else finalization
+        return value
+
+
 def native_unavailable(error: BaseException) -> bool:
     """Recognize explicit transport unavailability without confusing it with invalid model data."""
     if isinstance(error, (NotImplementedError, StructuredOutputUnavailableError)):
@@ -67,8 +78,12 @@ class StructuredPayload(dict):
 class NativeFinalizer(Model):
     """Bridge validated provider results into SDK events; never expose investigation tools."""
 
-    def __init__(self, model: Model, output_model: type[BaseModel]) -> None:
+    def __init__(
+        self, model: Model, output_model: type[BaseModel],
+        record_failed_metadata: Callable[[dict[str, Any]], None] | None = None,
+    ) -> None:
         self.model = model
+        self.record_failed_metadata = record_failed_metadata
         self.output_model = output_model
         self.schema_id = hashlib.sha256(json.dumps(output_model.model_json_schema(), sort_keys=True).encode()).hexdigest()
         provider = getattr(model, "_cyber_provider", "")
@@ -124,6 +139,11 @@ class NativeFinalizer(Model):
                 if output is None:
                     raise ValueError("Native structured generation returned no output")
             except Exception as error:
+                # The SDK never consumes buffered metadata when this iterator raises.
+                # Account before propagation (or transport fallback), while hooks are active.
+                if self.record_failed_metadata is not None:
+                    for event in metadata:
+                        self.record_failed_metadata(event["metadata"])
                 if not native_unavailable(error):
                     logger.info("Structured finalization mode=native schema=%s outcome=%s",
                                 self.schema_id, type(error).__name__)
@@ -158,6 +178,7 @@ def invoke_structured(
     before_finalize: Callable[[], None] | None = None,
     finalization_context: str = "",
     investigation_system_prompt: str | None = None,
+    investigation_prompt: str | None = None,
 ) -> Any:
     """Retain SDK lifecycle while selecting native output for the final decision only."""
     kwargs = dict(invocation_kwargs or {})
@@ -171,7 +192,7 @@ def invoke_structured(
         investigation_system = original_system if investigation_system_prompt is None else investigation_system_prompt
         agent.system_prompt = str(investigation_system or "") + INVESTIGATION_GUIDANCE
         try:
-            result = agent(prompt, **kwargs)
+            result = agent(investigation_prompt if investigation_prompt is not None else prompt, **kwargs)
         finally:
             agent.system_prompt = original_system
         if getattr(result, "stop_reason", None) in {
@@ -180,19 +201,32 @@ def invoke_structured(
             raise RuntimeError("Investigation stopped before structured finalization")
     if before_finalize is not None:
         before_finalize()
-    final_prompt = (finalization_context + FINALIZATION_GUIDANCE) if investigate else complete_prompt
-    adapter = NativeFinalizer(model, output_model)
+    final_prompt = ((complete_prompt if investigation_prompt is not None else finalization_context)
+                    + FINALIZATION_GUIDANCE) if investigate else complete_prompt
+    def record_failed_metadata(metadata: dict[str, Any]) -> None:
+        if metadata.get("usage"):
+            agent.event_loop_metrics.update_usage(metadata["usage"])
+        if metadata.get("metrics"):
+            agent.event_loop_metrics.update_metrics(metadata["metrics"])
+
+    adapter = NativeFinalizer(model, output_model, record_failed_metadata)
     registry = agent.tool_registry
     agent.tool_registry = ToolRegistry()
     agent.model = adapter
     previous_native = getattr(model, "_cyber_native_schema", False)
     model._cyber_native_schema = True
+    finalization_start = len(agent.messages)
     try:
         return agent(final_prompt, structured_output_model=output_model, **kwargs)
     except (ValidationError, ValueError, MaxTokensReachedException) as error:
         # Let the existing caller own correction counts. Carry evidence forward so its
         # next bounded attempt can close investigation instead of replaying tool calls.
-        error.native_finalization_messages = deepcopy(agent.messages)
+        retained = deepcopy(agent.messages)
+        if isinstance(error, MaxTokensReachedException):
+            retained = retained[:finalization_start] + [
+                message for message in retained[finalization_start:] if message.get("role") != "assistant"
+            ]
+        error.native_finalization_messages = retained
         error.native_finalization_context = finalization_context
         raise
     finally:
@@ -201,12 +235,21 @@ def invoke_structured(
         agent.tool_registry = registry
 
 
-def retained_finalization_prompt(original_prompt: str, error: BaseException) -> str | None:
+def retained_finalization_prompt(
+    original_prompt: str, error: BaseException, *, prompt_review: bool = False,
+) -> str | None:
     """Render exact retained investigation for an existing caller-owned correction cycle."""
     messages = getattr(error, "native_finalization_messages", None)
     if messages is None:
         return None
-    sections = [original_prompt, FINALIZATION_GUIDANCE, "\n## Retained structured investigation"]
+    guidance = (
+        "\n## Prompt review finalization\nReturn the complete five-check checklist JSON. "
+        "Use the supplied draft, authoritative requirements and valid correction feedback. "
+        "Do not repeat settled reasoning or produce a replacement draft."
+        if prompt_review else FINALIZATION_GUIDANCE
+    )
+    heading = "\n## Retained structured context" if prompt_review else "\n## Retained structured investigation"
+    sections = [original_prompt, guidance, heading]
     deferred_context = getattr(error, "native_finalization_context", "")
     if deferred_context:
         sections.append("\n## Retained finalization context\n" + deferred_context)

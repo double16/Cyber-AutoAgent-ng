@@ -120,12 +120,25 @@ class RoleTurnLimit(HookProvider):
 
 class TechniqueRoleRunner:
     def __init__(self, provider: str, model_id: str, callback_factory=None, hooks: list | None = None,
-                 *, diagnostics=None) -> None:
+                 *, diagnostics=None, trace_attributes: dict | None = None) -> None:
         self.provider = provider
         self.model_id = model_id
         self.callback_factory = callback_factory
         self.hooks = hooks or []
         self.diagnostics = diagnostics
+        self.trace_attributes = dict(trace_attributes or {})
+
+    def _trace_attributes(self, role: str) -> dict:
+        from modules.techniques.events import TechniqueEvents
+
+        context = TechniqueEvents.current_context()
+        attributes = {**self.trace_attributes, "agent.role": role}
+        if context.get("operation_id"):
+            attributes.update({"langfuse.session.id": context["operation_id"],
+                               "session.id": context["operation_id"]})
+        if context.get("task_uid"):
+            attributes["cyber.task.uid"] = context["task_uid"]
+        return attributes
 
     def __call__(self, role: str, prompt: str, tools: list[Any]) -> str:
         scope = self.diagnostics.role(role, self.provider, self.model_id) if self.diagnostics else nullcontext()
@@ -154,6 +167,15 @@ class TechniqueRoleRunner:
         instructions = prompt.instructions if isinstance(prompt, RolePrompt) else ""
         if isinstance(prompt, RolePrompt):
             prompt = prompt.data
+        tool_names = [item.tool_spec["name"] for item in tools]
+        instructions += (
+            "\nInvestigation tools for this invocation only: " + ", ".join(tool_names or ["none"])
+            + ". Historical worker capabilities and commands are evidence, not available tools. "
+            "Search uses search_pattern and match_offset; continue with returned next_match_offset. "
+            "Read surrounding evidence only as needed. Inspection limits apply separately per tool; "
+            "changing patterns or pages does not restore exhausted access. "
+            "These tools apply only during investigation; finalization and correction are tool-free."
+        )
         system_prompt = structured_system_prompt(schema, instructions)
         if estimate_prompt_tokens(
             self.model_id, system_prompt=system_prompt, extra_content=prompt,
@@ -202,7 +224,7 @@ class TechniqueRoleRunner:
                         if required_records else []),
                       *([evidence_hook] if evidence_hook is not None else []),
                       *([diagnostic_hook] if diagnostic_hook else [])],
-            "trace_attributes": {"agent.role": role},
+            "trace_attributes": self._trace_attributes(role),
         }
         if not model_uses_server_side_state(model):
             kwargs["conversation_manager"] = NullConversationManager()
@@ -215,7 +237,7 @@ class TechniqueRoleRunner:
                 result = invoke_technique_structured(
                     agent, prompt.investigation, schema, investigate=True,
                     finalization_context=prompt.comparison,
-                    investigation_system_prompt=SYSTEM,
+                    investigation_system_prompt=SYSTEM + "\n" + instructions,
                 )
             else:
                 result = invoke_technique_structured(agent, prompt, schema, investigate=bool(tools))

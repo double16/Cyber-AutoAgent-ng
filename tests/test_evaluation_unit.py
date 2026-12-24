@@ -1305,7 +1305,7 @@ def test_setup_models_supports_all_configured_providers(monkeypatch):
         def get_server_config(self, _provider):
             return self.server
 
-        def getenv(self, _name, default):
+        def getenv(self, _name, default=None):
             return default
 
         def get_default_region(self):
@@ -1323,16 +1323,24 @@ def test_setup_models_supports_all_configured_providers(monkeypatch):
             self.instances.append(self)
 
     monkeypatch.setattr(mod, "ChatOllama", Model)
-    monkeypatch.setattr(mod, "OllamaEmbeddings", Model)
     monkeypatch.setattr(mod, "ChatLiteLLM", Model)
-    monkeypatch.setattr(mod, "BedrockEmbeddings", Model)
     monkeypatch.setattr(mod, "ChatGoogleGenerativeAI", Model)
-    monkeypatch.setattr(mod, "GoogleGenerativeAIEmbeddings", Model)
     monkeypatch.setattr(mod, "ChatBedrock", Model)
     monkeypatch.setattr(mod, "LangchainLLMWrapper", lambda model: model)
     monkeypatch.setattr(mod, "LangchainEmbeddingsWrapper", lambda model: model)
     monkeypatch.setattr(mod, "get_ollama_timeout", lambda _reader: 1)
 
+    from modules.storage import qdrant
+
+    embedding_config = {"embedding_provider": "litellm", "embedding_model": "ollama/embed"}
+    build = Mock(side_effect=lambda config: Model(model=config["embedding_model"]))
+    monkeypatch.setattr(qdrant, "build_embeddings", build)
+    Config.get_qdrant_memory_config = lambda self, _: embedding_config
+    Config.env = {
+        "CYBER_AGENT_LLM_API_BASE": "http://chat:10100/inference/v1",
+        "CYBER_AGENT_LLM_API_KEY": "chat-fixture",
+        "CYBER_AGENT_EMBEDDING_API_KEY": "embedding-fixture",
+    }
     for provider in ("ollama", "litellm", "gemini", "bedrock"):
         ev = evaluator(monkeypatch)
         ev._usage_callback = lambda _payload: None
@@ -1340,25 +1348,25 @@ def test_setup_models_supports_all_configured_providers(monkeypatch):
         monkeypatch.setattr(mod, "get_config_manager", lambda config=config: config)
         ev.setup_models()
         assert ev.llm is not None
-        assert ev.embeddings is not None
+        assert ev.embeddings.kwargs["model"] == "ollama/embed"
+        build.assert_called_with(embedding_config)
         assert ev._chat_model.callbacks
         if provider == "ollama":
             assert ev._chat_model.kwargs["reasoning"] is False
             assert ev._chat_model.kwargs["client_kwargs"]["trust_env"] is False
-            assert ev.embeddings.kwargs["client_kwargs"]["trust_env"] is False
         elif provider == "gemini":
             assert ev._chat_model.kwargs["thinking_budget"] == 0
             assert ev._chat_model.kwargs["include_thoughts"] is False
             assert ev._chat_model.kwargs["client_args"] == {"trust_env": False}
-            assert ev.embeddings.kwargs["client_args"] == {"trust_env": False}
         elif provider == "bedrock":
             assert ev._chat_model.kwargs["config"].proxies == {}
-            assert ev.embeddings.kwargs["config"].proxies == {}
-        elif provider == "litellm":
-            assert ev.embeddings.kwargs["config"].proxies == {}
         else:
+            assert ev._chat_model.kwargs["api_base"] == "http://chat:10100/inference/v1"
+            assert ev._chat_model.kwargs["api_key"] == "chat-fixture"
             assert "reasoning_effort" not in ev._chat_model.kwargs
             assert "effort" not in ev._chat_model.kwargs
+
+
 def test_trace_helpers_select_roles_and_objective(monkeypatch):
     ev = evaluator(monkeypatch)
     ev.trace_parser = SimpleNamespace(_extract_objective=lambda trace: getattr(trace, "objective", ""))

@@ -90,6 +90,12 @@ describe('PythonExecutionService broad environment construction', () => {
             azureApiBase: 'https://azure.example',
             azureApiVersion: '2026-01-01',
             embeddingModel: 'embed',
+            llmApiBase: 'http://127.0.0.1:10100/inference/v1',
+            llmApiKey: 'chat-fixture',
+            embeddingProvider: 'litellm',
+            embeddingApiBase: 'http://127.0.0.1:11434',
+            embeddingApiKey: 'embed-fixture',
+            embeddingDimensions: 1024,
             maxTokens: 1000,
             temperature: 0,
             topP: 0.8,
@@ -110,6 +116,10 @@ describe('PythonExecutionService broad environment construction', () => {
             toolMaxResultChars: 400,
             toolArtifactThreshold: 800,
             observability: true,
+            phoenixObservability: true,
+            phoenixHost: 'http://phoenix.example:6006',
+            phoenixProjectName: 'ops-project',
+            phoenixApiKey: 'key-1',
             autoEvaluation: true,
             enableLangfusePrompts: true,
             langfuseHost: 'https://langfuse.example',
@@ -158,6 +168,12 @@ describe('PythonExecutionService broad environment construction', () => {
         expect(opts.env.AWS_BEARER_TOKEN_BEDROCK).toBe('BEARER');
         expect(opts.env.OLLAMA_CONTEXT_LENGTH).toBe('4096');
         expect(opts.env.OPENAI_API_KEY).toBe('openai');
+        expect(opts.env.CYBER_AGENT_LLM_API_BASE).toBe('http://127.0.0.1:10100/inference/v1');
+        expect(opts.env.CYBER_AGENT_LLM_API_KEY).toBe('chat-fixture');
+        expect(opts.env.CYBER_AGENT_EMBEDDING_PROVIDER).toBe('litellm');
+        expect(opts.env.CYBER_AGENT_EMBEDDING_API_BASE).toBe('http://127.0.0.1:11434');
+        expect(opts.env.CYBER_AGENT_EMBEDDING_API_KEY).toBe('embed-fixture');
+        expect(opts.env.CYBER_AGENT_EMBEDDING_DIMENSIONS).toBe('1024');
         expect(opts.env.AZURE_OPENAI_ENDPOINT).toBe('https://azure.example');
         expect(opts.env.CYBER_AGENT_SWARM_MODEL).toBe('swarm');
         expect(opts.env.CYBER_RATE_LIMIT_MAX_CONCURRENT).toBe('2');
@@ -165,6 +181,10 @@ describe('PythonExecutionService broad environment construction', () => {
         expect(opts.env.CYBER_CONVERSATION_WINDOW).toBe('20');
         expect(opts.env.ENABLE_OBSERVABILITY).toBe('true');
         expect(opts.env.LANGFUSE_HOST).toBe('https://langfuse.example');
+        expect(opts.env.ENABLE_PHOENIX).toBe('true');
+        expect(opts.env.PHOENIX_HOST).toBe('http://phoenix.example:6006');
+        expect(opts.env.PHOENIX_PROJECT_NAME).toBe('ops-project');
+        expect(opts.env.PHOENIX_API_KEY).toBe('key-1');
         expect(opts.env.EVALUATION_BATCH_SIZE).toBe('7');
         expect(opts.env.EVAL_SUMMARY_MAX_CHARS).toBe('9000');
         expect(opts.env.CYBER_AGENT_PRICING_OUTPUT).toBe('0.009');

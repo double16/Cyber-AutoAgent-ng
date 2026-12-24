@@ -13,7 +13,13 @@ def operation_techniques(memory_client, config, search_tool, *, synchronize=True
 
     repository = TechniqueRepository(get_application_database_path())
     store = TechniqueStore(memory_client.qdrant, memory_client.embeddings, memory_client.config, repository)
-    runner = TechniqueRoleRunner(config.provider, config.model_id)
+    runner = TechniqueRoleRunner(
+        config.provider, config.model_id,
+        trace_attributes={
+            "user.id": f"cyber-agent-{config.target}",
+            "langfuse.user.id": f"cyber-agent-{config.target}",
+        },
+    )
     service = TechniqueService(store, runner, WebResearch(runner, search_tool))
     service.exports = TechniqueExports(_operation_output_root())
     from urllib.parse import urlsplit

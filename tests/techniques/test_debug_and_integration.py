@@ -7,7 +7,12 @@ import pytest
 import yaml
 
 from modules.techniques.debug import TechniqueExports
-from modules.techniques.integration import bind_task_techniques, evaluate_task_techniques, reconcile_task_techniques
+from modules.techniques.integration import (
+    bind_task_techniques,
+    evaluate_task_techniques,
+    reconcile_task_techniques,
+    techniques_excluded_for_task,
+)
 
 
 def test_produced_copy_is_immediate_and_evaluated_copy_includes_use_sentiment(scripted_service, tmp_path):
@@ -155,7 +160,7 @@ def test_private_identifiers_cannot_enter_requests_and_feedback_is_redacted(scri
 def test_evaluator_can_read_only_task_evidence_and_continuation_replays_recommendations(
     scripted_service, tmp_path, monkeypatch
 ):
-    from modules.techniques.feedback import ContributionFeedback
+    from modules.techniques.feedback import ContributionFeedback, IndependentFeedbackReview
     from modules.techniques.integration import recommendation_prompt
 
     state = scripted_service
@@ -170,14 +175,16 @@ def test_evaluator_can_read_only_task_evidence_and_continuation_replays_recommen
     seen_tools = []
 
     def evaluate(role, prompt, schema, tools=None):
-        assert schema is ContributionFeedback
+        assert schema in {ContributionFeedback, IndependentFeedbackReview}
         assert "artifact:evidence.txt" in prompt
         seen_tools.extend(tools)
         return original(role, prompt, schema, tools)
 
     monkeypatch.setattr(state.service, "_json", evaluate)
     evaluate_task_techniques(runtime, task, "Comparison evidence available", [])
-    assert len(seen_tools) == 1
+    assert len(seen_tools) == 4
+    assert seen_tools[0] is not seen_tools[2]
+    assert {tool.tool_spec["name"] for tool in seen_tools} == {"read_artifact", "search_artifact"}
     selected = SimpleNamespace(
         _cyber_technique_context=SimpleNamespace(
             render=lambda: "\n## Technique lookup recommendations\nConsider JWT guidance",
@@ -523,3 +530,160 @@ def test_feedback_preserves_valid_partial_publication(tmp_path, monkeypatch):
     result = current_publication_context(task, "OP_TEST")
     assert result["status"] == "available"
     assert [row["item_id"] for row in result["value"]["subjects"]] == ["subject"]
+
+
+def test_techniques_excluded_for_credential_provisioning_task():
+    task = SimpleNamespace(
+        kind="standard",
+        recovery_context={"conditional_phase": {"kind": "credential_provisioning"}},
+    )
+    assert techniques_excluded_for_task(task) is True
+
+
+@pytest.mark.parametrize("tool_name", [
+    "establish_credential_authenticated_context",
+    "capture_browser_authenticated_context",
+    "record_authentication_flow",
+])
+def test_techniques_excluded_for_granted_establish_record_capture_tools(tool_name):
+    task = SimpleNamespace(
+        kind="standard",
+        recovery_context={"controller_credential_access": {"mode": "checkout", "tools": [tool_name]}},
+    )
+    assert techniques_excluded_for_task(task) is True
+
+
+@pytest.mark.parametrize("task", [
+    # Missing recovery_context entirely.
+    SimpleNamespace(kind="standard"),
+    SimpleNamespace(kind="standard", recovery_context={}),
+    SimpleNamespace(kind="standard", recovery_context=None),
+    SimpleNamespace(kind="standard", recovery_context={"conditional_phase": {"kind": "other"}}),
+    SimpleNamespace(kind="standard", recovery_context={"conditional_phase": "credential_provisioning"}),
+    # authenticated_http_request only, via authenticated context or workstream.
+    SimpleNamespace(kind="standard", auth_context={"mode": "authenticated"}, recovery_context={}),
+    SimpleNamespace(
+        kind="standard",
+        recovery_context={"phase_task_contract": {"workstream": "authorization_comparison"}},
+    ),
+    SimpleNamespace(kind="credential_rotation", recovery_context={}),
+    # Prose naming credential tools must not exclude a task.
+    SimpleNamespace(
+        kind="standard",
+        title="Establish credential_authenticated_context and record_authentication_flow",
+        objective="Credential provisioning: establish_credential_authenticated_context",
+    ),
+])
+def test_techniques_not_excluded_for_standard_tasks(task):
+    assert techniques_excluded_for_task(task) is False
+
+
+@pytest.mark.parametrize("recovery_context", [
+    {"conditional_phase": {"kind": "credential_provisioning"}},
+    {"controller_credential_access": {"mode": "checkout", "tools": ["establish_credential_authenticated_context"]}},
+    {"controller_credential_access": {"mode": "checkout", "tools": ["capture_browser_authenticated_context"]}},
+    {"controller_credential_access": {"mode": "checkout", "tools": ["record_authentication_flow"]}},
+])
+def test_bind_task_techniques_returns_tools_unchanged_for_excluded_tasks(recovery_context):
+    class ExplodingServiceRuntime:
+        operation_id = "op"
+
+        @property
+        def technique_service(self):
+            raise AssertionError("excluded tasks must not trigger service lookup")
+
+    task = SimpleNamespace(task_uid="task", kind="standard", recovery_context=recovery_context)
+    tools = [SimpleNamespace()]
+    # plan=None would fail phase resolution; no context may be seeded or bound.
+    assert bind_task_techniques(ExplodingServiceRuntime(), None, task, tools) is tools
+    assert all(not hasattr(tool, "_cyber_technique_context") for tool in tools)
+
+
+@pytest.mark.parametrize("recovery_context", [
+    {"conditional_phase": {"kind": "credential_provisioning"}},
+    {"controller_credential_access": {"mode": "checkout", "tools": ["establish_credential_authenticated_context"]}},
+    {"controller_credential_access": {"mode": "checkout", "tools": ["capture_browser_authenticated_context"]}},
+    {"controller_credential_access": {"mode": "checkout", "tools": ["record_authentication_flow"]}},
+])
+def test_evaluate_and_reconcile_skip_excluded_tasks(recovery_context):
+    class ExplodingServiceRuntime:
+        operation_id = "op"
+
+        @property
+        def technique_service(self):
+            raise AssertionError("excluded tasks must not trigger service lookup")
+
+    task = SimpleNamespace(
+        task_uid="task", kind="standard", status="done", status_reason="Completed",
+        objective="Review", evidence=[], recovery_context=recovery_context,
+    )
+    evaluate_task_techniques(ExplodingServiceRuntime(), task, "Completed", [])
+    service = Mock()
+    runtime = SimpleNamespace(technique_service=service, operation_id="op", prompt_token_limit=8000)
+    evaluate_task_techniques(runtime, task, "Completed", [])
+    reconcile_task_techniques(runtime, [task])
+    service.evaluate.assert_not_called()
+    service.events.emit.assert_not_called()
+
+
+@pytest.mark.parametrize("task_kwargs", [
+    {"kind": "standard", "recovery_context": {}},
+    {
+        "kind": "standard",
+        "recovery_context": {
+            "controller_credential_access": {"mode": "context", "tools": ["authenticated_http_request"]},
+        },
+    },
+    {"kind": "standard", "auth_context": {"mode": "authenticated"}, "recovery_context": {}},
+    {"kind": "credential_rotation", "recovery_context": {}},
+])
+def test_bind_task_techniques_binds_non_excluded_tasks(scripted_service, tmp_path, monkeypatch, task_kwargs):
+    state = scripted_service
+    runtime = SimpleNamespace(technique_service=state.service, config=SimpleNamespace(module="web"), operation_id="op")
+    phase = SimpleNamespace(id=1, technique_contexts=(), produces_hypotheses=True)
+    task = SimpleNamespace(
+        task_uid="task",
+        phase=1,
+        evidence=[],
+        objective="Review",
+        status="done",
+        status_reason="Completed",
+        acceptance=SimpleNamespace(basis=SimpleNamespace(snapshot_hash="digest", source_refs=[], item_ids=[])),
+        **task_kwargs,
+    )
+    monkeypatch.setattr("modules.tools.memory._operation_output_root", lambda: str(tmp_path))
+    input_tool = state.service.tool()
+    tools = bind_task_techniques(runtime, SimpleNamespace(phases=[phase]), task, [input_tool])
+    assert techniques_excluded_for_task(task) is False
+    assert len(tools) == 1
+    assert tools[0] is not input_tool
+    assert hasattr(tools[0], "_cyber_technique_context")
+
+
+@pytest.mark.parametrize("recovery_context", [
+    {"conditional_phase": {"kind": "credential_provisioning"}},
+    {"controller_credential_access": {"mode": "checkout", "tools": ["establish_credential_authenticated_context"]}},
+    {"controller_credential_access": {"mode": "checkout", "tools": ["capture_browser_authenticated_context"]}},
+    {"controller_credential_access": {"mode": "checkout", "tools": ["record_authentication_flow"]}},
+])
+def test_excluded_tasks_do_not_bind_or_evaluate_with_live_service(scripted_service, monkeypatch, recovery_context):
+    state = scripted_service
+    revision = state.publish()
+    state.service.repository.use("op", "task", revision)
+    assert len(state.service.repository.pending_uses("op", "task")) == 1
+    runtime = SimpleNamespace(technique_service=state.service, operation_id="op", prompt_token_limit=8000)
+    task = SimpleNamespace(
+        task_uid="task", kind="standard", status="done", status_reason="Completed",
+        objective="Review", evidence=[], recovery_context=recovery_context,
+    )
+    input_tools = [state.service.tool()]
+    monkeypatch.setattr(
+        state.service, "tool", Mock(side_effect=AssertionError("excluded tasks must not create a technique tool")),
+    )
+    assert bind_task_techniques(runtime, None, task, input_tools) is input_tools
+    assert not hasattr(input_tools[0], "_cyber_technique_context")
+    monkeypatch.setattr(state.service, "evaluate", Mock())
+    evaluate_task_techniques(runtime, task, "Completed", [])
+    reconcile_task_techniques(runtime, [task])
+    state.service.evaluate.assert_not_called()
+    assert len(state.service.repository.pending_uses("op", "task")) == 1

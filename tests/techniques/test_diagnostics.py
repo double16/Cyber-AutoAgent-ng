@@ -415,7 +415,8 @@ def test_real_sdk_agent_records_assembled_input_response_and_usage(tmp_path, mon
     rows = records(session)
     request = next(row for row in rows if row["type"] == "model_input")
     response = [row for row in rows if row["type"] == "model_output"][-1]
-    assert request["system_prompt"] == roles.SYSTEM
+    assert request["system_prompt"].startswith(roles.SYSTEM)
+    assert "Investigation tools for this invocation only: read_source" in request["system_prompt"]
     assert request["prompt_limit"] == 48_000
     assert "[REDACTED]" in request["messages"][0]["content"][0]["text"]
     assert response["response"]["content"][0]["text"] == "completed password=[REDACTED]"

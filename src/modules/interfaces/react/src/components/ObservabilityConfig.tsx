@@ -183,6 +183,76 @@ export const ObservabilityConfig: React.FC<ObservabilityConfigProps> = ({
         </div>
       )}
 
+      {/* Phoenix Observability */}
+      <div className="border-t border-gray-200 pt-4">
+        <div className="flex items-center space-x-2">
+          <input
+            type="checkbox"
+            id="phoenixObservability"
+            checked={config.phoenixObservability || false}
+            onChange={(e) => onConfigChange({ phoenixObservability: e.target.checked })}
+            className="h-4 w-4 text-blue-600"
+          />
+          <label htmlFor="phoenixObservability" className="text-sm font-medium">
+            Enable Phoenix Observability
+          </label>
+        </div>
+        <p className="text-xs text-gray-500 ml-6 mt-1">
+          Export traces to Arize Phoenix (development-focused observability). Requires a Phoenix server; use the
+          <code className="mx-1">phoenix</code> Docker Compose profile.
+        </p>
+
+        {config.phoenixObservability && (
+          <div className="ml-6 space-y-3 p-4 bg-gray-50 rounded-lg mt-2">
+            <div>
+              <label className="block text-sm font-medium text-gray-700 mb-1">
+                Phoenix Host
+              </label>
+              <input
+                type="text"
+                value={config.phoenixHost || ''}
+                onChange={(e) => onConfigChange({ phoenixHost: e.target.value })}
+                placeholder="http://localhost:6006"
+                className="w-full px-3 py-2 border border-gray-300 rounded-md text-sm"
+              />
+              <p className="text-xs text-gray-500 mt-1">
+                Default: http://phoenix:6006 (Docker) / http://localhost:6006 (CLI)
+              </p>
+              {!config.phoenixHost && (
+                <p className="text-xs text-red-600 mt-1">Required when Phoenix is enabled.</p>
+              )}
+            </div>
+            <div>
+              <label className="block text-sm font-medium text-gray-700 mb-1">
+                Project Name
+              </label>
+              <input
+                type="text"
+                value={config.phoenixProjectName || ''}
+                onChange={(e) => onConfigChange({ phoenixProjectName: e.target.value })}
+                placeholder="cyber-autoagent"
+                className="w-full px-3 py-2 border border-gray-300 rounded-md text-sm"
+              />
+              <p className="text-xs text-gray-500 mt-1">
+                Stamped onto traces as openinference.project.name (default: cyber-autoagent)
+              </p>
+            </div>
+            <div>
+              <label className="block text-sm font-medium text-gray-700 mb-1">
+                API Key (optional)
+              </label>
+              <input
+                type="password"
+                value={config.phoenixApiKey || ''}
+                onChange={(e) => onConfigChange({ phoenixApiKey: e.target.value })}
+                placeholder="(none)"
+                className="w-full px-3 py-2 border border-gray-300 rounded-md text-sm"
+              />
+            </div>
+          </div>
+        )}
+      </div>
+
       {/* Auto Evaluation */}
       <div className="flex items-center space-x-2">
         <input

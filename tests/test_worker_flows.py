@@ -113,6 +113,59 @@ def test_browser_capture_wrapper_preserves_schema_and_multistep_progress(result,
     assert capture.await_count == (0 if isinstance(result, dict) and result["status"] == "error" else 1)
 
 
+def test_browser_capture_wrapper_classifies_before_capture_and_blocks_next():
+    @tool
+    async def interaction(action: str = "continue") -> str:
+        """Perform the next observed interaction."""
+        return "done"
+
+    order = []
+    attempt = {"stop_check": lambda: bool(order) and order[-1] == "classify"}
+
+    def classify():
+        order.append("classify")
+        attempt["login_outcome"] = {"outcome": "credential_rejected"}
+
+    async def capture():
+        order.append("capture")
+
+    bound = workflow.MultiAgentWorkflowController._authentication_browser_capture_tool(
+        interaction, capture, classify=classify, attempt=attempt,
+    )
+    assert asyncio.run(bound(action="Click login")) == "done"
+    assert order == ["classify", "capture"]
+    # stop_check now reads the recorded rejection through the attempt dict.
+    attempt["stop_check"] = lambda: True
+    with pytest.raises(ValueError, match="rejected"):
+        asyncio.run(bound(action="Enter password"))
+
+
+@pytest.mark.parametrize("action,expect_blocked", [("Click login", True), ("Enter password", False)])
+def test_browser_capture_wrapper_classifier_failure_fail_closed_for_activation_only(action, expect_blocked):
+    @tool
+    async def interaction(action: str = "continue") -> str:
+        """Perform the next observed interaction."""
+        return "done"
+
+    attempt = {}
+
+    def classify():
+        raise RuntimeError("receipt store unavailable")
+
+    capture = AsyncMock()
+    bound = workflow.MultiAgentWorkflowController._authentication_browser_capture_tool(
+        interaction, capture, classify=classify, attempt=attempt,
+    )
+    if expect_blocked:
+        with pytest.raises(ValueError, match="classification failed"):
+            asyncio.run(bound(action=action))
+        capture.assert_not_awaited()
+    else:
+        assert asyncio.run(bound(action=action)) == "done"
+        capture.assert_awaited_once()
+    assert attempt["classification_error"] == "receipt store unavailable"
+
+
 def test_browser_capture_wrapper_preserves_interaction_errors():
     @tool
     def interaction() -> str:
@@ -196,6 +249,7 @@ def registered_case(worker_case):
     stored = ToolOutcome(
         sequence=2, tool_use_id="repair-store", tool_name="store_credential", success=True, correctable=False,
         input_summary="artifact:observed.html", output_summary=json.dumps({"stored": True, "credential": record}),
+        structured_output={"stored": True, "credential": record},
         artifact_refs=("artifact:observed.html",),
     )
     return controller, task, store, target, observed, stored
@@ -244,9 +298,9 @@ def test_registration_requires_task_local_storage_not_http_or_existing_credentia
     assert controller._registration_acceptance_payload(task, [observed]) is None
     assert controller._registered_worker_completion(task, target, ("member",), []) is None
     for changed in (
-        replace(stored, success=False), replace(stored, output_summary='{"stored":false}'),
-        replace(stored, output_summary="not JSON"), replace(stored, output_summary='{"stored":true,"credential":null}'),
-        replace(stored, output_summary='{"stored":true,"credential":{"credential_id":"missing"}}'),
+        replace(stored, success=False), replace(stored, structured_output={"stored": False}),
+        replace(stored, structured_output=None), replace(stored, structured_output={"stored": True, "credential": None}),
+        replace(stored, structured_output={"stored": True, "credential": {"credential_id": "missing"}}),
     ):
         assert controller._registration_acceptance_payload(task, [changed]) is None
     missing_evidence = replace(stored, artifact_refs=(), input_summary="")
@@ -260,6 +314,39 @@ def test_registration_completion_uses_full_structured_storage_arguments(register
                      structured_input={"evidence_refs": ["artifact:observed.html"]})
     payload = controller._registration_acceptance_payload(task, [stored])
     assert payload["evidence_refs"] == ["artifact:observed.html"]
+
+
+def test_registration_succeeds_from_full_store_credential_payload_over_500_chars(registered_case):
+    controller, task, _store, target, _observed, stored = registered_case
+    credential = dict(json.loads(stored.output_summary)["credential"])
+    # Mirror the real full-record shape (504 chars) by retaining the full
+    # credential record, including long label fields, in the tool result.
+    credential.update({
+        "account_label": "registered-user-" + "x" * 220,
+        "tenant_label": "tenant-" + "y" * 60,
+    })
+    full = json.dumps({"stored": True, "credential": credential})
+    assert len(full) > 500
+    outcome = ToolOutcomeJournal().append(
+        tool_use_id="store-credential", tool_name="store_credential", success=True, correctable=False,
+        tool_input={"evidence_refs": ["artifact:observed.html"]}, output=full, raw_output=full,
+    )
+    assert len(outcome.output_summary) <= 500
+    assert outcome.output_summary.endswith("...")
+    # A truncated summary alone must never prove registration.
+    truncated = ToolOutcome(
+        sequence=1, tool_use_id="truncated-store", tool_name="store_credential", success=True,
+        correctable=False, input_summary="", output_summary=full[:497] + "...",
+        raw_output_summary=full[:497] + "...", artifact_refs=("artifact:observed.html",),
+    )
+    assert not controller._registered_worker_success(task, target, ("member",), [truncated])
+    assert controller._registered_worker_success(task, target, ("member",), [outcome])
+    payload = controller._registration_acceptance_payload(task, [outcome])
+    assert payload is not None and payload["status"] == "satisfied"
+    assert payload["evidence_refs"] == ["artifact:observed.html"]
+    # Persisted completion proves success without the originating outcome.
+    assert controller._registration_acceptance_payload(task, []) == payload
+    assert controller._worker_completions(task)[0].credential_id == "registered"
 
 
 def test_missing_credential_and_malformed_completion_state_do_not_prove_success(registered_case, monkeypatch):
@@ -609,6 +696,7 @@ def test_registration_success_requires_this_workers_durable_credential(worker_ca
         tool_name="store_credential",
         success=case != "failed",
         raw_output_summary="bad json" if case == "malformed" else json.dumps({"stored": True, "credential": record}),
+        structured_output=None if case == "malformed" else {"stored": True, "credential": record},
     )
     assert controller._registered_worker_success(task, target, ("member",), [storage]) == (case == "registered")
 
@@ -728,6 +816,115 @@ def test_definitive_credential_rejection_does_not_retry_or_publish(worker_case):
     repair.assert_not_called()
     controller.text_runner.assert_not_called()
     assert not store.list_authentication_flows(target)
+
+
+@pytest.mark.parametrize("rejection", ["stop_check", "login_outcome"])
+def test_record_authentication_flow_blocked_after_stored_rejection(worker_case, rejection):
+    controller, task, store, target, _outcome = worker_case
+    attempt = controller._worker_flow_attempt(task, target, "authentication")
+    recorder = controller._worker_flow_recorder(task, target, "authentication", "browser_form", attempt)
+    assert json.loads(recorder(login_url=f"{target}/login"))["staged"] is True
+    staged = attempt["candidate"]
+    assert staged is not None
+
+    if rejection == "stop_check":
+        attempt["stop_check"] = lambda: True
+    else:
+        attempt["login_outcome"] = {"outcome": "credential_rejected"}
+
+    with pytest.raises(ValueError, match="rejected"):
+        recorder(login_url=f"{target}/changed")
+    with pytest.raises(ValueError, match="rejected"):
+        recorder(login_url=f"{target}/login")
+    assert attempt["candidate"] is staged
+    assert not store.list_authentication_flows(target)
+
+    # A rejection stored before any recording leaves no candidate at all.
+    fresh = controller._worker_flow_attempt(task, target, "authentication", kinds=("browser_redirect",))
+    fresh_recorder = controller._worker_flow_recorder(
+        task, target, "authentication", "browser_redirect", fresh,
+    )
+    if rejection == "stop_check":
+        fresh["stop_check"] = lambda: True
+    else:
+        fresh["login_outcome"] = {"outcome": "credential_rejected"}
+    with pytest.raises(ValueError, match="rejected"):
+        fresh_recorder(login_url=f"{target}/login")
+    assert fresh["candidate"] is None
+
+
+def test_record_authentication_flow_deduplicates_identical_re_records_and_still_publishes(worker_case):
+    controller, task, store, target, outcome = worker_case
+    attempt = controller._worker_flow_attempt(task, target, "authentication")
+    recorder = controller._worker_flow_recorder(task, target, "authentication", "browser_form", attempt)
+    first = json.loads(recorder(
+        login_url=f"{target}/login", steps=[{"url": f"{target}/login", "action": "navigation"}],
+    ))
+    assert first["staged"] is True and "duplicate" not in first
+    staged = attempt["candidate"]
+    duplicate = json.loads(recorder(
+        login_url=f"{target}/login", steps=[{"url": f"{target}/login", "action": "navigation"}],
+    ))
+    assert duplicate["staged"] is False and duplicate["duplicate"] is True
+    assert attempt["candidate"] is staged
+    changed = json.loads(recorder(
+        login_url=f"{target}/login", steps=[{"url": f"{target}/login", "action": "form_submission"}],
+    ))
+    assert changed["staged"] is True
+    assert attempt["candidate"] is not staged
+    assert attempt["candidate"]["steps"][0]["action"] == "form_submission"
+    attempt["successful"] = True
+    controller.text_runner.return_value = json.dumps(approval())
+    controller._refine_worker_flow(task, target, "authentication", attempt, [outcome], Mock(), [recorder])
+    rows = store.list_authentication_flows(target)
+    assert len(rows) == 1 and rows[0]["status"] == "validated"
+
+
+def test_refinement_does_not_publish_pre_staged_candidate_after_rejection(worker_case):
+    controller, task, store, target, outcome = worker_case
+    attempt = controller._worker_flow_attempt(task, target, "authentication")
+    recorder = controller._worker_flow_recorder(task, target, "authentication", "browser_form", attempt)
+    recorder(login_url=f"{target}/login")
+    attempt["successful"] = True
+    attempt["stop_check"] = lambda: True
+    controller.text_runner.return_value = json.dumps(approval())
+    repair = Mock()
+    controller._refine_worker_flow(task, target, "authentication", attempt, [outcome], repair, [recorder])
+    repair.assert_not_called()
+    controller.text_runner.assert_not_called()
+    assert not store.list_authentication_flows(target)
+    assert attempt["review_stop_reason"] == "functional_attempt_stopped"
+
+
+def test_refinement_does_not_publish_when_rejection_stored_during_recording_repair(worker_case):
+    controller, task, store, target, outcome = worker_case
+    attempt = controller._worker_flow_attempt(task, target, "authentication")
+    recorder = controller._worker_flow_recorder(task, target, "authentication", "browser_form", attempt)
+    state = {"successful": False, "rejected": False}
+    attempt["successful"] = False
+    attempt["success_check"] = lambda _outcomes: state["successful"]
+    attempt["stop_check"] = lambda: state["rejected"]
+    calls = []
+
+    def repair(_prompt, _tools):
+        calls.append(1)
+        if len(calls) == 1:
+            state["successful"] = True
+        else:
+            state["rejected"] = True
+            # The recorder guard blocks staging once the rejection is stored.
+            with pytest.raises(ValueError, match="rejected"):
+                recorder(login_url=f"{target}/login")
+        return workflow.TaskExecutorCycleResult("repaired", [])
+
+    repair = Mock(side_effect=repair)
+    controller.text_runner.return_value = json.dumps(approval())
+    controller._refine_worker_flow(task, target, "authentication", attempt, [outcome], repair, [recorder])
+    assert repair.call_count == 2
+    controller.text_runner.assert_not_called()
+    assert attempt["candidate"] is None
+    assert not store.list_authentication_flows(target)
+    assert attempt["review_stop_reason"] == "functional_attempt_stopped"
 
 
 def test_flow_refinement_config_has_no_discovery_fallback(worker_case):
@@ -1911,7 +2108,8 @@ def replay_worker_case(worker_case, monkeypatch):
     monkeypatch.setattr(workflow, "capture_browser_authenticated_context", capture)
     calls = []
 
-    def build(identifier, _origins, attempt, bound_capture, *, observations=None, credential_resolver=None):
+    def build(identifier, _origins, attempt, bound_capture, *, observations=None, credential_resolver=None,
+              attempt_classifier=None):
         @tool(name="perform_login_action")
         async def perform_login_action(action: str, **arguments):
             credential_resolver()
@@ -1981,7 +2179,8 @@ def test_login_replay_fallback_reviews_changes_without_repeating_success(replay_
     elif cause == "unvalidated":
         capture.side_effect = ValueError("not authenticated")
     else:
-        def build(_identifier, _origins, attempt, _capture, *, observations=None, credential_resolver=None):
+        def build(_identifier, _origins, attempt, _capture, *, observations=None, credential_resolver=None,
+                  attempt_classifier=None):
             @tool(name="perform_login_action")
             async def action(action: str, **arguments):
                 credential_resolver()
@@ -2020,6 +2219,111 @@ def test_login_replay_fallback_reviews_changes_without_repeating_success(replay_
     else:
         assert len(runs) == 1
     assert store.list_authentication_flows(target)[0]["descriptor"]["request_header_names"] == ["X-Session"]
+
+
+def test_assembled_browser_worker_prompt_forbids_retry_after_rejection(replay_worker_case, monkeypatch):
+    controller, task, store, _target, flow, _capture, _calls, credential, setup, observed = replay_worker_case
+    flow["replay_actions"] = [{"action": "click", "locator": "#submit"}]
+    store.upsert_authentication_flow("OP_AUTH", flow, status="validated")
+    runs = []
+
+    @contextmanager
+    def factory(_role, _tools, _system):
+        def run(prompt, _policy, _chosen=None):
+            runs.append(prompt)
+            return workflow.TaskExecutorCycleResult("fallback", [observed])
+
+        yield run
+
+    controller.executor_session_factory = factory
+    monkeypatch.setattr(controller, "_refine_worker_flow", Mock(return_value=[]))
+    controller._run_authentication_credential_worker(task, setup, credential, (), [])
+    assert len(runs) == 1
+    prompt = runs[0]
+    assert (
+        "A controller-detected rejection of a mapped login (any HTTP status or rejection marker) "
+        "ends this worker for every authentication type and every `op` value"
+    ) in prompt
+    assert (
+        "Do not retry the submission under a different authentication type, `op` value, "
+        "observed option, or method; after a rejection, only capture and flow-recording actions remain"
+    ) in prompt
+    assert "for the first submission only" in prompt
+    assert "Continue from the current browser state. Never repeat a successful submission." in prompt
+    assert "Keep the selected credential fixed" in prompt
+    assert "session material or secret values in text, artifacts, observations, or task acceptance" in prompt
+    assert "choose methods from observed options" not in prompt
+    assert "A definitive credential rejection ends this worker" not in prompt
+
+
+def test_assembled_non_browser_worker_prompt_forbids_retry_after_rejection(worker_case, monkeypatch):
+    controller, task, _store, target, outcome = worker_case
+    credential = {
+        "credential_id": "selected", "credential_type": "api_key", "target": target, "role": "member",
+    }
+    monkeypatch.setattr(workflow, "authentication_context_is_valid", lambda *_args: False)
+    monkeypatch.setattr(workflow, "authentication_attempt_result", lambda *_args: None)
+    runs = []
+
+    @contextmanager
+    def factory(_role, _tools, _system):
+        def run(prompt, _policy):
+            runs.append(prompt)
+            return workflow.TaskExecutorCycleResult("failed", [outcome], reason="stalled")
+
+        yield run
+
+    controller.executor_session_factory = factory
+    monkeypatch.setattr(controller, "_refine_worker_flow", Mock(return_value=[]))
+    setup = workflow.AuthenticationSetupRequest(task.task_uid, "authentication", (target,), (target,), (credential,))
+    controller._run_authentication_credential_worker(task, setup, credential, (), [])
+    assert len(runs) == 1
+    prompt = runs[0]
+    assert (
+        "A controller-detected rejection of a mapped login (any HTTP status or rejection marker) "
+        "ends this worker for every authentication type and every `op` value"
+    ) in prompt
+    assert (
+        "Do not retry the submission under a different authentication type, `op` value, "
+        "observed option, or method; after a rejection, only capture and flow-recording actions remain"
+    ) in prompt
+    assert "Keep the selected credential fixed" in prompt
+    assert "session material or secret values in text, artifacts, observations, or task acceptance" in prompt
+    assert "choose methods from observed options" not in prompt
+
+
+@pytest.mark.parametrize(
+    ("purpose", "expect_guidance"),
+    [("authentication", True), ("registration", False)],
+)
+def test_flow_repair_continuation_states_rejection_ends_authentication_worker(
+    worker_case, purpose, expect_guidance,
+):
+    controller, task, _store, target, observed = worker_case
+    attempt = controller._worker_flow_attempt(task, target, purpose)
+    attempt.update(successful=False, worker_objective="Test objective", worker_context="")
+    attempt["success_check"] = lambda _outcomes: False
+    attempt["stop_check"] = lambda: False
+    prompts = []
+
+    def repair(prompt, _tools):
+        prompts.append(prompt)
+        return workflow.TaskExecutorCycleResult("recorded", [])
+
+    controller._refine_worker_flow(task, target, purpose, attempt, [observed], repair, [])
+    assert len(prompts) == 1
+    assert "Continue the assigned attempt" in prompts[0]
+    if expect_guidance:
+        assert (
+            "A controller-detected rejection of a mapped login (any HTTP status or rejection marker) "
+            "ends this worker for every authentication type and every `op` value"
+        ) in prompts[0]
+        assert (
+            "Do not retry the submission under a different authentication type, `op` value, "
+            "observed option, or method; after a rejection, only capture and flow-recording actions remain"
+        ) in prompts[0]
+    else:
+        assert "A controller-detected rejection of a mapped login" not in prompts[0]
 
 
 def test_login_context_and_outcomes_omit_unrelated_and_large_observations(worker_case):
@@ -2098,6 +2402,498 @@ def test_replay_credential_rejection_stops_without_another_agent(replay_worker_c
     assert not calls
     state = controller.state.list_tasks()[0].recovery_context["authentication_worker_attempts"]
     assert state["first"]["status"] == "exhausted"
+
+
+@pytest.mark.parametrize(
+    ("receipt", "expect_rejected"),
+    [
+        (
+            {"url": "https://target.test/login", "status": 500, "error_marker": "User not found",
+             "evidence_ref": "artifact://login.har"},
+            True,
+        ),
+        (
+            {"url": "https://target.test/login", "status": 500},
+            False,
+        ),
+        (
+            {"url": "https://target.test/login", "status": 403, "error_marker": "invalid credentials"},
+            True,
+        ),
+    ],
+)
+def test_capture_failure_marker_classification_drives_replay_stop(
+    replay_worker_case, monkeypatch, receipt, expect_rejected,
+):
+    """A capture failure records the real classifier result; stop/terminal checks use it."""
+    controller, task, _store, target, _flow, capture, calls, credential, setup, observed = replay_worker_case
+    monkeypatch.setattr(authentication, "_AUTHENTICATION_ATTEMPTS", {})
+    monkeypatch.setattr(
+        "modules.tools.browser.latest_browser_interaction_receipts", lambda: [receipt],
+    )
+    monkeypatch.setattr(workflow, "authentication_attempt_result", authentication.authentication_attempt_result)
+    monkeypatch.setattr(
+        workflow, "record_browser_authentication_attempt", authentication.record_browser_authentication_attempt,
+    )
+    capture.side_effect = ValueError("Login submission did not validate")
+    if expect_rejected:
+        controller.executor_session_factory = Mock(side_effect=AssertionError("Rejected credentials must stop"))
+        result = controller._run_authentication_credential_worker(task, setup, credential, (), [])
+        assert result.terminal_reason == "credential_rejected"
+        assert calls == [("first", "navigate"), ("first", "fill"), ("first", "click")]
+        state = controller.state.list_tasks()[0].recovery_context["authentication_worker_attempts"]
+        assert state["first"]["status"] == "exhausted"
+    else:
+        runs = []
+
+        @contextmanager
+        def factory(_role, _tools, _system):
+            def run(prompt, _policy, _chosen=None):
+                runs.append(prompt)
+                return workflow.TaskExecutorCycleResult("fallback", [observed])
+
+            yield run
+
+        controller.executor_session_factory = factory
+        monkeypatch.setattr(controller, "_refine_worker_flow", Mock(return_value=[]))
+        result = controller._run_authentication_credential_worker(task, setup, credential, (), [])
+        assert result.terminal_reason != "credential_rejected"
+        assert len(runs) == 1
+    recorded = authentication.authentication_attempt_result("OP_AUTH", target, "first")
+    assert recorded is not None
+    assert recorded["outcome"] == ("credential_rejected" if expect_rejected else "completed")
+    assert recorded["status"] == receipt["status"]
+    if receipt.get("error_marker"):
+        assert recorded["error_marker"] == receipt["error_marker"].lower()
+    else:
+        assert recorded["error_marker"] == ""
+    if "evidence_ref" in receipt:
+        assert recorded["evidence_refs"] == [receipt["evidence_ref"]]
+
+
+def test_capture_failure_200_rendered_rejection_stops_replay(replay_worker_case, monkeypatch):
+    """A 200 re-rendered login form with an explicit marker stops the worker via .2."""
+    controller, task, _store, target, _flow, capture, calls, credential, setup, _observed = replay_worker_case
+    monkeypatch.setattr(authentication, "_AUTHENTICATION_ATTEMPTS", {})
+    monkeypatch.setattr(
+        "modules.tools.browser.latest_browser_interaction_receipts",
+        lambda: [{
+            "url": "https://target.test/login",
+            "status": 200,
+            "final_url": "https://target.test/login",
+            "login_form_present": True,
+            "rendered_error_marker": "Invalid Credentials",
+        }],
+    )
+    monkeypatch.setattr(workflow, "authentication_attempt_result", authentication.authentication_attempt_result)
+    monkeypatch.setattr(
+        workflow, "record_browser_authentication_attempt", authentication.record_browser_authentication_attempt,
+    )
+    capture.side_effect = ValueError("Login submission did not validate")
+    controller.executor_session_factory = Mock(side_effect=AssertionError("Rejected credentials must stop"))
+
+    result = controller._run_authentication_credential_worker(task, setup, credential, (), [])
+
+    assert result.terminal_reason == "credential_rejected"
+    assert calls == [("first", "navigate"), ("first", "fill"), ("first", "click")]
+    state = controller.state.list_tasks()[0].recovery_context["authentication_worker_attempts"]
+    assert state["first"]["status"] == "exhausted"
+    recorded = authentication.authentication_attempt_result("OP_AUTH", target, "first")
+    assert recorded["outcome"] == "credential_rejected"
+    assert recorded["status"] == 200
+    assert recorded["error_marker"] == "invalid credentials"
+    assert controller._rejected_credential_reason(recorded) == (
+        "mapped login endpoint returned HTTP 200 (invalid credentials)", "invalid credentials",
+    )
+
+
+def _action_time_replay_case(replay_worker_case, monkeypatch, receipt, *, fail_capture=True):
+    """Bind the real classifier through a click that publishes ``receipt`` first."""
+    from modules.tools import browser as browser_module
+
+    controller, task, store, target, flow, capture, calls, credential, setup, observed = replay_worker_case
+    flow["replay_actions"] = [
+        {"action": "navigate", "url": target + "/login"},
+        {"action": "fill", "locator": "#email", "credential_field": "email"},
+        {"action": "click", "locator": "#submit"},
+        {"action": "fill", "locator": "#password", "credential_field": "password"},
+    ]
+    store.upsert_authentication_flow("OP_AUTH", flow, status="validated")
+    monkeypatch.setattr(authentication, "_AUTHENTICATION_ATTEMPTS", {})
+    monkeypatch.setattr(browser_module, "_LAST_INTERACTION_RECEIPTS", [])
+    monkeypatch.setattr(workflow, "authentication_attempt_result", authentication.authentication_attempt_result)
+    monkeypatch.setattr(workflow, "record_browser_authentication_attempt",
+                        authentication.record_browser_authentication_attempt)
+    order = []
+
+    if fail_capture:
+        async def failing_capture(**_arguments):
+            order.append("capture")
+            raise ValueError("Login submission did not validate")
+
+        capture.side_effect = failing_capture
+
+    def build(identifier, _origins, attempt, _bound_capture, *, observations=None, credential_resolver=None,
+              attempt_classifier=None):
+        @tool(name="perform_login_action")
+        async def perform_login_action(action: str, **arguments):
+            credential_resolver()
+            calls.append((identifier, action))
+            attempt["replay_actions"].append({"action": action, **arguments})
+            if action == "click":
+                browser_module.set_browser_interaction_receipts([receipt])
+                if attempt_classifier is not None:
+                    attempt_classifier()
+                order.append("classify")
+                try:
+                    await _bound_capture()
+                except ValueError:
+                    pass  # Real perform_login_action swallows capture failure as progress.
+            return "performed"
+        return perform_login_action
+
+    monkeypatch.setattr(workflow, "build_login_action_tool", build)
+    return controller, task, target, calls, credential, setup, observed, order
+
+
+def _real_browser_rejection_setup(replay_worker_case, action_case, monkeypatch):
+    """Restore the real login-action tool over a faked Playwright boundary.
+
+    Replay covers navigate/fill with failing capture. The actor's click then
+    publishes a rejecting receipt and capture succeeds, so only the real
+    action-time classifier (not the capture-failure fallback) can record the
+    rejection before the terminal check runs.
+    """
+    from modules.tools import browser as browser_module
+    from modules.tools import login_replay as login_replay_module
+
+    controller, task, store, target, flow, capture, _calls, credential, setup, observed = replay_worker_case
+    _tool, _attempt, _unused_capture, page, control, _payload = action_case
+    flow["replay_actions"] = [
+        {"action": "navigate", "url": target + "/login"},
+        {"action": "fill", "locator": "#email", "credential_field": "email"},
+    ]
+    store.upsert_authentication_flow("OP_AUTH", flow, status="validated")
+    monkeypatch.setattr(workflow, "build_login_action_tool", login_replay_module.build_login_action_tool)
+    monkeypatch.setattr(authentication, "_AUTHENTICATION_ATTEMPTS", {})
+    monkeypatch.setattr(browser_module, "_LAST_INTERACTION_RECEIPTS", [])
+    monkeypatch.setattr(workflow, "authentication_attempt_result", authentication.authentication_attempt_result)
+    monkeypatch.setattr(
+        workflow, "record_browser_authentication_attempt", authentication.record_browser_authentication_attempt,
+    )
+    counts = {"capture": 0, "receipts": 0}
+
+    async def capture_behavior(**_kwargs):
+        counts["capture"] += 1
+        if counts["capture"] <= 2:
+            raise ValueError("Login submission did not validate")
+        return json.dumps({
+            "status": "valid", "validation_url": target + "/users/current/photo",
+            "credential_header_names": ["x-session"], "evidence_refs": ["artifact:observed.html"],
+        })
+
+    capture.side_effect = capture_behavior
+
+    async def receipts_behavior(_requests):
+        counts["receipts"] += 1
+        if counts["receipts"] <= 2:
+            return []
+        return [{
+            "method": "POST", "url": "https://target.test/api/auth/login", "status": 500,
+            "error_marker": "user not found", "evidence_ref": "artifact://login-api.har",
+        }]
+
+    monkeypatch.setattr(
+        login_replay_module, "_interaction_response_receipts", AsyncMock(side_effect=receipts_behavior),
+    )
+    return controller, task, target, credential, setup, observed, page, control, counts
+
+
+def _rejection_actor_factory(monkeypatch):
+    sessions = []
+
+    @contextmanager
+    def factory(_role, tools, _system):
+        sessions.append(True)
+        agent = create_outcome_agent(monkeypatch, "authentication_agent", tools)
+
+        def run(_prompt, policy):
+            agent._cyber_terminal_tool_hook.configure(policy)
+            bound = next(
+                item for item in tools if workflow.get_tool_name(item) == "perform_login_action"
+            )
+            result = asyncio.run(bound(action="click", locator="#submit"))
+            event = complete_tool_call(
+                agent, "perform_login_action", {"action": "click", "locator": "#submit"}, result,
+            )
+            assert event.invocation_state["request_state"]["policy_terminal"]["reason"] == "credential_rejected"
+            with pytest.raises(ValueError, match="rejected"):
+                asyncio.run(bound(action="fill", locator="#password", credential_field="password"))
+            # Return no journal outcomes: the fake browser summary cites
+            # /tmp artifacts that are not current-operation artifacts.
+            return workflow.TaskExecutorCycleResult("rejected", [])
+
+        yield run
+
+    return factory, sessions
+
+
+def test_real_login_action_rejecting_click_stops_via_terminal_hook(replay_worker_case, action_case, monkeypatch):
+    controller, task, target, credential, setup, _observed, _page, control, _counts = (
+        _real_browser_rejection_setup(replay_worker_case, action_case, monkeypatch)
+    )
+    factory, sessions = _rejection_actor_factory(monkeypatch)
+    controller.executor_session_factory = factory
+    monkeypatch.setattr(controller, "_refine_worker_flow", lambda *_args, **_kwargs: [])
+
+    result = controller._run_authentication_credential_worker(task, setup, credential, (), [])
+
+    assert len(sessions) == 1
+    assert result.terminal_reason == "credential_rejected"
+    assert control.click.await_count == 1
+    assert control.fill.await_count == 1  # Replay email fill only; guarded password fill never ran.
+    state = controller.state.list_tasks()[0].recovery_context["authentication_worker_attempts"]
+    assert state["first"] == {"target": target, "status": "exhausted", "reason": "credential_rejected"}
+    recorded = authentication.authentication_attempt_result("OP_AUTH", target, "first")
+    assert recorded["outcome"] == "credential_rejected"
+    assert recorded["status"] == 500
+    assert recorded["error_marker"] == "user not found"
+
+
+def test_real_login_action_rejection_stays_exhausted_when_context_validates(
+    replay_worker_case, action_case, monkeypatch,
+):
+    controller, task, target, credential, setup, _observed, _page, _control, _counts = (
+        _real_browser_rejection_setup(replay_worker_case, action_case, monkeypatch)
+    )
+    monkeypatch.setattr(workflow, "authentication_context_is_valid", lambda *_args: True)
+    factory, sessions = _rejection_actor_factory(monkeypatch)
+    controller.executor_session_factory = factory
+    monkeypatch.setattr(controller, "_refine_worker_flow", lambda *_args, **_kwargs: [])
+
+    result = controller._run_authentication_credential_worker(task, setup, credential, (), [])
+
+    assert len(sessions) == 1
+    assert result.terminal_reason == "credential_rejected"
+    state = controller.state.list_tasks()[0].recovery_context["authentication_worker_attempts"]
+    assert state["first"] == {"target": target, "status": "exhausted", "reason": "credential_rejected"}
+
+
+def test_action_time_rejecting_click_stops_before_next_action(replay_worker_case, monkeypatch):
+    controller, task, target, calls, credential, setup, _observed, order = _action_time_replay_case(
+        replay_worker_case, monkeypatch,
+        {"method": "POST", "url": "https://target.test/api/auth/login", "status": 500,
+         "error_marker": "User not found", "evidence_ref": "artifact://login-api.har"},
+    )
+    controller.executor_session_factory = Mock(side_effect=AssertionError("Rejected credentials must stop"))
+
+    result = controller._run_authentication_credential_worker(task, setup, credential, (), [])
+
+    assert result.terminal_reason == "credential_rejected"
+    assert calls == [("first", "navigate"), ("first", "fill"), ("first", "click")]
+    assert order == ["classify", "capture"]
+    state = controller.state.list_tasks()[0].recovery_context["authentication_worker_attempts"]
+    assert state["first"] == {"target": target, "status": "exhausted", "reason": "credential_rejected"}
+    recorded = authentication.authentication_attempt_result("OP_AUTH", target, "first")
+    assert recorded["outcome"] == "credential_rejected"
+    assert recorded["status"] == 500
+    assert recorded["error_marker"] == "user not found"
+    attempt = controller._worker_flow_attempt(task, target, "authentication",
+                                              kinds=("browser_form", "browser_redirect", "browser_mfa"))
+    assert attempt["login_outcome"]["outcome"] == "credential_rejected"
+    assert attempt["login_outcome"]["status"] == 500
+
+
+def test_action_time_markerless_error_allows_continuation(replay_worker_case, monkeypatch):
+    controller, task, target, calls, credential, setup, observed, _order = _action_time_replay_case(
+        replay_worker_case, monkeypatch,
+        {"method": "POST", "url": "https://target.test/api/auth/login", "status": 500},
+    )
+    runs = []
+
+    @contextmanager
+    def factory(_role, _tools, _system):
+        def run(prompt, _policy, _chosen=None):
+            runs.append(prompt)
+            return workflow.TaskExecutorCycleResult("fallback", [observed])
+
+        yield run
+
+    controller.executor_session_factory = factory
+    monkeypatch.setattr(controller, "_refine_worker_flow", Mock(return_value=[]))
+
+    result = controller._run_authentication_credential_worker(task, setup, credential, (), [])
+
+    assert result.terminal_reason != "credential_rejected"
+    assert calls == [("first", "navigate"), ("first", "fill"), ("first", "click"), ("first", "fill")]
+    assert len(runs) == 1
+    assert '"login_outcome": {"outcome": "completed"' in runs[0]
+    assert '"status": 500, "error_marker": ""' in runs[0]
+    recorded = authentication.authentication_attempt_result("OP_AUTH", target, "first")
+    assert recorded["outcome"] == "completed"
+    assert recorded["status"] == 500
+
+
+def test_replay_rejected_click_returns_before_actor_session(replay_worker_case, monkeypatch):
+    """A genuinely recorded rejection stops before the replay prompt is built.
+
+    The rejected ``login_outcome`` is unreachable in the prompt JSON: the
+    pre-agent ``stop_check`` return fires first, so the reachable behaviour
+    is the early ``credential_rejected`` return with no agent session; the
+    completed (markerless) prompt-assembly case is covered separately.
+    """
+    """Real classifier + real record: a rejecting replay click ends the worker pre-agent."""
+    from modules.tools import browser as browser_module
+
+    controller, task, store, target, flow, capture, calls, credential, setup, _observed = replay_worker_case
+    flow["replay_actions"] = [
+        {"action": "navigate", "url": target + "/login"},
+        {"action": "fill", "locator": "#email", "credential_field": "email"},
+        {"action": "click", "locator": "#submit"},
+        {"action": "fill", "locator": "#password", "credential_field": "password"},
+    ]
+    store.upsert_authentication_flow("OP_AUTH", flow, status="validated")
+    monkeypatch.setattr(authentication, "_AUTHENTICATION_ATTEMPTS", {})
+    monkeypatch.setattr(browser_module, "_LAST_INTERACTION_RECEIPTS", [])
+    monkeypatch.setattr(workflow, "authentication_attempt_result", authentication.authentication_attempt_result)
+    monkeypatch.setattr(
+        workflow, "record_browser_authentication_attempt", authentication.record_browser_authentication_attempt,
+    )
+
+    async def failing_capture(**_kwargs):
+        raise ValueError("Login submission did not validate")
+
+    capture.side_effect = failing_capture
+
+    def build(identifier, _origins, attempt, _bound_capture, *, observations=None, credential_resolver=None,
+              attempt_classifier=None):
+        @tool(name="perform_login_action")
+        async def perform_login_action(action: str, **arguments):
+            credential_resolver()
+            calls.append((identifier, action))
+            attempt["replay_actions"].append({"action": action, **arguments})
+            if action == "click":
+                browser_module.set_browser_interaction_receipts([{
+                    "method": "POST", "url": "https://target.test/api/auth/login", "status": 500,
+                    "error_marker": "user not found", "evidence_ref": "artifact://login-api.har",
+                }])
+                if attempt_classifier is not None:
+                    attempt_classifier()
+                try:
+                    await _bound_capture()
+                except ValueError:
+                    pass
+            return "performed"
+        return perform_login_action
+
+    monkeypatch.setattr(workflow, "build_login_action_tool", build)
+    controller.executor_session_factory = Mock(side_effect=AssertionError("Rejected credentials must stop"))
+
+    result = controller._run_authentication_credential_worker(task, setup, credential, (), [])
+
+    assert result.terminal_reason == "credential_rejected"
+    assert calls == [("first", "navigate"), ("first", "fill"), ("first", "click")]
+    state = controller.state.list_tasks()[0].recovery_context["authentication_worker_attempts"]
+    assert state["first"] == {"target": target, "status": "exhausted", "reason": "credential_rejected"}
+    recorded = authentication.authentication_attempt_result("OP_AUTH", target, "first")
+    assert recorded["outcome"] == "credential_rejected"
+    assert recorded["status"] == 500
+
+
+def test_unchanged_replay_does_not_override_rejection(replay_worker_case, monkeypatch):
+    controller, task, target, calls, credential, setup, _observed, _order = _action_time_replay_case(
+        replay_worker_case, monkeypatch,
+        {"method": "POST", "url": "https://target.test/api/auth/login", "status": 500,
+         "error_marker": "user not found", "evidence_ref": "artifact://login-api.har"},
+        fail_capture=False,
+    )
+    controller.executor_session_factory = Mock(side_effect=AssertionError("Rejected credentials must stop"))
+
+    result = controller._run_authentication_credential_worker(task, setup, credential, (), [])
+
+    assert result.terminal_reason == "credential_rejected"
+    assert calls == [("first", "navigate"), ("first", "fill"), ("first", "click")]
+    state = controller.state.list_tasks()[0].recovery_context["authentication_worker_attempts"]
+    assert state["first"] == {"target": target, "status": "exhausted", "reason": "credential_rejected"}
+
+
+def test_browser_perform_action_fallback_classifies_before_capture_and_blocks_next(worker_case, monkeypatch):
+    """The browser_perform_action fallback uses the real classifier and guard."""
+    from modules.tools import browser as browser_module
+
+    controller, task, store, target, _observed = worker_case
+    store.store_credential("OP_AUTH", {
+        "credential_id": "selected", "credential_type": "username_password", "target": target,
+        "role": "member", "payload": {"email": "selected@example.test", "password": "replay-secret"},
+        "origin": "provided", "management_policy": "user", "status": "unknown",
+    })
+    store.authorize_credential_for_task("OP_AUTH", "selected", task.task_uid, "authentication_worker")
+    monkeypatch.setattr(workflow, "reset_authentication_browser_session", AsyncMock())
+    monkeypatch.setattr(workflow, "authentication_context_is_valid", lambda *_args: False)
+    monkeypatch.setattr(workflow, "authentication_attempt_result", authentication.authentication_attempt_result)
+    monkeypatch.setattr(
+        workflow, "record_browser_authentication_attempt", authentication.record_browser_authentication_attempt,
+    )
+    monkeypatch.setattr(authentication, "_AUTHENTICATION_ATTEMPTS", {})
+    monkeypatch.setattr(browser_module, "_LAST_INTERACTION_RECEIPTS", [])
+
+    async def capture(**_kwargs):
+        return json.dumps({
+            "status": "valid", "validation_url": f"{target}/private",
+            "credential_header_names": ["x-session"], "evidence_refs": ["artifact:observed.html"],
+        })
+
+    monkeypatch.setattr(workflow, "capture_browser_authenticated_context", capture)
+    performed = []
+
+    @tool
+    async def browser_perform_action(action: str) -> str:
+        """Perform an observed browser action."""
+        performed.append(action)
+        browser_module.set_browser_interaction_receipts([{
+            "method": "POST", "url": f"{target}/api/auth/login", "status": 500,
+            "error_marker": "user not found", "evidence_ref": "artifact://login-api.har",
+        }])
+        return "HTML content saved to artifact: observed.html"
+
+    @contextmanager
+    def factory(_role, tools, _system):
+        agent = create_outcome_agent(monkeypatch, "authentication_agent", tools)
+
+        def run(_prompt, policy):
+            agent._cyber_terminal_tool_hook.configure(policy)
+            bound = next(
+                item for item in tools if workflow.get_tool_name(item) == "browser_perform_action"
+            )
+            result = asyncio.run(bound(action="Click login"))
+            event = complete_tool_call(agent, "browser_perform_action", {"action": "Click login"}, result)
+            assert event.invocation_state["request_state"]["policy_terminal"]["reason"] == "credential_rejected"
+            with pytest.raises(ValueError, match="rejected"):
+                asyncio.run(bound(action="Enter password"))
+            return workflow.TaskExecutorCycleResult(
+                "rejected", agent._cyber_callback_handler.tool_outcome_journal.entries(),
+            )
+
+        yield run
+
+    controller.executor_session_factory = factory
+    monkeypatch.setattr(controller, "_refine_worker_flow", lambda *_args, **_kwargs: [])
+    credential = {
+        "credential_id": "selected", "credential_type": "username_password", "target": target, "role": "member",
+    }
+    setup = workflow.AuthenticationSetupRequest(
+        task.task_uid, "authentication", (target,), (target,), (credential,),
+    )
+    flow = {"kind": "browser_form", "login_url": f"{target}/login", "allowed_origins": [target]}
+    result = controller._run_authentication_credential_worker(task, setup, credential, (flow,), [browser_perform_action])
+
+    assert result.terminal_reason == "credential_rejected"
+    assert performed == ["Click login"]
+    recorded = authentication.authentication_attempt_result("OP_AUTH", target, "selected")
+    assert recorded["outcome"] == "credential_rejected"
+    assert recorded["status"] == 500
+    state = controller.state.list_tasks()[0].recovery_context["authentication_worker_attempts"]
+    assert state["selected"]["status"] == "exhausted"
 
 
 @pytest.mark.parametrize("purpose", ["authentication", "registration"])

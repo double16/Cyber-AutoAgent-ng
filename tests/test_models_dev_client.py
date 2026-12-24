@@ -813,3 +813,18 @@ def test_api_failure_and_snapshot_model_fallback(tmp_path, mock_models_data):
 def test_apply_variant_none_and_non_free_pricing(temp_client):
     assert temp_client._apply_variant(None, "model:free") is None
     assert temp_client._apply_variant(temp_client.get_model_info("azure/gpt-5"), "azure/gpt-5:other")
+
+
+@pytest.mark.parametrize("error", [FileNotFoundError("deleted"), PermissionError("denied"), OSError("unreadable")])
+def test_cache_metadata_failure_is_a_cache_miss(tmp_path, error):
+    client = ModelsDevClient(cache_dir=tmp_path)
+    client.cache_file.write_text("{}")
+    with patch.object(type(client.cache_file), "stat", side_effect=error):
+        assert client._is_cache_valid() is False
+    assert client._is_cache_valid() is True
+
+
+def test_missing_cache_does_not_warn(tmp_path, caplog):
+    client = ModelsDevClient(cache_dir=tmp_path)
+    assert client._is_cache_valid() is False
+    assert "Error checking cache validity" not in caplog.text

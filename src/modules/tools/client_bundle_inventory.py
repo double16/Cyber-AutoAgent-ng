@@ -13,6 +13,13 @@ from urllib.parse import urljoin, urlparse, urlunparse
 from strands import tool
 
 from modules.tools.artifact import resolve_operation_artifact_path
+from modules.tools.artifact_lineage import (
+    BUNDLE_ANALYSIS,
+    INVENTORY_CONVERSION,
+    json_artifact_digest,
+    lineage_to_payload,
+    make_lineage_link,
+)
 from modules.tools.client_auth_extraction import extract_storage_header_bindings
 from modules.tools.client_request_extraction import extract_client_requests
 from modules.tools.memory import canonical_artifact_reference
@@ -220,6 +227,7 @@ def _bundle_inventory(text: str, target: str) -> dict[str, Any]:
         }.items()
         if present
     )
+    route_candidates.extend({"value": path, "classification": "unbound_api_path"} for path in sorted(api_paths))
     requests = extract_client_requests(text)
     return {
         **requests,
@@ -297,7 +305,24 @@ def client_bundle_inventory(
         analysis_bytes.decode("utf-8", errors="replace"), canonical_target
     )
 
+    discovery_context = {"mode": "unknown"}
+    try:
+        with open(source_path + ".context.json", encoding="utf-8") as context_file:
+            acquisition = json.load(context_file)
+        if (isinstance(acquisition, dict) and acquisition.get("sha256") == hashlib.sha256(source_bytes).hexdigest()
+                and isinstance(acquisition.get("discovery_context"), dict)):
+            discovery_context = acquisition["discovery_context"]
+    except (OSError, ValueError, KeyError):
+        pass
+    for entry in [*extracted["operations"], *extracted["unresolved_requests"]]:
+        entry["analysis_artifact"] = analysis_ref
+        entry["analysis_sha256"] = hashlib.sha256(analysis_bytes).hexdigest()
+        location = entry.get("source_location", {})
+        start, end = location.get("start_byte"), location.get("end_byte")
+        if isinstance(start, int) and isinstance(end, int) and 0 <= start <= end <= len(analysis_bytes):
+            entry["source_excerpt"] = analysis_bytes[start:min(end, start + 600)].decode("utf-8", errors="replace")
     extraction_payload = {
+        "discovery_context": discovery_context,
         "schema_version": "client_bundle_inventory_v2",
         "source_sha256": hashlib.sha256(source_bytes).hexdigest(),
         "analysis_artifact": analysis_ref,
@@ -306,9 +331,16 @@ def client_bundle_inventory(
         "target": canonical_target,
         "target_id": resolved_target_id,
         **extracted,
+        "extraction_summary": {
+            "request_operation_count": len(extracted["operations"]),
+            "unresolved_request_count": len(extracted["unresolved_requests"]),
+            "request_analysis_status": extracted["request_analysis_status"],
+            "spa_route_count": len(extracted["spa_routes"]),
+            "api_path_count": len(extracted["api_paths"]),
+        },
     }
     extraction_ref = _write_json_artifact(output_file, extraction_payload)
-    endpoint_paths = [*extracted["api_paths"], *extracted["spa_routes"]]
+    endpoint_paths = extracted["spa_routes"]
     records = [{"url": canonical_target}]
     records.extend(
         {"url": urljoin(canonical_target.rstrip("/") + "/", path.lstrip("/"))}
@@ -325,8 +357,45 @@ def client_bundle_inventory(
     attach_client_bundle_evidence(manifest, extraction_payload)
     manifest["route_candidates"] = extracted["route_candidates"]
     manifest_result = write_inventory_manifest(inventory_manifest, manifest)
+    source_digest = hashlib.sha256(source_bytes).hexdigest()
+    extraction_digest = json_artifact_digest(extraction_payload)
+    lineage = [
+        link
+        for link in (
+            make_lineage_link(
+                input_ref=source_ref,
+                output_ref=extraction_ref,
+                producer_role=BUNDLE_ANALYSIS,
+                input_digest=source_digest,
+                output_digest=extraction_digest,
+                subject=canonical_target,
+            ),
+            *(
+                [make_lineage_link(
+                    input_ref=source_ref,
+                    output_ref=formatted_ref,
+                    producer_role=BUNDLE_ANALYSIS,
+                    input_digest=source_digest,
+                    output_digest=hashlib.sha256(formatted_bytes).hexdigest(),
+                    subject=canonical_target,
+                )]
+                if formatted_ref is not None and formatted_bytes is not None
+                else []
+            ),
+            make_lineage_link(
+                input_ref=extraction_ref,
+                output_ref=manifest_result["artifact_ref"],
+                producer_role=INVENTORY_CONVERSION,
+                input_digest=extraction_digest,
+                output_digest=manifest_result.get("sha256"),
+                subject=canonical_target,
+            ),
+        )
+        if link is not None
+    ]
     return json.dumps(
         {
+            "artifact_lineage": lineage_to_payload(lineage),
             "extraction_artifact": extraction_ref,
             "inventory_manifest": manifest_result,
             "formatted_artifact": formatted_ref,

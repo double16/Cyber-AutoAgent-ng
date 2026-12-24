@@ -10,6 +10,9 @@ jobs:
   test-python:
     name: Test Python
     runs-on: ubuntu-latest
+    env:
+      # Exercise the advertised matrix version instead of uv's repository default.
+      UV_PYTHON: ${{ matrix.python-version }}
     strategy:
       matrix:
         python-version: ['3.12', '3.13', '3.14']
@@ -24,35 +27,38 @@ jobs:
       with:
         python-version: ${{ matrix.python-version }}
     
-    - name: Install UV
-      run: curl -LsSf https://astral.sh/uv/install.sh | sh
-    
+    - name: Set up uv
+      uses: astral-sh/setup-uv@v10.4.2
+      with:
+        enable-cache: true
+
     - name: Install dependencies
       run: |
         export PATH="$HOME/.local/bin:$PATH"
         export PYTHONPATH="${PWD}/src:${PYTHONPATH}"
-        # Sync dependencies from lock file
-        uv sync --all-extras
+        # Sync dependencies from the frozen lock file (dev group provides
+        # pylint, pytest, pytest-mock, and pytest-xdist).
+        uv sync --all-extras --frozen --group dev
         # Install package in editable mode with PYTHONPATH set
         uv pip install -e .
 
-    - name: Run Pylint
-      run: |
-        export PATH="$HOME/.local/bin:$PATH"
-        export PYTHONPATH="${PWD}/src:${PYTHONPATH}"
-        # Run pylint with PYTHONPATH
-        PYTHONPATH="${PWD}/src:${PYTHONPATH}" uv run pylint src/ --fail-under=9.5 --exit-zero
-        echo "Pylint score:"
-        PYTHONPATH="${PWD}/src:${PYTHONPATH}" uv run pylint src/ --score=y | grep "Your code has been rated"
-    
-    - name: Run Tests
+    # Coverage (including the per-file floor check) runs only on the default
+    # Python version in .python-version (3.14, the newest matrix version);
+    # other matrix jobs run plain parallel pytest without coverage.
+    - name: Run Tests with coverage
+      if: ${{ matrix.python-version == '3.14' }}
       env:
         COVERAGE_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
       run: |
         export PATH="$HOME/.local/bin:$PATH"
         export PYTHONPATH="${PWD}/src:${PYTHONPATH}"
         set +e
-        PYTHONPATH="${PWD}/src:${PYTHONPATH}" uv run pytest tests/ -v \
+        # pytest-cov combines per-worker .coverage.* files in the controller
+        # process under pytest-xdist; remove stale files first so an aborted
+        # earlier run cannot pollute the combine.
+        rm -f .coverage .coverage.*
+        PYTHONPATH="${PWD}/src:${PYTHONPATH}" uv run pytest tests/ -q \
+          -n auto --dist loadfile -p no:cacheprovider \
           --cov=src \
           --cov-branch \
           --cov-fail-under=80 \
@@ -82,7 +88,15 @@ jobs:
         fi
         exit "$coverage_status"
 
+    - name: Run Tests without coverage
+      if: ${{ matrix.python-version != '3.14' }}
+      run: |
+        export PATH="$HOME/.local/bin:$PATH"
+        export PYTHONPATH="${PWD}/src:${PYTHONPATH}"
+        PYTHONPATH="${PWD}/src:${PYTHONPATH}" uv run pytest tests/ -q -n auto --dist loadfile -p no:cacheprovider
+
     - name: Upload Python coverage report
+      if: ${{ matrix.python-version == '3.14' }}
       uses: actions/upload-artifact@v7
       with:
         name: python-coverage-${{ matrix.python-version }}

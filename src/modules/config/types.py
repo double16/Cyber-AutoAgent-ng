@@ -129,6 +129,8 @@ class EmbeddingConfig(ModelConfig):
     """Configuration for embedding models."""
 
     dimensions: int = 1024
+    api_base: str | None = None
+    api_key: str | None = field(default=None, repr=False)
 
     def __post_init__(self):
         super().__post_init__()
@@ -169,6 +171,8 @@ class MemoryEmbeddingConfig(ModelConfig):
 
     aws_region: str = "us-east-1"  # Default, can be overridden via environment
     dimensions: int = 1024
+    api_base: str | None = None
+    api_key: str | None = field(default=None, repr=False)
 
     def __post_init__(self):
         super().__post_init__()

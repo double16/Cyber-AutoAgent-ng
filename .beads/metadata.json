@@ -1,0 +1,7 @@
+{
+  "database": "dolt",
+  "backend": "dolt",
+  "dolt_mode": "embedded",
+  "dolt_database": "Cyber_AutoAgent_ng",
+  "project_id": "eee16923-92ae-4e68-b16c-3ca55f6304c2"
+}

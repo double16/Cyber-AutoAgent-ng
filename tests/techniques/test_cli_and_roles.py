@@ -128,6 +128,11 @@ def test_cli_build_and_bootstrap_reuse_storage_without_fake_target(store, monkey
     client = SimpleNamespace(qdrant=store.qdrant, embeddings=store.embeddings, config={"embedding_dimensions": 3})
     config = SimpleNamespace(provider="ollama", model_id="model", module="ctf", target="https://assigned.invalid")
     operation_service = operation_techniques(client, config, Mock(), synchronize=synchronize)
+    for role in ("technique_reviewer", "technique_feedback_reviewer"):
+        attributes = operation_service.runner._trace_attributes(role)
+        assert attributes["user.id"] == "cyber-agent-https://assigned.invalid"
+        assert attributes["langfuse.user.id"] == attributes["user.id"]
+    assert "user.id" not in service.runner._trace_attributes("technique_reviewer")
     if not synchronize:
         from modules.prompts.factory import get_module_loader
 
@@ -445,3 +450,16 @@ def test_prompt_budget_allocates_generation_without_rewriting_inputs(monkeypatch
     request.assert_called_once_with(agent.model, 40)
     allocate.assert_called_once_with("request")
     set_tokens.assert_called_once_with(agent.model, 20)
+
+
+def test_role_trace_attributes_follow_scoped_operation_without_leaking():
+    from modules.techniques.events import TechniqueEvents
+
+    runner = roles.TechniqueRoleRunner("ollama", "fixture", trace_attributes={"custom": "value"})
+    assert runner._trace_attributes("judge") == {"custom": "value", "agent.role": "judge"}
+    with TechniqueEvents().scope(operation_id="operation", task_uid="task"):
+        attributes = runner._trace_attributes("judge")
+        assert attributes["langfuse.session.id"] == "operation"
+        assert attributes["session.id"] == "operation"
+        assert attributes["cyber.task.uid"] == "task"
+    assert "session.id" not in runner._trace_attributes("judge")

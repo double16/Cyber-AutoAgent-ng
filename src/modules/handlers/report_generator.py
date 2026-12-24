@@ -16,6 +16,7 @@ import math
 import os
 import re
 import shlex
+import sqlite3
 import subprocess
 import tomllib
 from collections import Counter
@@ -83,6 +84,7 @@ from modules.tools.memory import (
     current_workflow_tasks,
     get_memory_client,
     list_persisted_operation_model_metrics,
+    list_task_acceptance_results_read_only,
     memory_is_cross_operation,
 )
 from modules.utils.json_repair import parse_json_response
@@ -1264,6 +1266,43 @@ def _validate_report_consistency(
         completion_status["assessment_complete"] = False
         completion_status["workflow_complete"] = False
         completion_status["incomplete_reason"] = "Workflow coverage is unavailable or partial due to damaged stored records."
+    if sections.get("acceptance_unavailable"):
+        errors.append(
+            "Acceptance enrichment unavailable: task acceptance results could not be loaded from the SQLite store."
+        )
+        completion_status["assessment_complete"] = False
+        completion_status["workflow_complete"] = False
+        completion_status.setdefault(
+            "incomplete_reason",
+            "Acceptance enrichment unavailable: task acceptance results could not be loaded from the SQLite store.",
+        )
+    enrichment = sections.get("acceptance_enrichment")
+    if isinstance(enrichment, dict) and enrichment.get("source") == "immutable_fallback":
+        errors.append(
+            "Acceptance enrichment is checkpointed-only: immutable main-file-only fallback reads may miss "
+            "uncheckpointed WAL records, so acceptance outcomes may be incomplete."
+        )
+    if sections.get("evidence_unavailable"):
+        errors.append(
+            "Evidence unavailable: semantic memory could not be read, so empty evidence above does not mean "
+            "no evidence was collected."
+        )
+        completion_status["assessment_complete"] = False
+        completion_status["workflow_complete"] = False
+        completion_status.setdefault(
+            "incomplete_reason",
+            "Evidence unavailable: semantic memory could not be read for this report.",
+        )
+    for storage_error in sections.get("storage_errors") or []:
+        if isinstance(storage_error, str) and storage_error:
+            errors.append(f"Report storage degraded: {storage_error}")
+    if sections.get("storage_errors"):
+        completion_status["assessment_complete"] = False
+        completion_status["workflow_complete"] = False
+        completion_status.setdefault(
+            "incomplete_reason",
+            "Report storage degraded: some report inputs could not be loaded from storage.",
+        )
     evidence = sections.get("raw_evidence", [])
     evidence = evidence if isinstance(evidence, list) else []
     verified_count = sum(1 for item in evidence if isinstance(item, dict) and item.get("category") == "finding")
@@ -1422,6 +1461,27 @@ def _canonical_report_data(sections: dict[str, Any]) -> dict[str, Any]:
         if _is_reportable_informational_observation(item)
     ]
     artifacts = sorted(_artifact_references(evidence))
+    # Missing enrichment is not evidence of a primary read: only an
+    # explicitly recorded acceptance_unavailable=False may default to
+    # primary. Any other missing/unknown enrichment is fail-safe.
+    _enrichment = sections.get("acceptance_enrichment")
+    _enrichment_recorded = isinstance(_enrichment, dict) and bool(_enrichment)
+    acceptance_unavailable = bool(sections.get("acceptance_unavailable")) or (
+        not _enrichment_recorded and "acceptance_unavailable" not in sections
+    )
+    if _enrichment_recorded:
+        acceptance_enrichment = _enrichment
+    elif "acceptance_unavailable" in sections and not sections.get("acceptance_unavailable"):
+        acceptance_enrichment = {
+            "available": True, "source": "primary", "error": None, "checkpointed_only": False,
+        }
+    else:
+        acceptance_enrichment = {
+            "available": False,
+            "source": "unavailable",
+            "error": "Acceptance enrichment was not recorded for this report.",
+            "checkpointed_only": False,
+        }
     return {
         "operation": {
             "operation_id": sections.get("operation_id"),
@@ -1449,6 +1509,11 @@ def _canonical_report_data(sections: dict[str, Any]) -> dict[str, Any]:
         "artifact_references": artifacts,
         "evidence_integrity_errors": sections.get("evidence_integrity_errors") or [],
         "workflow_storage_errors": sections.get("workflow_storage_errors") or [],
+        "evidence_unavailable": bool(sections.get("evidence_unavailable")),
+        "storage_errors": sections.get("storage_errors") or [],
+        "acceptance_unavailable": acceptance_unavailable,
+        "acceptance_enrichment": acceptance_enrichment,
+        "acceptance_storage_errors": sections.get("acceptance_storage_errors") or [],
         "execution_history": sections.get("execution_history") or "",
         "execution_history_rows": sections.get("execution_history_rows") or {},
         "credentials_used": sections.get("credentials_used") or [],
@@ -3991,6 +4056,25 @@ def generate_deterministic_fallback_report(
     Path(output_path).mkdir(parents=True, exist_ok=True)
     report_filename = filename or os.path.join(output_path, "security_assessment_report.md")
     json_filename = os.path.join(output_path, "security_assessment_report.json")
+
+    def _use_snapshot_or_raise(section_error: Exception) -> dict[str, Any]:
+        snapshot = config_params.get("operation_state_snapshot")
+        if not isinstance(snapshot, dict) or not snapshot:
+            raise section_error
+        logger.warning("Using controller state snapshot for fallback report: %s", section_error)
+        fallback_sections = _fallback_sections_from_operation_snapshot(snapshot)
+        # Preserve the specific section-build failure instead of the generic
+        # snapshot message, so the report names what actually failed.
+        fallback_sections["acceptance_storage_errors"] = [str(section_error)]
+        fallback_sections["acceptance_enrichment"] = {
+            "available": False,
+            "source": "unavailable",
+            "error": str(section_error),
+            "checkpointed_only": False,
+        }
+        fallback_sections["storage_errors"] = [str(section_error)]
+        return fallback_sections
+
     try:
         sections = build_report_sections(
             operation_id=operation_id,
@@ -4000,11 +4084,12 @@ def generate_deterministic_fallback_report(
             tools_used=config_params.get("tools_used", []),
         )
     except Exception as section_error:
-        snapshot = config_params.get("operation_state_snapshot")
-        if not isinstance(snapshot, dict) or not snapshot:
-            raise
-        logger.warning("Using controller state snapshot for fallback report: %s", section_error)
-        sections = _fallback_sections_from_operation_snapshot(snapshot)
+        sections = _use_snapshot_or_raise(section_error)
+    # build_report_sections reports failure with an {"error": ...} envelope
+    # rather than raising; treat that shape exactly like an exception so it
+    # never flows through the deterministic renderers as empty evidence.
+    if isinstance(sections, dict) and sections.get("error"):
+        sections = _use_snapshot_or_raise(RuntimeError(str(sections["error"])))
     sections["completion_status"] = completion_status
     completion_status.update(
         {
@@ -4163,7 +4248,24 @@ def _fallback_sections_from_operation_snapshot(snapshot: dict[str, Any]) -> dict
             "groups": [],
             "limitations": "No typed attack-surface records were retained in the controller snapshot.",
         },
-        "execution_history": _format_execution_history(tasks, []),
+        "execution_history": (
+            _format_execution_history(tasks, [])
+            + "\n\nAcceptance enrichment unavailable: task acceptance results could not be loaded "
+            "from the SQLite store, so acceptance outcomes above are marked unavailable and "
+            "must not be read as recorded results.\n\n"
+            "Evidence unavailable: report sections could not be built from storage, so empty "
+            "evidence above does not mean no evidence was collected."
+        ),
+        "evidence_unavailable": True,
+        "storage_errors": ["Report sections could not be built from the SQLite store."],
+        "acceptance_unavailable": True,
+        "acceptance_enrichment": {
+            "available": False,
+            "source": "unavailable",
+            "error": "Report sections could not be built from the SQLite store.",
+            "checkpointed_only": False,
+        },
+        "acceptance_storage_errors": ["Report sections could not be built from the SQLite store."],
         "latest_run": {},
         "reportable_tools_used": [],
     }
@@ -4265,13 +4367,42 @@ def generate_security_report(
             operation_id=operation_id,
         )
 
-        # Validate evidence collection - skip report only if truly no memories
-        if not sections or int(sections.get("evidence_count", 0)) == 0:
-            logger.info(
-                "No evidence/memories collected for operation %s - skipping report generation",
+        # A failed section build returns an error envelope, not an empty
+        # result: never present a store/section failure as "no evidence".
+        if isinstance(sections, dict) and sections.get("error"):
+            logger.warning(
+                "Report sections unavailable for operation %s - skipping report generation "
+                "because section building failed: %s",
                 operation_id,
+                sections.get("error"),
             )
             return
+        # Validate evidence collection - skip report only if truly no
+        # memories. Degraded sections (evidence/storage/acceptance
+        # unavailable) still produce a report that marks what is missing
+        # instead of presenting the failure as no evidence collected.
+        degraded = bool(
+            isinstance(sections, dict)
+            and (
+                sections.get("evidence_unavailable")
+                or sections.get("storage_errors")
+                or sections.get("workflow_storage_errors")
+                or sections.get("acceptance_unavailable")
+            )
+        )
+        if not sections or int(sections.get("evidence_count", 0)) == 0:
+            if degraded:
+                logger.warning(
+                    "Report sections degraded for operation %s - generating a report that marks "
+                    "unavailable inputs instead of treating them as no evidence",
+                    operation_id,
+                )
+            else:
+                logger.info(
+                    "No evidence/memories collected for operation %s - skipping report generation",
+                    operation_id,
+                )
+                return
 
         report_consistency_errors = _validate_report_consistency(sections, completion_status)
         sections["completion_status"] = completion_status
@@ -5396,6 +5527,57 @@ def _clean_remediation_text(text: str) -> str:
     return t
 
 
+def _load_task_acceptance_results_for_report(
+    memory_client: Any,
+    task_uid: str,
+    operation_id: str,
+) -> tuple[list[Any], str, str | None, bool]:
+    """Load acceptance results, degrading to a read-only attempt on store failure.
+
+    Returns ``(results, source, error, checkpointed_only)`` where ``source``
+    is ``"primary"``, ``"read_only_fallback"``, ``"immutable_fallback"``, or
+    ``"unavailable"``. ``checkpointed_only`` is true only for an immutable
+    main-file-only read, which may miss uncheckpointed WAL data. Only
+    SQLite/OSError failures from the primary (post-recovery) store degrade;
+    other errors propagate so genuine programming errors are not masked as
+    unavailable acceptance data. When both attempts fail, results are empty
+    and the caller must mark acceptance enrichment unavailable rather than
+    treating the empty result as recorded acceptance outcomes.
+    """
+
+    try:
+        results = memory_client.list_task_acceptance_results(task_uid, operation_id=operation_id)
+    except (sqlite3.DatabaseError, OSError) as primary_error:
+        logger.warning(
+            "Acceptance results unavailable for task %s via the primary store "
+            "(%s: %s); trying a read-only fallback",
+            task_uid,
+            type(primary_error).__name__,
+            primary_error,
+        )
+        try:
+            fallback_results, fallback_source = list_task_acceptance_results_read_only(operation_id, task_uid)
+        except (sqlite3.DatabaseError, OSError) as fallback_error:
+            logger.warning(
+                "Read-only acceptance fallback also failed for task %s "
+                "(%s: %s); acceptance enrichment will be marked unavailable",
+                task_uid,
+                type(fallback_error).__name__,
+                fallback_error,
+            )
+            return [], "unavailable", (
+                f"{type(fallback_error).__name__}: {fallback_error} "
+                f"(primary store: {type(primary_error).__name__}: {primary_error})"
+            ), False
+        return (
+            fallback_results if isinstance(fallback_results, list) else [],
+            fallback_source,
+            None,
+            fallback_source == "immutable_fallback",
+        )
+    return results if isinstance(results, list) else [], "primary", None, False
+
+
 def build_report_sections(
         operation_id: str,
         target: str,
@@ -5447,10 +5629,30 @@ def build_report_sections(
 
         memory_client = get_memory_client(silent=True)
 
-        raw_memories: list[dict[str, Any]] = memory_client.list_memories(
-            run_id=operation_id if not cross_operation else None,
-            limit=MAX_REPORT_FINDINGS * 10,
-        )
+        # SQLite/OSError failures in individual report inputs degrade that
+        # input only: the caller records it and continues with an empty
+        # default instead of failing the whole section build. Other errors
+        # still propagate to the outer handler and its error envelope.
+        storage_errors: list[str] = []
+        _seen_storage_errors: set[str] = set()
+
+        def _note_storage_error(error: Exception) -> None:
+            message = f"{type(error).__name__}: {error}"
+            if message not in _seen_storage_errors:
+                _seen_storage_errors.add(message)
+                storage_errors.append(message)
+
+        evidence_unavailable = False
+        try:
+            raw_memories: list[dict[str, Any]] = memory_client.list_memories(
+                run_id=operation_id if not cross_operation else None,
+                limit=MAX_REPORT_FINDINGS * 10,
+            )
+        except (sqlite3.DatabaseError, OSError, StoredWorkflowDataError) as error:
+            logger.warning("Semantic memory unavailable for report sections: %s", error)
+            raw_memories = []
+            evidence_unavailable = True
+            _note_storage_error(error)
         advisory_memory_source_operations: set[str] = set()
         advisory_memory_count = 0
         if cross_operation:
@@ -5458,11 +5660,16 @@ def build_report_sections(
                 _current_operation_report_memories(raw_memories, operation_id)
             )
         list_finding_records = getattr(memory_client, "list_finding_records", None)
-        finding_records = (
-            list_finding_records(operation_id=operation_id)
-            if callable(list_finding_records)
-            else []
-        )
+        try:
+            finding_records = (
+                list_finding_records(operation_id=operation_id)
+                if callable(list_finding_records)
+                else []
+            )
+        except (sqlite3.DatabaseError, OSError, StoredWorkflowDataError) as error:
+            logger.warning("Finding records unavailable for report sections: %s", error)
+            finding_records = []
+            _note_storage_error(error)
         finding_records_by_uid = {
             str(record.get("finding_uid")): record
             for record in finding_records
@@ -5515,22 +5722,29 @@ def build_report_sections(
             logger.info(f"Filtering evidence for current operation_id: {operation_id}")
 
         workflow_storage_errors = []
+        tasks_load_failed = False
         try:
             operation_plan = memory_client.get_active_plan(operation_id=operation_id)
-        except StoredWorkflowDataError as error:
+        except (StoredWorkflowDataError, sqlite3.DatabaseError, OSError) as error:
             operation_plan = None
             workflow_storage_errors.append(str(error))
         try:
             task_records = memory_client.list_tasks(operation_id=operation_id)
-        except StoredWorkflowDataError as error:
+        except (StoredWorkflowDataError, sqlite3.DatabaseError, OSError) as error:
             task_records = []
+            tasks_load_failed = True
             workflow_storage_errors.append(str(error))
         list_credential_usage = getattr(memory_client, "list_credential_usage", None)
-        credential_usage = (
-            list_credential_usage(operation_id=operation_id)
-            if callable(list_credential_usage)
-            else []
-        )
+        try:
+            credential_usage = (
+                list_credential_usage(operation_id=operation_id)
+                if callable(list_credential_usage)
+                else []
+            )
+        except (sqlite3.DatabaseError, OSError, StoredWorkflowDataError) as error:
+            logger.warning("Credential usage unavailable for report sections: %s", error)
+            credential_usage = []
+            _note_storage_error(error)
         registered_targets: dict[str, OperationTarget] = {}
         for raw_target in list(getattr(operation_plan, "targets", []) or []):
             try:
@@ -5558,15 +5772,36 @@ def build_report_sections(
         task_history_rows = []
         acceptance_history_rows = []
         phase_coverage_state: dict[int, dict[str, Any]] = {}
+        # Without task records there is no task to probe acceptance for, so
+        # acceptance status is unknown rather than recorded.
+        acceptance_unavailable = tasks_load_failed
+        acceptance_fallback_used = False
+        acceptance_immutable_used = False
+        acceptance_storage_errors: list[str] = []
+        if tasks_load_failed:
+            acceptance_storage_errors.extend(workflow_storage_errors)
+        _seen_acceptance_errors: set[str] = set(acceptance_storage_errors)
         for task in task_records:
             archived = str(task.status) == "replanned"
             if not archived:
                 task_status_counts[str(task.status)] += 1
-            acceptance_results = memory_client.list_task_acceptance_results(
-                task.task_uid,
-                operation_id=operation_id,
+            acceptance_results, acceptance_source, acceptance_error, _checkpointed_only = (
+                _load_task_acceptance_results_for_report(
+                    memory_client,
+                    task.task_uid,
+                    operation_id,
+                )
             )
-            acceptance_results = acceptance_results if isinstance(acceptance_results, list) else []
+            task_acceptance_unavailable = acceptance_source == "unavailable"
+            if acceptance_source == "read_only_fallback":
+                acceptance_fallback_used = True
+            if acceptance_source == "immutable_fallback":
+                acceptance_immutable_used = True
+            if task_acceptance_unavailable:
+                acceptance_unavailable = True
+                if acceptance_error and acceptance_error not in _seen_acceptance_errors:
+                    _seen_acceptance_errors.add(acceptance_error)
+                    acceptance_storage_errors.append(acceptance_error)
             completed_ids = {result.criterion_id for result in acceptance_results}
             completed_count = sum(
                 1 for criterion in task.acceptance.criteria if criterion.id in completed_ids
@@ -5595,7 +5830,11 @@ def build_report_sections(
                         _task_field(task.replacement_of),
                         _task_field(task.target_scope),
                         _task_field("|".join(task_target_values)),
-                        _task_field(f"{completed_count}/{len(task.acceptance.criteria)}"),
+                        _task_field(
+                            "unavailable"
+                            if task_acceptance_unavailable
+                            else f"{completed_count}/{len(task.acceptance.criteria)}"
+                        ),
                     ]
                 )
             )
@@ -5607,7 +5846,11 @@ def build_report_sections(
                     "status": task.status,
                     "status_reason": _resolve_inventory_ids_for_display(task.status_reason or "", endpoint_values),
                     "targets": ", ".join(task_target_values) if task_target_values else task.target_scope,
-                    "acceptance": f"{completed_count}/{len(task.acceptance.criteria)}",
+                    "acceptance": (
+                        "unavailable"
+                        if task_acceptance_unavailable
+                        else f"{completed_count}/{len(task.acceptance.criteria)}"
+                    ),
                 }
             )
             for criterion in task.acceptance.criteria:
@@ -5617,13 +5860,20 @@ def build_report_sections(
                         "phase": task.phase,
                         "title": _resolve_inventory_ids_for_display(task.title, endpoint_values),
                         "criterion_id": criterion.id,
-                        "status": result.status if result else "not_recorded",
-                        "disposition": result.disposition if result else "—",
-                        "summary": _resolve_inventory_ids_for_display(
-                            result.summary if result else criterion.description,
-                            endpoint_values,
+                        "status": "unavailable" if task_acceptance_unavailable else result.status if result else "not_recorded",
+                        "disposition": result.disposition if result and not task_acceptance_unavailable else "—",
+                        "summary": (
+                            "Acceptance enrichment unavailable: the SQLite store could not be read, "
+                            "so acceptance results were not loaded for this report."
+                            if task_acceptance_unavailable
+                            else _resolve_inventory_ids_for_display(
+                                result.summary if result else criterion.description,
+                                endpoint_values,
+                            )
                         ),
-                        "evidence_refs": ", ".join(result.evidence_refs) if result else "—",
+                        "evidence_refs": (
+                            "—" if task_acceptance_unavailable else ", ".join(result.evidence_refs) if result else "—"
+                        ),
                     }
                 )
             if not archived:
@@ -5919,6 +6169,9 @@ def build_report_sections(
         summary_table = (
             _format_summary_table([item for item in evidence if item.get("category") == "finding"])
             if evidence
+            else "Evidence unavailable: semantic memory could not be read, so findings could not be "
+            "loaded for this report; this does not mean no verified findings were recorded."
+            if evidence_unavailable
             else ""
         )
 
@@ -5986,6 +6239,29 @@ def build_report_sections(
             execution_history += (
                 "\n\nWorkflow coverage is unavailable or partial due to damaged stored records.\n"
                 + "\n".join(workflow_storage_errors)
+            )
+        if acceptance_unavailable:
+            execution_history += (
+                "\n\nAcceptance enrichment unavailable: task acceptance results could not be loaded "
+                "from the SQLite store, so acceptance outcomes above are marked unavailable and "
+                "must not be read as recorded results.\n"
+                + "\n".join(acceptance_storage_errors)
+            )
+        if acceptance_immutable_used:
+            execution_history += (
+                "\n\nAcceptance enrichment is checkpointed-only: one or more acceptance results were "
+                "read with an immutable, main-file-only fallback, which may miss uncheckpointed WAL "
+                "records. Treat acceptance outcomes above as possibly incomplete."
+            )
+        if evidence_unavailable:
+            execution_history += (
+                "\n\nEvidence unavailable: semantic memory could not be read, so empty evidence above "
+                "does not mean no evidence was collected."
+            )
+        if storage_errors:
+            execution_history += (
+                "\n\nReport storage degraded: some report inputs could not be loaded from storage.\n"
+                + "\n".join(storage_errors)
             )
         target_coverage = _format_target_coverage(operation_plan, task_records, evidence, target_values)
         attack_surface = _build_attack_surface(
@@ -6069,6 +6345,24 @@ def build_report_sections(
             },
             "execution_history": execution_history,
             "workflow_storage_errors": workflow_storage_errors,
+            "evidence_unavailable": evidence_unavailable,
+            "storage_errors": storage_errors,
+            "acceptance_unavailable": acceptance_unavailable,
+            "acceptance_enrichment": {
+                "available": not acceptance_unavailable,
+                "source": (
+                    "unavailable"
+                    if acceptance_unavailable
+                    else "immutable_fallback"
+                    if acceptance_immutable_used
+                    else "read_only_fallback"
+                    if acceptance_fallback_used
+                    else "primary"
+                ),
+                "error": acceptance_storage_errors[0] if acceptance_storage_errors else None,
+                "checkpointed_only": acceptance_immutable_used,
+            },
+            "acceptance_storage_errors": acceptance_storage_errors,
             "execution_history_rows": {
                 "tasks": task_history_rows,
                 "acceptance": acceptance_history_rows,

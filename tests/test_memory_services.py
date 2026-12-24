@@ -698,6 +698,37 @@ def test_sqlite_store_recovers_one_runtime_operation_and_retries(tmp_path, monke
     assert attempts == {"connect": 2, "recovery": 1}
 
 
+def test_sqlite_store_recovers_transient_acceptance_read_and_retries(tmp_path, monkeypatch):
+    store = mod.SQLiteApplicationStore(str(tmp_path / "runtime-acceptance.db"), logical_target="target")
+    task = mod.Task(task_uid="task-1", title="Assess", objective="Assess", acceptance=make_acceptance("task-1"),
+                    phase=1, status="active")
+    store.store_task("operation", task)
+    store.store_acceptance_results("operation", task.task_uid, [mod.AcceptanceResult(
+        criterion_id="task-1", status="satisfied", disposition="observation",
+        summary="Published inventory", evidence_refs=["artifact:roles.json"],
+    )])
+    original_connect = store._connect
+    attempts = {"connect": 0, "recovery": 0}
+
+    def flaky_connect():
+        attempts["connect"] += 1
+        if attempts["connect"] == 1:
+            raise sqlite3.OperationalError("disk I/O error")
+        return original_connect()
+
+    def recover(_error):
+        attempts["recovery"] += 1
+        return True
+
+    monkeypatch.setattr(store, "_connect", flaky_connect)
+    monkeypatch.setattr(store, "_recover_runtime_database", recover)
+
+    results = store.get_acceptance_results("operation", task.task_uid)
+
+    assert [result.summary for result in results] == ["Published inventory"]
+    assert attempts == {"connect": 2, "recovery": 1}
+
+
 def test_sqlite_store_fails_closed_when_runtime_recovery_fails(tmp_path, monkeypatch):
     store = mod.SQLiteApplicationStore(str(tmp_path / "runtime-fail.db"), logical_target="target")
     attempts = {"recovery": 0}
@@ -715,6 +746,376 @@ def test_sqlite_store_fails_closed_when_runtime_recovery_fails(tmp_path, monkeyp
     with pytest.raises(sqlite3.OperationalError, match="disk I/O error"):
         store.get_plan("operation")
     assert attempts == {"recovery": 1}
+
+
+def test_sqlite_runtime_recovery_tolerates_vanishing_wal_sidecar(tmp_path, monkeypatch):
+    """A WAL sidecar deleted between the existence check and the copy must not abort recovery.
+
+    Reproduces the OP_20261216_221815 failure signature: the main database backup is
+    preserved, yet _recover_runtime_database reports FileNotFoundError and the
+    operation fails before _recover_database is ever attempted.
+    """
+    database = tmp_path / "runtime.db"
+    store = mod.SQLiteApplicationStore(str(database), logical_target="target")
+    Path(f"{database}-wal").write_bytes(b"wal sidecar")
+    recovered = []
+
+    def recover(_store):
+        recovered.append(True)
+        return True
+
+    monkeypatch.setattr(mod.SQLiteApplicationStore, "_recover_database", recover)
+    real_copy2 = mod.shutil.copy2
+
+    def vanishing_sidecar_copy(source, destination, **kwargs):
+        if str(destination).endswith(("-wal", "-shm", "-journal")):
+            raise FileNotFoundError(2, "No such file or directory", str(source))
+        return real_copy2(source, destination, **kwargs)
+
+    monkeypatch.setattr(mod.shutil, "copy2", vanishing_sidecar_copy)
+
+    assert store._recover_runtime_database(sqlite3.OperationalError("unable to open database file")) is True
+    assert recovered == [True]
+    assert len(list(tmp_path.glob("runtime.corrupt-*.db"))) == 1
+
+
+@pytest.mark.parametrize("vanishing", ["-wal", "-shm", "-journal"])
+def test_backup_for_recovery_tolerates_vanishing_sidecar_for_each_suffix(tmp_path, monkeypatch, vanishing):
+    database = tmp_path / "runtime.db"
+    store = mod.SQLiteApplicationStore(str(database), logical_target="target")
+    for suffix in ("-wal", "-shm", "-journal"):
+        Path(f"{database}{suffix}").write_bytes(f"sidecar{suffix}".encode())
+    real_copy2 = mod.shutil.copy2
+
+    def vanishing_copy(source, destination, **kwargs):
+        if str(destination).endswith(vanishing):
+            raise FileNotFoundError(2, "No such file or directory", str(source))
+        return real_copy2(source, destination, **kwargs)
+
+    monkeypatch.setattr(mod.shutil, "copy2", vanishing_copy)
+
+    backup = store._backup_database_for_recovery()
+
+    assert backup.exists()
+    assert not Path(f"{backup}{vanishing}").exists()
+    for suffix in ("-wal", "-shm", "-journal"):
+        if suffix != vanishing:
+            assert Path(f"{backup}{suffix}").read_bytes() == f"sidecar{suffix}".encode()
+
+
+def test_backup_for_recovery_preserves_all_sidecars_when_present(tmp_path):
+    database = tmp_path / "runtime.db"
+    store = mod.SQLiteApplicationStore(str(database), logical_target="target")
+    for suffix in ("-wal", "-shm", "-journal"):
+        Path(f"{database}{suffix}").write_bytes(b"present")
+
+    backup = store._backup_database_for_recovery()
+
+    assert backup.exists()
+    for suffix in ("-wal", "-shm", "-journal"):
+        assert Path(f"{backup}{suffix}").read_bytes() == b"present"
+
+
+def test_recovery_works_without_sqlite3_cli(tmp_path, monkeypatch):
+    assert not hasattr(mod, "subprocess")
+    monkeypatch.setattr(mod.shutil, "which", lambda _name: (_ for _ in ()).throw(AssertionError("CLI lookup")))
+    database = tmp_path / "source.db"
+    store = mod.SQLiteApplicationStore(str(database), "target")
+    plan = mod.OperationPlan(objective="Check scope", current_phase=1, total_phases=1,
+                             phases=[mod.PlanPhase(id=1, title="Inspect", status="active")])
+    store.store_plan("operation", plan)
+
+    assert store._recover_database() is True
+    assert store.get_plan("operation").objective == "Check scope"
+    assert store._sqlite_integrity_check(str(database)).lower() == "ok"
+    assert not list(tmp_path.glob("source.recovered-*.db"))
+
+
+def test_recover_database_returns_false_for_non_sqlite_file(tmp_path):
+    database = tmp_path / "broken.db"
+    database.write_bytes(b"not a sqlite database")
+    store = object.__new__(mod.SQLiteApplicationStore)
+    import threading
+
+    store.db_path = str(database)
+    store.read_only = True
+    store._lock = threading.RLock()
+
+    assert store._recover_database() is False
+    assert database.read_bytes() == b"not a sqlite database"
+    assert not list(tmp_path.glob("broken.recovered-*.db"))
+
+
+def test_runtime_recovery_budget_limits_duplicate_backups_until_cooldown(tmp_path, monkeypatch):
+    now = [1000.0]
+    database = tmp_path / "runtime.db"
+    store = mod.SQLiteApplicationStore(
+        str(database), logical_target="target", max_runtime_recoveries=2,
+        runtime_recovery_cooldown_seconds=60.0, runtime_recovery_clock=lambda: now[0],
+    )
+    attempts = {"recovery": 0}
+    backups = []
+
+    def fail_recovery(_store):
+        attempts["recovery"] += 1
+        return False
+
+    original_backup = store._backup_database_for_recovery
+
+    def tracking_backup():
+        backups.append(True)
+        return original_backup()
+
+    monkeypatch.setattr(mod.SQLiteApplicationStore, "_recover_database", fail_recovery)
+    monkeypatch.setattr(store, "_backup_database_for_recovery", tracking_backup)
+
+    error = sqlite3.OperationalError("unable to open database file")
+    assert [store._recover_runtime_database(error) for _ in range(4)] == [False, False, False, False]
+    assert attempts == {"recovery": 2}
+    assert len(backups) == 2
+    now[0] += 61.0
+    assert store._recover_runtime_database(error) is False
+    assert attempts == {"recovery": 3}
+    assert len(backups) == 3
+
+
+def test_runtime_recovery_budget_zero_never_attempts(tmp_path, monkeypatch):
+    database = tmp_path / "runtime.db"
+    store = mod.SQLiteApplicationStore(
+        str(database), logical_target="target", max_runtime_recoveries=0,
+    )
+    attempts = []
+    monkeypatch.setattr(mod.SQLiteApplicationStore, "_recover_database", lambda _store: attempts.append(True) or True)
+
+    assert store._recover_runtime_database(sqlite3.OperationalError("disk I/O error")) is False
+    assert attempts == []
+    assert not list(tmp_path.glob("runtime.corrupt-*.db"))
+
+
+def test_runtime_recovery_success_resets_budget(tmp_path, monkeypatch):
+    now = [1000.0]
+    database = tmp_path / "runtime.db"
+    store = mod.SQLiteApplicationStore(
+        str(database), logical_target="target", max_runtime_recoveries=1,
+        runtime_recovery_cooldown_seconds=60.0, runtime_recovery_clock=lambda: now[0],
+    )
+    results = iter([False, True, False])
+    attempts = []
+
+    def scripted_recovery(_store):
+        attempts.append(True)
+        return next(results)
+
+    monkeypatch.setattr(mod.SQLiteApplicationStore, "_recover_database", scripted_recovery)
+    error = sqlite3.OperationalError("unable to open database file")
+
+    assert store._recover_runtime_database(error) is False
+    assert store._recover_runtime_database(error) is False  # budget exhausted, no attempt
+    assert len(attempts) == 1
+    now[0] += 61.0
+    assert store._recover_runtime_database(error) is True  # succeeds, resets budget
+    assert store._recover_runtime_database(error) is False  # new attempt allowed immediately
+    assert len(attempts) == 3
+
+
+@pytest.mark.parametrize(("kwargs", "message"), [
+    ({"max_runtime_recoveries": -1}, "max_runtime_recoveries"),
+    ({"runtime_recovery_cooldown_seconds": -1.0}, "runtime_recovery_cooldown_seconds"),
+])
+def test_runtime_recovery_budget_rejects_negative_values(tmp_path, kwargs, message):
+    with pytest.raises(ValueError, match=message):
+        mod.SQLiteApplicationStore(str(tmp_path / "runtime.db"), logical_target="target", **kwargs)
+
+
+def test_runtime_recovery_logs_full_original_and_recovery_errors(tmp_path, monkeypatch, caplog):
+    import logging
+
+    database = tmp_path / "runtime.db"
+    store = mod.SQLiteApplicationStore(str(database), logical_target="target")
+
+    def raising_recovery(_store):
+        raise sqlite3.DatabaseError("boom-recovery")
+
+    monkeypatch.setattr(mod.SQLiteApplicationStore, "_recover_database", raising_recovery)
+    with caplog.at_level(logging.ERROR, logger="Tools.Memory"):
+        assert store._recover_runtime_database(sqlite3.OperationalError("unable to open database file")) is False
+    assert "unable to open database file" in caplog.text
+    assert "boom-recovery" in caplog.text
+
+
+def test_runtime_recovery_refuses_read_only_store(tmp_path):
+    database = tmp_path / "runtime.db"
+    mod.SQLiteApplicationStore(str(database), logical_target="target")
+    read_only = mod.SQLiteApplicationStore(str(database), logical_target="target", read_only=True)
+
+    assert read_only._recover_runtime_database(sqlite3.OperationalError("disk I/O error")) is False
+    assert not list(tmp_path.glob("runtime.corrupt-*.db"))
+
+
+def _seed_acceptance_database(tmp_path):
+    database = tmp_path / "cyber_autoagent.db"
+    store = mod.SQLiteApplicationStore(str(database), logical_target="target")
+    store.store_task(
+        "OP_READ_ONLY",
+        mod.Task(
+            task_uid="task-1", title="Recon", objective="Map endpoints",
+            acceptance=make_acceptance("t1"), phase=1, status="done",
+        ),
+    )
+    store.store_acceptance_results(
+        "OP_READ_ONLY",
+        "task-1",
+        [mod.AcceptanceResult(
+            criterion_id="t1", status="satisfied", disposition="observation",
+            summary="Endpoints mapped", evidence_refs=("artifact:proof.txt",),
+        )],
+    )
+    return database
+
+
+def test_read_only_acceptance_fallback_reads_without_touching_shared_store(tmp_path, monkeypatch):
+    _seed_acceptance_database(tmp_path)
+    sentinel = object()
+    monkeypatch.setattr(mod, "_MEMORY_CONFIG", {"output_dir": str(tmp_path), "logical_target": "target"})
+    monkeypatch.setattr(mod, "_DATABASE_STORE", sentinel)
+
+    results, source = mod.list_task_acceptance_results_read_only("OP_READ_ONLY", "task-1")
+
+    assert source == "read_only_fallback"
+    assert [result.summary for result in results] == ["Endpoints mapped"]
+    assert mod._DATABASE_STORE is sentinel
+    assert not list(tmp_path.glob("*.corrupt-*.db"))
+
+
+def test_read_only_acceptance_fallback_uses_immutable_read_when_read_only_open_fails(tmp_path, monkeypatch):
+    _seed_acceptance_database(tmp_path)
+    monkeypatch.setattr(mod, "_MEMORY_CONFIG", {"output_dir": str(tmp_path), "logical_target": "target"})
+
+    def failing_read_only(_store, *_args, **_kwargs):
+        raise sqlite3.OperationalError("unable to open database file")
+
+    monkeypatch.setattr(mod.SQLiteApplicationStore, "get_acceptance_results", failing_read_only)
+
+    results, source = mod.list_task_acceptance_results_read_only("OP_READ_ONLY", "task-1")
+
+    assert source == "immutable_fallback"
+    assert [result.criterion_id for result in results] == ["t1"]
+    assert [result.evidence_refs for result in results] == [("artifact:proof.txt",)]
+
+
+def test_read_only_acceptance_fallback_uses_immutable_read_on_oserror(tmp_path, monkeypatch):
+    _seed_acceptance_database(tmp_path)
+    monkeypatch.setattr(mod, "_MEMORY_CONFIG", {"output_dir": str(tmp_path), "logical_target": "target"})
+    monkeypatch.setattr(
+        mod.SQLiteApplicationStore, "get_acceptance_results",
+        lambda _store, *_args, **_kwargs: (_ for _ in ()).throw(OSError("shared-memory files cannot be created")),
+    )
+
+    results, source = mod.list_task_acceptance_results_read_only("OP_READ_ONLY", "task-1")
+
+    assert source == "immutable_fallback"
+    assert [result.criterion_id for result in results] == ["t1"]
+
+
+def test_read_only_acceptance_fallback_propagates_when_immutable_read_also_fails(tmp_path, monkeypatch):
+    _seed_acceptance_database(tmp_path)
+    monkeypatch.setattr(mod, "_MEMORY_CONFIG", {"output_dir": str(tmp_path), "logical_target": "target"})
+    monkeypatch.setattr(
+        mod.SQLiteApplicationStore, "get_acceptance_results",
+        lambda _store, *_args, **_kwargs: (_ for _ in ()).throw(sqlite3.OperationalError("read-only open failed")),
+    )
+    monkeypatch.setattr(
+        mod.SQLiteApplicationStore, "_get_acceptance_results_immutable",
+        lambda _store, *_args, **_kwargs: (_ for _ in ()).throw(OSError("immutable read failed")),
+    )
+
+    with pytest.raises(OSError, match="immutable read failed"):
+        mod.list_task_acceptance_results_read_only("OP_READ_ONLY", "task-1")
+
+
+def test_backup_for_recovery_handles_missing_main_file(tmp_path):
+    store = object.__new__(mod.SQLiteApplicationStore)
+    store.db_path = str(tmp_path / "missing.db")
+
+    backup = store._backup_database_for_recovery()
+
+    assert not backup.exists()
+
+
+def test_recover_database_tolerates_vanishing_sidecar_while_dumping(tmp_path, monkeypatch):
+    database = tmp_path / "source.db"
+    store = mod.SQLiteApplicationStore(str(database), "target")
+    plan = mod.OperationPlan(objective="Check scope", current_phase=1, total_phases=1,
+                             phases=[mod.PlanPhase(id=1, title="Inspect", status="active")])
+    store.store_plan("operation", plan)
+    Path(f"{database}-wal").write_bytes(b"wal sidecar")
+    real_copy2 = mod.shutil.copy2
+
+    def vanishing_dump_copy(source, destination, **kwargs):
+        if ".dump-" in str(destination) and str(destination).endswith("-wal"):
+            raise FileNotFoundError(2, "No such file or directory", str(source))
+        return real_copy2(source, destination, **kwargs)
+
+    monkeypatch.setattr(mod.shutil, "copy2", vanishing_dump_copy)
+
+    assert store._recover_database() is True
+    assert store.get_plan("operation").objective == "Check scope"
+
+
+@pytest.mark.parametrize("content", [b"", b"CREATE TABLE"])
+def test_recover_database_returns_false_for_unusable_dump(tmp_path, monkeypatch, content):
+    database = tmp_path / "source.db"
+    if content:
+        database.write_bytes(content)
+    else:
+        database.touch()
+    store = object.__new__(mod.SQLiteApplicationStore)
+    store.db_path = str(database)
+    store.read_only = True
+
+    assert store._recover_database() is False
+    assert database.read_bytes() == content
+    assert not list(tmp_path.glob("source.recovered-*"))
+
+
+def test_recover_database_returns_false_when_restore_or_integrity_fails(tmp_path, monkeypatch):
+    database = tmp_path / "source.db"
+    store = mod.SQLiteApplicationStore(str(database), "target")
+    monkeypatch.setattr(
+        mod.SQLiteApplicationStore, "_dump_database_for_recovery",
+        staticmethod(lambda _source: "CREATE TABLE broken (;"),
+    )
+    assert store._recover_database() is False
+    monkeypatch.undo()
+    monkeypatch.setattr(store, "_sqlite_integrity_check", lambda _path: "not ok")
+    assert store._recover_database() is False
+    assert mod.SQLiteApplicationStore._sqlite_integrity_check(str(database)).lower() == "ok"
+    assert not list(tmp_path.glob("source.recovered-*"))
+
+
+def test_initialization_recovery_tolerates_vanishing_sidecar(tmp_path, monkeypatch):
+    database = tmp_path / "cyber_autoagent.db"
+    database.write_bytes(b"not a sqlite database")
+    Path(f"{database}-wal").write_bytes(b"wal sidecar")
+
+    def recover(store):
+        store._replace_with_fresh_database()
+        return True
+
+    monkeypatch.setattr(mod.SQLiteApplicationStore, "_recover_database", recover)
+    real_copy2 = mod.shutil.copy2
+
+    def vanishing_copy(source, destination, **kwargs):
+        if str(destination).endswith(("-wal", "-shm", "-journal")):
+            raise FileNotFoundError(2, "No such file or directory", str(source))
+        return real_copy2(source, destination, **kwargs)
+
+    monkeypatch.setattr(mod.shutil, "copy2", vanishing_copy)
+
+    store = mod.SQLiteApplicationStore(str(database), logical_target="target")
+
+    assert store._sqlite_integrity_check(str(database)).lower() == "ok"
+    assert len(list(tmp_path.glob("cyber_autoagent.corrupt-*.db"))) == 1
 
 
 def test_read_only_plan_store_does_not_create_missing_database(tmp_path, monkeypatch):
@@ -823,7 +1224,7 @@ def test_inventory_manifest_infers_missing_schema_version_for_compatible_shape(f
     loaded, _digest = mod._load_inventory_manifest(f"artifact:{manifest}")
 
     assert loaded["schema_version"] == 1
-    assert json.loads(manifest.read_text())["schema_version"] == 1
+    assert "schema_version" not in json.loads(manifest.read_text())
     logger_info.assert_any_call(
         "Inferred inventory manifest schema_version=%s reference=%s",
         1,
@@ -1535,6 +1936,15 @@ def test_task_proposal_explicit_limits_override_defaults():
     assert proposal.limits.max_duration_minutes is None
 
 
+@pytest.mark.parametrize("limits", [{"description": "bounded"}, {"max_requests": 5, "unknown_bound": 10}])
+def test_task_proposal_ignored_description_does_not_weaken_limit_validation(limits):
+    payload = task_proposal("Check", "Check target")
+    payload["limits"] = limits
+
+    with pytest.raises(ValueError):
+        mod.TaskProposal.model_validate(payload)
+
+
 def test_task_proposal_max_attempts_alias_normalizes_to_max_requests():
     payload = task_proposal("Check", "Check target")
     payload["limits"] = {"max_attempts": 7}
@@ -1916,9 +2326,9 @@ def test_inventory_manifest_filters_out_of_scope_items_before_validation(fake_me
         "http://target.test:8080/var/www/html/index.php"
     ]
     persisted = json.loads(manifest.read_text())
-    assert persisted == loaded
-    assert persisted["schema_version"] == 1
-    canonical = json.dumps(persisted, sort_keys=True, separators=(",", ":"))
+    assert persisted == payload
+    assert loaded["schema_version"] == 1
+    canonical = json.dumps(loaded, sort_keys=True, separators=(",", ":"))
     assert digest == hashlib.sha256(canonical.encode("utf-8")).hexdigest()
     logger_info.assert_any_call(
         "Removed out-of-scope inventory items reference=%s removed_count=%d",
@@ -1954,7 +2364,7 @@ def test_inventory_manifest_rejects_when_scope_filter_removes_every_item(fake_me
     with pytest.raises(ValueError, match="items must be a non-empty list"):
         mod._load_inventory_manifest(f"artifact:{manifest}")
 
-    assert json.loads(manifest.read_text())["items"] == []
+    assert json.loads(manifest.read_text())["items"] == payload["items"]
 
 
 @pytest.mark.parametrize(
@@ -2216,7 +2626,8 @@ def test_create_tasks_rejects_unknown_replacement_parent(fake_memory_client):
         }])
 
 
-def test_create_tasks_compiles_bounded_procedure_proposal(fake_memory_client):
+@pytest.mark.parametrize("description", [None, "", "bounded"])
+def test_create_tasks_compiles_bounded_procedure_proposal(fake_memory_client, description):
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
         objective="Assess http://target.test",
@@ -2226,22 +2637,22 @@ def test_create_tasks_compiles_bounded_procedure_proposal(fake_memory_client):
         targets=[mod.OperationTarget(target_id="target-1", value="http://target.test", type="network")],
     )
 
-    result = mod.create_tasks(
-        [
-            task_proposal(
-                "Generate bounded surface inventory",
-                "Run the bounded phase-one discovery procedure against the assigned target.",
-                "surface-inventory",
-                target_ids=["target-1"],
-            )
-        ]
+    proposal = task_proposal(
+        "Generate bounded surface inventory",
+        "Run the bounded phase-one discovery procedure against the assigned target.",
+        "surface-inventory",
+        target_ids=["target-1"],
     )
+    expected_limits = dict(proposal["limits"])
+    proposal["limits"]["description"] = description
+    result = mod.create_tasks([proposal])
 
     assert json.loads(result) == {"complete": True, "created_count": 1, "duplicate_count": 0}
     task = store.tasks[0]
     assert task.acceptance.basis.source_refs == ("target:target-1", "plan:phase-1")
     assert task.acceptance.basis.procedure.stop_condition == "first_limit_reached"
     assert task.acceptance.basis.procedure.gap_policy == "record_unassessed"
+    assert task.acceptance.basis.procedure.limits == expected_limits
     assert task.target_scope == "subset"
     assert task.phase == 1
     assert task.status == "pending"
@@ -2787,7 +3198,7 @@ def test_inventory_manifest_persists_normalized_charset_url(fake_memory_client):
     loaded, _digest = mod._load_inventory_manifest(f"artifact:{manifest}")
 
     assert loaded["items"][0]["value"] == "http://target.test/login"
-    assert json.loads(manifest.read_text())["items"][0]["value"] == "http://target.test/login"
+    assert json.loads(manifest.read_text()) == payload
 
 
 def test_inventory_manifest_deduplicates_normalized_endpoints(fake_memory_client):
@@ -2814,7 +3225,7 @@ def test_inventory_manifest_deduplicates_normalized_endpoints(fake_memory_client
 
     assert [item["id"] for item in loaded["items"] if item["kind"] == "endpoint"] == ["endpoint-1"]
     persisted = json.loads(manifest.read_text())
-    assert len(persisted["items"]) == 1
+    assert persisted == payload
 
 
 @pytest.mark.parametrize(
@@ -3253,7 +3664,8 @@ def test_bound_create_tasks_tool_fans_out_distinct_snapshot_workstreams_atomical
     assert {task.acceptance.basis.item_ids for task in store.tasks} == {("endpoint-0",), ("endpoint-1",)}
 
 
-def test_bound_create_tasks_tool_resolves_controller_ownership_per_snapshot_group(fake_memory_client):
+@pytest.mark.parametrize("required_methods", [(), ("request",)])
+def test_bound_create_tasks_tool_resolves_controller_ownership_per_snapshot_group(fake_memory_client, required_methods):
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
         objective="Assess inventory",
@@ -3311,6 +3723,7 @@ def test_bound_create_tasks_tool_resolves_controller_ownership_per_snapshot_grou
             min_mapping_tasks=1,
             mapping_workstreams=frozenset({"unauthenticated_baseline"}),
             controller_mapping_workstreams=frozenset({"unauthenticated_baseline"}),
+            required_methods_by_workstream={"unauthenticated_baseline": required_methods},
         ),
         execution_owner_resolver=resolve_owner,
     )
@@ -3323,6 +3736,13 @@ def test_bound_create_tasks_tool_resolves_controller_ownership_per_snapshot_grou
         for task in store.tasks
     }
     assert owners_by_item_id == {"endpoint-0": "controller", "technology-bootstrap": "executor"}
+    for task in store.tasks:
+        requirements = task.acceptance.criteria[0].execution_requirements
+        assert bool(requirements) is bool(required_methods)
+        if required_methods:
+            assert requirements[0].capabilities == required_methods
+            assert requirements[0].item_ids == task.acceptance.basis.item_ids
+            assert requirements[0].subject_ref == "target:target-1"
     assert {task.recovery_context["phase_task_contract"]["workstream"] for task in store.tasks} == {
         "unauthenticated_baseline"
     }
@@ -4700,7 +5120,8 @@ def test_artifact_acceptance_allows_done_producer_with_replanned_duplicate(fake_
     assert store.tasks == []
 
 
-def test_artifact_acceptance_rejects_when_no_matching_producer_is_done(fake_memory_client):
+@pytest.mark.parametrize("status", ["pending", "active", "partial_failure", "replanned"])
+def test_artifact_reference_does_not_declare_task_dependency(fake_memory_client, status):
     _client, _store = fake_memory_client
     manifest = _write_inventory_manifest()
     artifact_ref = f"artifact:{manifest}"
@@ -4726,11 +5147,17 @@ def test_artifact_acceptance_rejects_when_no_matching_producer_is_done(fake_memo
         acceptance=make_acceptance("produce-partial"),
         evidence=[str(manifest)],
         phase=1,
-        status="partial_failure",
+        status=status,
     )
 
-    with pytest.raises(ValueError, match="Acceptance basis producer task is not done"):
-        mod._freeze_and_validate_acceptance(acceptance, [producer])
+    before = manifest.read_bytes()
+    assert mod._freeze_and_validate_acceptance(acceptance, [producer]).basis.source_refs == (artifact_ref,)
+    explicit = mod.AcceptanceContract(mode=acceptance.mode, basis=mod.AcceptanceBasis(
+        kind="snapshot", description="Explicit dependency", source_refs=["task:partial-producer"],
+    ), criteria=acceptance.criteria)
+    with pytest.raises(ValueError, match="task is missing or not done"):
+        mod._freeze_and_validate_acceptance(explicit, [producer])
+    assert manifest.read_bytes() == before
 
 
 def test_bound_acceptance_validates_coverage_ledger_and_manifest_hash(fake_memory_client):
@@ -5076,7 +5503,7 @@ def test_inventory_requirement_ignores_non_manifest_when_valid_manifest_is_also_
     )
 
     assert json.loads(result)["complete"] is True
-    assert [item["id"] for item in json.loads(manifest.read_text())["items"]] == ["endpoint-1"]
+    assert [item["id"] for item in json.loads(manifest.read_text())["items"]] == ["endpoint-1", "external-link"]
 
 
 def test_inventory_requirement_ignores_generic_artifact_without_manifest_candidate(fake_memory_client):
@@ -5642,7 +6069,12 @@ def test_inventory_reconciliation_adds_in_scope_html_routes(fake_memory_client):
         '<html><a href="/new-route/?id=1">New</a><a href="https://outside.test/nope">Outside</a></html>'
     )
 
+    original = manifest.read_bytes()
     reconciled, _digest = mod._load_inventory_manifest(f"artifact:{manifest}", reconcile=True)
+    assert manifest.read_bytes() == original
+    publication = mod._publish_inventory_snapshot(f"artifact:{manifest}", reconciled)
+    assert publication != mod.canonical_artifact_reference(f"artifact:{manifest}")
+    assert manifest.read_bytes() == original
 
     added = [item for item in reconciled["items"] if item["id"].startswith("auto-endpoint-")]
     assert [item["value"] for item in added] == ["http://target.test/new-route/?id=1"]
@@ -5826,7 +6258,7 @@ def test_create_tasks_identifies_controller_generated_coverage_criterion_error(f
     monkeypatch.setattr(
         mod,
         "_phase_specific_coverage_criterion",
-        lambda *_args: (_ for _ in ()).throw(ValueError("controller criterion rejected")),
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(ValueError("controller criterion rejected")),
     )
     proposal = {
         "title": "Assess inventory",
@@ -6358,7 +6790,7 @@ def test_memory_client_propagates_damaged_plan_instead_of_returning_none(monkeyp
 
 
 @pytest.mark.parametrize("damaged", [False, True])
-def test_sqlite_recovery_validates_candidate_before_installing(tmp_path, monkeypatch, damaged):
+def test_sqlite_recovery_validates_candidate_before_installing(tmp_path, damaged):
     from modules.storage.workflow_json import StoredWorkflowDataError
 
     database = tmp_path / "source.db"
@@ -6366,22 +6798,17 @@ def test_sqlite_recovery_validates_candidate_before_installing(tmp_path, monkeyp
     plan = mod.OperationPlan(objective="Check scope", current_phase=1, total_phases=1,
                              phases=[mod.PlanPhase(id=1, title="Inspect", status="active")])
     store.store_plan("operation", plan)
-    with sqlite3.connect(database) as connection:
-        if damaged:
+    if damaged:
+        # Close (checkpoint) so the damaged row lives in the main file, not only
+        # in a WAL that the fake sidecar below would overwrite.
+        from contextlib import closing
+
+        with closing(sqlite3.connect(database)) as connection:
             connection.execute("UPDATE plans SET plan_data='secret-value{'")
             connection.commit()
-        sql = "\n".join(connection.iterdump())
     original_bytes = database.read_bytes()
     sidecar = Path(f"{database}-wal")
     sidecar.write_bytes(b"preserved source sidecar")
-    original_run = mod.subprocess.run
-
-    def recover_command(args, **kwargs):
-        if args[-1] == ".recover":
-            return SimpleNamespace(returncode=0, stdout=sql)
-        return original_run(args, **kwargs)
-
-    monkeypatch.setattr(mod.subprocess, "run", recover_command)
     if damaged:
         with pytest.raises(StoredWorkflowDataError, match="field=plan_data"):
             store._recover_database()
@@ -6392,6 +6819,7 @@ def test_sqlite_recovery_validates_candidate_before_installing(tmp_path, monkeyp
         assert not sidecar.exists()
         assert store.get_plan("operation").objective == "Check scope"
     assert not list(tmp_path.glob("source.recovered-*.db"))
+    assert not list(tmp_path.glob("source.dump-*"))
 
 
 @pytest.mark.parametrize("target_type,target", [("network", "https://target.test"),
@@ -6988,3 +7416,487 @@ def test_outage_clears_objective_results_for_continuation(tmp_path, resolution):
     resumed.store_objective_validation("OP", "affected", {"outcome": "rejected"})
     resumed.resolve_objective_candidate("OP", "affected", "objective_rejected")
     assert resumed.get_objective_candidate("OP", "affected")["resolution"] == "objective_rejected"
+
+
+@pytest.mark.parametrize("reject", [False, True])
+def test_publication_validator_runs_before_acceptance_write(fake_memory_client, reject):
+    _client, store = fake_memory_client
+    manifest = _write_inventory_manifest()
+    task = mod.Task("publication-check", "Assess", "Assess", make_acceptance("publication-check"), 1, "active")
+    store.store_task("op1", task)
+    calls = []
+
+    def validate(current, references):
+        calls.append(current.task_uid)
+        assert references
+        if reject:
+            raise ValueError("Missing attributes.usage_evidence")
+
+    tool = mod.build_record_task_acceptance_tool(task.task_uid, publication_validator=validate)
+    if reject:
+        with pytest.raises(ValueError, match="usage_evidence"):
+            tool(status="satisfied", disposition="observation", summary="Result",
+                 evidence_refs=[f"artifact:{manifest}"])
+        assert store.get_acceptance_results("op1", task.task_uid) == []
+    else:
+        assert json.loads(tool(status="satisfied", disposition="observation", summary="Result",
+                               evidence_refs=[f"artifact:{manifest}"]))["complete"] is True
+    assert calls == [task.task_uid]
+
+
+def test_inventory_snapshot_publication_preserves_source_and_reuses_digest(fake_memory_client):
+    _client, _store = fake_memory_client
+    source = _write_inventory_manifest()
+    original = source.read_bytes()
+    manifest, digest = mod._load_inventory_manifest(f"artifact:{source}")
+    manifest["unassessed_gaps"].append("Retained unresolved subject")
+    reference = mod._publish_inventory_snapshot(f"artifact:{source}", manifest)
+    assert reference != mod.canonical_artifact_reference(f"artifact:{source}")
+    assert source.read_bytes() == original
+    loaded, updated_digest = mod._load_inventory_manifest(reference)
+    assert loaded == manifest
+    assert updated_digest != digest
+    assert mod._publish_inventory_snapshot(f"artifact:{source}", manifest) == reference
+    destination = Path(mod._artifact_path_from_ref(reference))
+    destination.write_text("{}")
+    with pytest.raises(ValueError, match="collision"):
+        mod._publish_inventory_snapshot(f"artifact:{source}", manifest)
+    assert source.read_bytes() == original
+
+
+@pytest.mark.parametrize("persist", [True, False])
+def test_inventory_legacy_normalization_never_writes_source(fake_memory_client, persist):
+    _client, _store = fake_memory_client
+    source = _write_inventory_manifest()
+    payload = json.loads(source.read_text())
+    payload.pop("schema_version")
+    source.write_text(json.dumps(payload))
+    original = source.read_bytes()
+    first, digest = mod._load_inventory_manifest(f"artifact:{source}", persist_normalization=persist)
+    assert first["schema_version"] == 1
+    assert mod._load_inventory_manifest(f"artifact:{source}")[1] == digest
+    assert source.read_bytes() == original
+    reference = mod._publish_inventory_snapshot(f"artifact:{source}", first)
+    assert mod._load_inventory_manifest(reference)[1] == digest
+    assert source.read_bytes() == original
+
+
+@pytest.mark.parametrize("indexes", [[0, 2], [], [True], [3], [0, 0], None])
+def test_task_repair_shared_scope(indexes):
+    proposals = [
+        mod.TaskProposal.model_validate(task_proposal(str(index), "Bounded work", "inspect"))
+        for index in range(3)
+    ]
+    guard = mod.TaskProposalRepairGuard()
+    guard.capture(proposals)
+    error = ValueError("shared constraint")
+    error.diagnostic = {"affected_proposal_indexes": indexes}
+    guard.mark_rejected(error)
+    corrected = [proposal.model_copy(update={"title": "Corrected"}) for proposal in proposals]
+    restored = guard.restore(corrected)
+    if indexes == [0, 2]:
+        assert [proposal.title for proposal in restored] == ["Corrected", "1", "Corrected"]
+    else:
+        assert restored == corrected
+
+
+def test_shared_snapshot_rejection_reports_all_affected_before_persistence(fake_memory_client, monkeypatch):
+    _client, store = fake_memory_client
+    store.plan = mod.OperationPlan(
+        objective="Assess", current_phase=1, total_phases=1,
+        phases=[mod.PlanPhase(id=1, title="Coverage", status="active")],
+    )
+    monkeypatch.setattr(mod, "_resolve_proposal_snapshot_refs", lambda proposal, existing: proposal)
+    proposals = [
+        mod.TaskProposal.model_validate({
+            "title": f"Coverage {index}", "objective": "Inspect frozen subjects",
+            "snapshot_refs": ["artifact:artifacts/old.json"], "methods": [],
+            "criteria": [{"description": "Record bounded evidence"}],
+            "workstream": f"coverage_{index}",
+        })
+        for index in range(3)
+    ]
+    guard = mod.TaskProposalRepairGuard()
+    guard.capture(proposals)
+    before = list(store.get_tasks(mod._operation_id()))
+    submit = mod.build_create_tasks_submitter(
+        expected_snapshot_ref="artifact:artifacts/new.json", repair_guard=guard,
+    )
+    with pytest.raises(mod.TaskProposalValidationError) as caught:
+        submit(proposals)
+    assert caught.value.diagnostic["affected_proposal_indexes"] == [0, 1, 2]
+    assert store.get_tasks(mod._operation_id()) == before
+    guard.mark_rejected(caught.value)
+    corrected = [
+        proposal.model_copy(update={"snapshot_refs": ["artifact:artifacts/new.json"]})
+        for proposal in proposals
+    ]
+    assert guard.restore(corrected) == corrected
+
+
+@pytest.mark.parametrize("subject", ["https://target.test/item", "tcp://target.test:9000", "/workspace/source.py"])
+def test_snapshot_dependency_survives_sqlite_consumer_reset(fake_memory_client, tmp_path, monkeypatch, subject):
+    _client, _fake = fake_memory_client
+    store = mod.SQLiteApplicationStore(str(tmp_path / "dependency.db"), "target")
+    plan = mod.OperationPlan(objective="Assess", current_phase=3, total_phases=3,
+        phases=[mod.PlanPhase(id=1, title="Map", status="done"),
+                mod.PlanPhase(id=2, title="Prepare", status="done"),
+                mod.PlanPhase(id=3, title="Assess", status="active")])
+    store.store_plan("op1", plan)
+    manifest = _write_inventory_manifest()
+    payload = json.loads(manifest.read_text())
+    payload["items"][0]["value"] = subject
+    payload["items"][0]["kind"] = "endpoint" if subject.startswith("https:") else "service"
+    manifest.write_text(json.dumps(payload))
+    original = manifest.read_bytes()
+    acceptance = mod.AcceptanceContract(mode="coverage", basis=mod.AcceptanceBasis(
+        kind="snapshot", description="Inventory", source_refs=[f"artifact:{manifest}"],
+    ), criteria=[mod.AcceptanceCriterion(id="assess", description="Assess inventory",
+        evidence_requirements=[mod.EvidenceRequirement(kind="artifact")])])
+    frozen = mod._freeze_and_validate_acceptance(acceptance, [])
+    consumer = mod.Task(task_uid="consumer", title="Assess", objective="Assess",
+        phase=3, status="done", acceptance=frozen, evidence=list(frozen.basis.source_refs))
+    store.store_task("op1", consumer)
+    store.reset_phases_for_replan("op1", [3])
+    archived = store.get_tasks("op1")
+    assert archived[0].status == "replanned"
+    replacement = mod._freeze_and_validate_acceptance(frozen, archived)
+    assert replacement.basis.snapshot_hash == frozen.basis.snapshot_hash
+    assert replacement.basis.source_refs == frozen.basis.source_refs
+    assert manifest.read_bytes() == original
+    assert store.get_tasks("op1")[0].acceptance == frozen
+    monkeypatch.setattr(mod, "_get_database_store", lambda: store)
+    monkeypatch.setattr(mod, "_get_active_plan", lambda: store.get_plan("op1"))
+    mod.create_tasks([{
+        "title": "Replacement assessment", "objective": "Assess frozen inventory",
+        "basis_description": "Existing immutable snapshot", "methods": [], "limits": {},
+        "snapshot_refs": list(frozen.basis.source_refs),
+        "criteria": [{"description": "Assess assigned subjects"}],
+    }])
+    pending = [task for task in store.get_tasks("op1") if task.status == "pending"]
+    assert pending
+    assert all(task.phase == 3 for task in pending)
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_resolution_acceptance_replay_rejects_changed_publication(fake_memory_client, changed):
+    _client, store = fake_memory_client
+    manifest = _write_inventory_manifest()
+    task = mod.Task("publication-replay", "Map", "Map", make_acceptance("inventory"), 1, "active",
+                    recovery_context={"inventory_resolution": True})
+    store.store_task("op1", task)
+    tool = mod.build_record_task_acceptance_tool(task.task_uid)
+    schema = get_tool_spec(tool)["inputSchema"]["json"]
+    assert schema["properties"]["publication_ref"]["type"] == "string"
+    assert "publication_ref" not in schema["required"]
+    validated = tool._metadata.validate_input({"status": "satisfied", "disposition": "observation",
+        "summary": "Mapped", "evidence_refs": [f"artifact:{manifest}"],
+        "publication_ref": f"artifact:{manifest}"})
+    assert validated["publication_ref"] == f"artifact:{manifest}"
+    arguments = dict(status="satisfied", disposition="observation", summary="Mapped",
+                     evidence_refs=[f"artifact:{manifest}"], publication_ref=f"artifact:{manifest}")
+    other = manifest.with_name("other.json")
+    other.write_text(manifest.read_text())
+    with pytest.raises(ValueError, match="included in evidence_refs"):
+        tool(**{**arguments, "evidence_refs": [f"artifact:{other}"]})
+    store.store_task("op1", replace(task, recovery_context={}))
+    generic_tool = mod.build_record_task_acceptance_tool(task.task_uid)
+    generic_schema = get_tool_spec(generic_tool)["inputSchema"]["json"]
+    assert "publication_ref" not in generic_schema["properties"]
+    with pytest.raises(ValueError, match="only for inventory resolution"):
+        tool(**arguments)
+    store.store_task("op1", task)
+    assert json.loads(tool(**arguments))["complete"]
+    if changed:
+        from pathlib import Path
+
+        path = Path(manifest)
+        path.write_text(path.read_text().replace('"items":', '"revision": 2, "items":'))
+        with pytest.raises(mod.PublicationValidationError, match="publication conflict"):
+            tool(**arguments)
+    else:
+        assert json.loads(tool(**arguments))["replayed"]
+
+
+def test_mapping_execution_gap_runtime_submission(fake_memory_client):
+    _client, store = fake_memory_client
+    artifact = _write_inventory_manifest()
+    task = mod.Task(
+        task_uid="mapping-gap", title="Map assigned request", objective="Map",
+        acceptance=mod.AcceptanceContract(
+            mode="coverage",
+            basis=mod.AcceptanceBasis(kind="snapshot", description="frozen", source_refs=["target:target-1"], item_ids=["item"]),
+            criteria=[mod.AcceptanceCriterion(
+                id="criterion", description="Map",
+                evidence_requirements=[mod.EvidenceRequirement(kind="artifact", min_count=1)], execution_requirements=[mod.ExecutionRequirement(
+                    id="execute", description="Execute", subject_ref="target:target-1", item_ids=["item"],
+                )],
+            )],
+        ), phase=3, status="active",
+        recovery_context={"phase_task_contract": {"task_role": "mapping"}},
+    )
+    store.store_task("op1", task)
+    tool = mod.build_record_task_acceptance_tool(task.task_uid)
+    gap = dict(requirement_id="execute", item_id="item", identity="anonymous", reason="unsafe_to_execute",
+               explanation="Cannot bound execution", evidence_ref=f"artifact:{artifact}")
+    arguments = dict(status="inaccessible", disposition="observation", summary="Withheld",
+                     evidence_refs=[f"artifact:{artifact}"], execution_gaps=[gap])
+    assert tool._metadata.validate_input(arguments)["execution_gaps"] == [gap]
+    with pytest.raises(ValueError, match="disposition observation"):
+        tool(**{**arguments, "disposition": "no_vulnerability"})
+    with pytest.raises(ValueError, match="Artifact does not exist"):
+        tool(**{**arguments, "execution_gaps": [{**gap, "evidence_ref": "artifact:artifacts/other.json"}]})
+    result = json.loads(tool(**arguments))
+    assert result["complete"] is False
+    assert result["status"] == "partial_failure"
+    current = next(item for item in store.get_tasks("op1") if item.task_uid == task.task_uid)
+    assert current.recovery_context["execution_gaps"][0]["reason"] == "unsafe_to_execute"
+    assert current.recovery_context["execution_gaps"][0]["evidence_ref"] in current.evidence
+    assert "task_evidence" in current.recovery_context["execution_gaps"][0]["evidence_ref"]
+    assert not current.recovery_context.get("execution_evidence_receipts")
+    assert json.loads(tool(**arguments))["complete"] is False
+    current = next(item for item in store.get_tasks("op1") if item.task_uid == task.task_uid)
+    assert len(current.recovery_context["execution_gaps"]) == 1
+    assert store.get_acceptance_results("op1", task.task_uid) == []
+
+
+def test_mapping_execution_gap_freezes_identities_across_auth_narrowing(fake_memory_client):
+    _client, store = fake_memory_client
+    artifact = _write_inventory_manifest()
+    task = mod.Task(
+        task_uid="mapping-gap-frozen", title="Map assigned request", objective="Map",
+        acceptance=mod.AcceptanceContract(
+            mode="coverage",
+            basis=mod.AcceptanceBasis(kind="snapshot", description="frozen", source_refs=["target:target-1"], item_ids=["item"]),
+            criteria=[mod.AcceptanceCriterion(
+                id="criterion", description="Map",
+                evidence_requirements=[mod.EvidenceRequirement(kind="artifact", min_count=1)], execution_requirements=[mod.ExecutionRequirement(
+                    id="execute", description="Execute", subject_ref="target:target-1", item_ids=["item"],
+                )],
+            )],
+        ), phase=3, status="active", auth_context={"credential_ids": ["user"]},
+        recovery_context={"phase_task_contract": {"task_role": "mapping"}},
+    )
+    store.store_task("op1", task)
+    tool = mod.build_record_task_acceptance_tool(task.task_uid)
+    gap = dict(requirement_id="execute", item_id="item", identity="user", reason="identity_unavailable",
+               explanation="Cannot bound execution", evidence_ref=f"artifact:{artifact}")
+    arguments = dict(status="inaccessible", disposition="observation", summary="Withheld",
+                     evidence_refs=[f"artifact:{artifact}"], execution_gaps=[gap])
+    assert json.loads(tool(**arguments))["status"] == "partial_failure"
+    current = next(item for item in store.get_tasks("op1") if item.task_uid == task.task_uid)
+    assert current.recovery_context["frozen_execution_gap_identities"] == ["user"]
+    # Assignment narrows before a second submission under the new credential.
+    store.store_task("op1", replace(current, auth_context={"credential_ids": ["other"]}))
+    with pytest.raises(ValueError, match="identity is not assigned"):
+        tool(**{**arguments, "execution_gaps": [{**gap, "identity": "user"}]})
+    second = {**gap, "identity": "other", "explanation": "Second credential also unavailable"}
+    result = json.loads(tool(**{**arguments, "execution_gaps": [second]}))
+    assert result["status"] == "partial_failure"
+    current = next(item for item in store.get_tasks("op1") if item.task_uid == task.task_uid)
+    assert {stored["identity"] for stored in current.recovery_context["execution_gaps"]} == {"other", "user"}
+    assert current.recovery_context["frozen_execution_gap_identities"] == ["other", "user"]
+
+
+def test_mapping_execution_gap_legacy_without_frozen_snapshot_rejects_stale_gap_on_resubmission(fake_memory_client):
+    _client, store = fake_memory_client
+    artifact = _write_inventory_manifest()
+    gap = dict(requirement_id="execute", item_id="item", identity="user", reason="identity_unavailable",
+               explanation="Cannot bound execution", evidence_ref=f"artifact:{artifact}")
+    task = mod.Task(
+        task_uid="mapping-gap-legacy", title="Map assigned request", objective="Map",
+        acceptance=mod.AcceptanceContract(
+            mode="coverage",
+            basis=mod.AcceptanceBasis(kind="snapshot", description="frozen", source_refs=["target:target-1"], item_ids=["item"]),
+            criteria=[mod.AcceptanceCriterion(
+                id="criterion", description="Map",
+                evidence_requirements=[mod.EvidenceRequirement(kind="artifact", min_count=1)], execution_requirements=[mod.ExecutionRequirement(
+                    id="execute", description="Execute", subject_ref="target:target-1", item_ids=["item"],
+                )],
+            )],
+        ), phase=3, status="active", auth_context={"credential_ids": ["user"]},
+        recovery_context={"phase_task_contract": {"task_role": "mapping"}, "execution_gaps": [gap]},
+    )
+    store.store_task("op1", task)
+    # Legacy persisted gap: recorded before freezing, so no snapshot is stored.
+    assert "frozen_execution_gap_identities" not in store.get_tasks("op1")[0].recovery_context
+    # Assignment narrows before a second submission under the new credential.
+    store.store_task("op1", replace(store.get_tasks("op1")[0], auth_context={"credential_ids": ["other"]}))
+    tool = mod.build_record_task_acceptance_tool(task.task_uid)
+    second = {**gap, "identity": "other", "explanation": "Second credential also unavailable"}
+    arguments = dict(status="inaccessible", disposition="observation", summary="Withheld",
+                     evidence_refs=[f"artifact:{artifact}"], execution_gaps=[second])
+    # Without a frozen snapshot, previous gaps fall back to the current
+    # assignment, so the stale "user" gap is rejected on resubmission.
+    with pytest.raises(ValueError, match="identity is not assigned"):
+        tool(**arguments)
+    current = next(item for item in store.get_tasks("op1") if item.task_uid == task.task_uid)
+    assert current.recovery_context["execution_gaps"] == [gap]
+    assert "frozen_execution_gap_identities" not in current.recovery_context
+
+
+def test_mapping_execution_gap_schema_enforces_reason_enum_and_required_fields(fake_memory_client):
+    _client, store = fake_memory_client
+    artifact = _write_inventory_manifest()
+    task = mod.Task(
+        task_uid="mapping-gap-schema", title="Map", objective="Map",
+        acceptance=mod.AcceptanceContract(
+            mode="coverage",
+            basis=mod.AcceptanceBasis(kind="snapshot", description="frozen", source_refs=["target:target-1"], item_ids=["item"]),
+            criteria=[mod.AcceptanceCriterion(
+                id="criterion", description="Map",
+                evidence_requirements=[mod.EvidenceRequirement(kind="artifact", min_count=1)], execution_requirements=[mod.ExecutionRequirement(
+                    id="execute", description="Execute", subject_ref="target:target-1", item_ids=["item"],
+                )],
+            )],
+        ), phase=3, status="active",
+        recovery_context={"phase_task_contract": {"task_role": "mapping"}},
+    )
+    store.store_task("op1", task)
+    tool = mod.build_record_task_acceptance_tool(task.task_uid)
+    schema = get_tool_spec(tool)["inputSchema"]["json"]["properties"]["execution_gaps"]
+    assert schema["items"]["required"] == ["requirement_id", "item_id", "identity", "reason", "explanation", "evidence_ref"]
+    assert schema["items"]["additionalProperties"] is False
+    assert schema["items"]["properties"]["reason"]["enum"] == [
+        "unsafe_to_execute", "identity_unavailable", "limit_exhausted"]
+    gap = dict(requirement_id="execute", item_id="item", identity="anonymous", reason="unsafe_to_execute",
+               explanation="Cannot bound execution", evidence_ref=f"artifact:{artifact}")
+    arguments = dict(status="inaccessible", disposition="observation", summary="Withheld",
+                     evidence_refs=[f"artifact:{artifact}"], execution_gaps=[gap])
+    assert tool._metadata.validate_input(arguments)["execution_gaps"] == [gap]
+    # Nested gap shape is enforced by validate_execution_gaps at the tool
+    # boundary, not by the Strands metadata validator.
+    with pytest.raises(ValueError, match="Unknown execution gap reason"):
+        tool(**{**arguments, "execution_gaps": [{**gap, "reason": "other"}]})
+    with pytest.raises(ValueError, match="missing: item_id"):
+        tool(**{**arguments, "execution_gaps": [
+            {key: value for key, value in gap.items() if key != "item_id"}]})
+    with pytest.raises(ValueError, match="frozen requirement and item"):
+        tool(**{**arguments, "execution_gaps": [{**gap, "item_id": "invented"}]})
+
+
+@pytest.mark.parametrize("target", ["https://target.test", "tcp://target.test:9000", "/workspace/source"])
+def test_inventory_role_declarations_preserve_evidence_without_credentials(fake_memory_client, target):
+    _client, store = fake_memory_client
+    store.plan = mod.OperationPlan(
+        objective="Map roles", current_phase=1, total_phases=1,
+        phases=[mod.PlanPhase(id=1, title="Mapping", status="active")],
+        targets=[mod.OperationTarget("target-1", target, "filesystem" if target.startswith("/") else "network")],
+    )
+    manifest = _write_inventory_manifest()
+    evidence = manifest.parent / "role-contract.txt"
+    evidence.write_text("Application contract declares a reviewer role")
+    payload = json.loads(manifest.read_text())
+    payload["items"] = [{"id": "service", "target_id": "target-1", "kind": "service", "value": target,
+                         "attributes": {"role_declarations": [
+                             {"role": " reviewer ", "evidence_refs": [f"artifact:{evidence}"]},
+                             {"role": "reviewer", "evidence_refs": [f"artifact:{evidence}"]},
+                         ]}}]
+    manifest.write_text(json.dumps(payload))
+    before = manifest.read_bytes()
+    loaded, _digest = mod._load_inventory_manifest(f"artifact:{manifest}")
+    assert loaded["items"][0]["attributes"]["role_declarations"] == [
+        {"role": "reviewer", "evidence_refs": ["artifact:role-contract.txt"]},
+    ]
+    assert manifest.read_bytes() == before
+
+
+@pytest.mark.parametrize("declarations", [None, {}, [{"role": "admin", "evidence_refs": []}],
+                                          [{"role": "admin", "evidence_refs": ["artifact:missing.json"]}],
+                                          [{"role": "admin", "evidence_refs": ["artifact:../foreign.json"]}]])
+def test_inventory_role_declarations_reject_invalid_provenance(fake_memory_client, declarations):
+    manifest = _write_inventory_manifest()
+    payload = json.loads(manifest.read_text())
+    payload["items"][0]["attributes"]["role_declarations"] = declarations
+    manifest.write_text(json.dumps(payload))
+    with pytest.raises(ValueError, match="attributes.role_declarations"):
+        mod._load_inventory_manifest(f"artifact:{manifest}")
+
+
+@pytest.mark.parametrize("module", ["web", "web_recon"])
+@pytest.mark.parametrize("proof", [False, True])
+@pytest.mark.parametrize("publication", [False, True, "missing", "invalid"])
+def test_authenticated_discovery_producer_acceptance_contract(fake_memory_client, module, proof, publication):
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from modules.operation_plugins.web.authenticated_inventory import supplemental_mapping_tasks
+
+    _client, store = fake_memory_client
+    task = supplemental_mapping_tasks(
+        SimpleNamespace(phase=3, target_ids=["target-1"], recovery_context={}),
+        ({"credential_id": "A", "target": "https://target.test", "role": "user"},),
+        ("A",), [], module,
+        targets=(SimpleNamespace(target_id="target-1", value="https://target.test"),),
+    )[0]
+    task = replace(task, status="active")
+    store.store_task("op1", task)
+    loaded = next(t for t in store.get_tasks("op1") if t.task_uid == task.task_uid)
+    manifest = _write_inventory_manifest()
+    if publication == "missing":
+        manifest.unlink()
+    elif publication == "invalid":
+        manifest.write_text("{}")
+    tool = mod.build_record_task_acceptance_tool(
+        loaded.task_uid, loaded,
+        execution_evidence_resolver=lambda *_: (
+            {"authenticated-crawl-execution": [f"artifact:{manifest}"]} if proof else {}
+        ),
+    )
+    arguments = dict(status="satisfied", disposition="observation", summary="Mapped role surface",
+                     evidence_refs=[f"artifact:{manifest}"] if publication else [])
+    if proof and publication is True:
+        assert json.loads(tool(**arguments))["complete"] is True
+    else:
+        with pytest.raises(ValueError):
+            tool(**arguments)
+
+
+def test_reset_interrupted_tasks_is_operation_scoped_and_preserves_context(tmp_path):
+    store = mod.SQLiteApplicationStore(str(tmp_path / "state.db"), "target")
+    for operation in ("resume", "other"):
+        for uid, status in (("crawl", "active"), ("hypothesis", "active"), ("done", "done")):
+            store.store_task(operation, mod.Task(
+                task_uid=uid, title=uid, objective=uid, acceptance=make_acceptance(uid),
+                phase=1 if uid == "crawl" else 2, status=status, evidence=["artifact:evidence"],
+                recovery_context={"attempt": 2},
+            ))
+    before = {task.task_uid: task for task in store.get_tasks("resume")}
+    reset = store.reset_interrupted_tasks("resume")
+    assert {item["task_uid"] for item in reset} == {"crawl", "hypothesis"}
+    for task in store.get_tasks("resume"):
+        assert task.status == ("done" if task.task_uid == "done" else "pending")
+        assert task.evidence == before[task.task_uid].evidence
+        assert task.acceptance == before[task.task_uid].acceptance
+        assert task.recovery_context == before[task.task_uid].recovery_context
+    assert sum(task.status == "active" for task in store.get_tasks("other")) == 2
+    assert store.reset_interrupted_tasks("resume") == []
+
+
+def test_reset_interrupted_tasks_rejects_unwritable_operation(tmp_path, monkeypatch):
+    store = mod.SQLiteApplicationStore(str(tmp_path / "state.db"), "target")
+    store.store_task("resume", mod.Task(
+        task_uid="crawl", title="crawl", objective="crawl", acceptance=make_acceptance("crawl"),
+        phase=1, status="active",
+    ))
+    def reject(_operation):
+        raise ValueError("read only")
+    monkeypatch.setattr(store, "_require_operation_writable", reject)
+    with pytest.raises(ValueError, match="read only"):
+        store.reset_interrupted_tasks("resume")
+    assert store.get_tasks("resume")[0].status == "active"
+
+
+@pytest.mark.parametrize("ceiling,valid", [(1, False), (2, True), (10, True)])
+def test_discovery_procedure_elapsed_ceiling_must_cover_base(ceiling, valid):
+    from modules.tools.memory import DiscoveryProcedure
+
+    values = dict(
+        methods=("browser",), limits={"max_duration_minutes": 2, "max_elapsed_duration_minutes": ceiling},
+        stop_condition="first_limit_reached", gap_policy="record_unassessed", output_kind="inventory_manifest",
+    )
+    if valid:
+        assert DiscoveryProcedure(**values).limits["max_elapsed_duration_minutes"] == ceiling
+    else:
+        with pytest.raises(ValueError, match="at least the base"):
+            DiscoveryProcedure(**values)

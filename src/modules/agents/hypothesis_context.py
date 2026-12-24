@@ -20,9 +20,9 @@ conditional; do not invent the security boundary. Compare the same protected ope
 appropriate authorized and unauthorized controls. Broad results, generic errors, reflection, and ordinary
 functionality alone cannot establish unauthorized access. Align authentication_requirement with test steps:
 account/role/tenant comparisons require corresponding identity contexts; roles=[] leaves named roles
-unrestricted and does not mean anonymous access. Explicit role restrictions use declared roles; unauthenticated
-bypass tests may use comparison=none. Missing execution credentials alone do not invalidate a grounded
-future proposal. Do not execute proposed tests during hypothesis generation or review.
+unrestricted and does not mean anonymous access. Explicit role restrictions name future identity
+prerequisites, even for unlisted roles; unauthenticated bypass tests may use comparison=none.
+Missing execution credentials alone do not invalidate a grounded future proposal. Do not execute proposed tests during hypothesis generation or review.
 """
 
 HYPOTHESIS_GROUNDING_GUIDANCE = """Summary records are not exhaustive implementation evidence. Empty input lists
@@ -55,10 +55,11 @@ operation provenance is unknown. Assigned-subject scope permits relevant linked 
 inspection without expanding testing scope. Names are investigation leads, not proof of functionality.
 The generation task's authentication requirement governs generation only, not proposed future tests.
 Declare each hypothesis's own authentication_requirement: no roles for unauthenticated tests, one
-declared role for single-session tests, or account/role/tenant comparisons when the proposed steps
+required role for single-session tests, or account/role/tenant comparisons when the proposed steps
 compare authenticated identities. Declare future identity needs even when sessions are not yet available.
 Consider unauthenticated versus each relevant role and same-role accounts where an access boundary
-supports them; named different-role restrictions require two distinct declared roles.
+supports them; named different-role restrictions require two distinct role names.
+Role catalogs are advisory for future proposals, not an allowlist.
 Without named restrictions, preserve the comparison and resolve qualifying identities during execution.
 One role is not a cross-role gap.
 Declared roles alone do not justify tests. Preserve ownership and trust-boundary observations and their
@@ -218,6 +219,9 @@ def _resolved_input_sources(
     """Resolve assigned provenance and one hop of explicit links from bounded JSON summaries."""
 
     references = {source: source for source in sorted(source_refs)}
+    for mapping in task.recovery_context.get("mapping_sources", []):
+        for reference in [mapping["artifact_ref"], *mapping.get("evidence_refs", [])]:
+            references.setdefault(reference, f"frozen mapping task {mapping['task_uid']}")
     if items is None:
         items = []
         for source in sorted(source_refs):

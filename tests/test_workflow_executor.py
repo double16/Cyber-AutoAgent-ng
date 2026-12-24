@@ -104,3 +104,18 @@ def test_cleanup_failure_is_logged_without_discarding_result():
                                    recovery_guidance=lambda _: "", logger=logger) as runner:
         assert runner("request").text == "done"
     logger.warning.assert_called_once()
+
+
+def test_invocation_recovery_exhaustion_survives_missing_hook():
+    agent = SimpleNamespace(cleanup=Mock())
+    runtime = SimpleNamespace(config=SimpleNamespace(target="fixture", objective="work"), operation_id="OP")
+    with workflow_executor_session(
+        runtime=runtime, role="task_executor", tools=[], system_prompt="system",
+        create_agent=lambda **_: agent,
+        invoke=lambda *_: (SimpleNamespace(reason="tool_recovery_exhausted", message="exhausted", details={}), ""),
+        recovery_guidance=lambda _: "", logger=Mock(),
+    ) as runner:
+        result = runner("work")
+        assert result.recovery_exhausted and result.recovery_required
+        assert result.reason == "tool_recovery_exhausted"
+    agent.cleanup.assert_called_once()

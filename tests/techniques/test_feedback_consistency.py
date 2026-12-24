@@ -81,3 +81,82 @@ def test_both_feedback_roles_receive_current_result_before_history(scripted_serv
     assert {role for role, _ in calls} == {"technique_evaluator", "technique_feedback_reviewer"}
     for _, assembled in calls:
         assert "current-digest" in assembled and kind in assembled
+
+
+@pytest.mark.parametrize("repair", [False, True])
+def test_feedback_roles_have_fresh_tools_without_refreshing_correction(scripted_service, monkeypatch, repair):
+    from modules.techniques.feedback import evaluate_feedback
+
+    service = scripted_service.service
+    original = service._json
+    created = []
+    received = []
+
+    def factory():
+        tools = [object()]
+        created.append(tools)
+        return tools
+
+    def inspect(role, prompt, schema, tools=None):
+        received.append(tools)
+        if repair and len(received) == 1:
+            raise ValueError("Correct the decision")
+        return original(role, prompt, schema, tools)
+
+    monkeypatch.setattr(service, "_json", inspect)
+    evaluate_feedback(service, {"revision_id": "frozen", "use_context":
+        '{"delivered_documents": ["Specific comparison guidance"]}'},
+        "A recorded control comparison after delivery", [], tools_factory=factory)
+    assert len(created) == (1 if repair else 2)
+    if repair:
+        assert received[1:] == [[], []]
+    else:
+        assert received[0] is not received[1]
+
+
+@pytest.mark.parametrize("subject", ["https://example.test/", "tcp://example.test:80", "/workspace/source.py"])
+def test_independent_feedback_can_search_and_read_same_evidence(scripted_service, monkeypatch, tmp_path, subject):
+    from modules.techniques.feedback import evaluate_feedback
+    from modules.tools import artifact
+
+    evidence = tmp_path / "evidence.txt"
+    evidence.write_text(f"{subject}\nneedle\nother\nneedle\n")
+    monkeypatch.setattr(artifact, "_operation_output_root", lambda: str(tmp_path))
+    monkeypatch.setattr("modules.tools.memory._operation_output_root", lambda: str(tmp_path))
+    service = scripted_service.service
+    original = service._json
+    roles = []
+
+    def factory():
+        return [artifact.create_bounded_artifact_reader(
+            max_reads=4, context_window_tokens=48000, allowed_artifact_refs=["artifact:evidence.txt"],
+            max_reads_per_artifact=2, max_lines_per_read=200, max_output_chars=8000,
+        ), artifact.create_bounded_artifact_searcher(
+            max_searches=4, allowed_artifact_refs=["artifact:evidence.txt"],
+            max_searches_per_artifact=2, max_output_chars=8000,
+        )]
+
+    def inspect(role, prompt, schema, tools=None):
+        import ast
+
+        reader, searcher = tools
+        first = ast.literal_eval(searcher(path="artifact:evidence.txt", search_pattern="needle", max_matches=1))
+        second = ast.literal_eval(searcher(path="artifact:evidence.txt", search_pattern="needle",
+                                         max_matches=1, match_offset=first["next_match_offset"]))
+        assert first["matches"][0]["line"] == 2
+        assert second["matches"][0]["line"] == 4
+        with pytest.raises(RuntimeError, match="LIMIT_REACHED"):
+            searcher(path="artifact:evidence.txt", search_pattern="other")
+        assert "needle" in reader(path="artifact:evidence.txt", start_line=1, max_lines=4)
+        with pytest.raises(RuntimeError, match="OVERLAP"):
+            reader(path="artifact:evidence.txt", start_line=1, max_lines=4)
+        with pytest.raises(RuntimeError, match="POLICY_VIOLATION"):
+            searcher(path="artifact:missing.txt", search_pattern="needle")
+        roles.append(role)
+        return original(role, prompt, schema, tools)
+
+    monkeypatch.setattr(service, "_json", inspect)
+    evaluate_feedback(service, {"revision_id": "frozen", "use_context":
+        '{"delivered_documents": ["Specific comparison guidance"]}'},
+        "A recorded control comparison after delivery", [], tools_factory=factory)
+    assert roles == ["technique_evaluator", "technique_feedback_reviewer"]

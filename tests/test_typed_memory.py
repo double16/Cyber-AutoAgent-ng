@@ -1,7 +1,8 @@
 import hashlib
 import json
 from pathlib import Path
-from types import SimpleNamespace
+from types import SimpleNamespace, UnionType
+from typing import Annotated, Union, get_args, get_origin
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -905,8 +906,19 @@ def test_store_finding_schema_requires_artifacts():
 
     assert "artifacts" in schema["required"]
     assert schema["properties"]["artifacts"] == {"type": "array", "items": {"type": "string"}, "minItems": 1}
-    assert str(store_finding._tool_func.__annotations__["artifacts"]) == "typing.Annotated[list[str], Len(min_length=1, max_length=None)]"
-    assert str(store_observation._tool_func.__annotations__["artifacts"]) == "typing.List[str] | None"
+    finding_annotation = store_finding._tool_func.__annotations__["artifacts"]
+    assert get_origin(finding_annotation) is Annotated
+    finding_type, constraint = get_args(finding_annotation)
+    assert get_origin(finding_type) is list
+    assert get_args(finding_type) == (str,)
+    assert constraint.min_length == 1
+    annotation = store_observation._tool_func.__annotations__["artifacts"]
+    assert get_origin(annotation) in {Union, UnionType}
+    variants = get_args(annotation)
+    assert type(None) in variants
+    list_type, = (variant for variant in variants if variant is not type(None))
+    assert get_origin(list_type) is list
+    assert get_args(list_type) == (str,)
     assertion_schema = schema["properties"]["evidence_assertions"]["items"]
     assert assertion_schema["properties"]["type"]["enum"] == [
         "literal_text",

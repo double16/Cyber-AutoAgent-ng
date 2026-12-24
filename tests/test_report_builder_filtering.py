@@ -9,13 +9,20 @@ Tests for report_builder operation_id filtering logic.
 import hashlib
 import os
 import re
+import sqlite3
 from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
 
 from modules.handlers.report_generator import build_report_sections
-from modules.tools.memory import OperationPlan, PlanPhase, Task, clear_memory_client
+from modules.tools.memory import (
+    AcceptanceResult,
+    OperationPlan,
+    PlanPhase,
+    Task,
+    clear_memory_client,
+)
 from tests.helpers.acceptance import make_acceptance
 
 
@@ -482,3 +489,239 @@ def test_report_reference_matching_and_omission_share_spaced_parser():
     omitted, count = _omit_cross_operation_artifact_references(text)
     assert count == 2
     assert omitted == "Proof [prior-operation artifact omitted], screenshot [prior-operation artifact omitted]."
+
+
+def _degraded_report_client(mock_client_cls, tasks):
+    client = mock_client_cls.return_value
+    client.list_memories.return_value = [{
+        "id": "observation", "memory": "[OBSERVATION] The service responds to HTTP",
+        "metadata": {"category": "observation", "operation_id": "OP_DEGRADED"},
+    }]
+    client.get_active_plan.return_value = None
+    client.list_tasks.return_value = tasks if isinstance(tasks, list) else [tasks]
+    return client
+
+
+@pytest.mark.parametrize(
+    "store_error",
+    [sqlite3.OperationalError("unable to open database file"), OSError("acceptance store unavailable")],
+)
+@patch("modules.tools.memory.QdrantMemoryClient")
+def test_report_degrades_and_marks_acceptance_unavailable_when_store_fails(mock_client_cls, monkeypatch, store_error):
+    from modules.handlers.report_generator import _validate_report_consistency
+
+    tasks = [
+        Task(
+            task_uid="task-1", title="Recon", phase=1, objective="Map endpoints",
+            acceptance=make_acceptance("t1"), status="done",
+        ),
+        Task(
+            task_uid="task-2", title="Validate", phase=1, objective="Validate endpoints",
+            acceptance=make_acceptance("t2"), status="done",
+        ),
+    ]
+    client = _degraded_report_client(mock_client_cls, tasks)
+    client.list_task_acceptance_results.side_effect = store_error
+    fallback_calls = []
+
+    def failing_fallback(operation_id, task_uid):
+        fallback_calls.append((operation_id, task_uid))
+        raise type(store_error)("unable to open database file")
+
+    monkeypatch.setattr(
+        "modules.handlers.report_generator.list_task_acceptance_results_read_only",
+        failing_fallback,
+    )
+
+    sections = build_report_sections("OP_DEGRADED", "example.com", "Check scope")
+
+    assert fallback_calls == [("OP_DEGRADED", "task-1"), ("OP_DEGRADED", "task-2")]
+    assert len(sections["acceptance_storage_errors"]) == 1  # identical errors are deduplicated
+    assert "error" not in sections
+    assert sections["observation_count"] == 1
+    assert sections["raw_evidence"][0]["id"] == "observation"
+    assert sections["acceptance_unavailable"] is True
+    assert sections["acceptance_enrichment"] == {
+        "available": False,
+        "source": "unavailable",
+        "error": sections["acceptance_storage_errors"][0],
+        "checkpointed_only": False,
+    }
+    assert type(store_error).__name__ in sections["acceptance_storage_errors"][0]
+    assert "Acceptance enrichment unavailable" in sections["execution_history"]
+    assert sections["execution_history_rows"]["tasks"][0]["acceptance"] == "unavailable"
+    assert sections["execution_history_rows"]["acceptance"][0]["status"] == "unavailable"
+    assert sections["operation_tasks"]["items"][0].rsplit(",", 1)[-1] == "unavailable"
+    completion = {"assessment_complete": True, "workflow_complete": True}
+    errors = _validate_report_consistency(sections, completion)
+    assert completion["assessment_complete"] is False
+    assert completion["workflow_complete"] is False
+    assert any("Acceptance enrichment unavailable" in error for error in errors)
+
+
+@patch("modules.tools.memory.QdrantMemoryClient")
+def test_report_uses_read_only_acceptance_fallback(mock_client_cls, monkeypatch):
+    task = Task(
+        task_uid="task-1", title="Recon", phase=1, objective="Map endpoints",
+        acceptance=make_acceptance("t1"), status="done",
+    )
+    client = _degraded_report_client(mock_client_cls, task)
+    client.list_task_acceptance_results.side_effect = sqlite3.OperationalError("unable to open database file")
+    fallback_calls = []
+
+    def read_only_fallback(operation_id, task_uid):
+        fallback_calls.append((operation_id, task_uid))
+        return [AcceptanceResult(
+            criterion_id="t1", status="satisfied", disposition="observation",
+            summary="Endpoints mapped", evidence_refs=("artifact:proof.txt",),
+        )], "read_only_fallback"
+
+    monkeypatch.setattr(
+        "modules.handlers.report_generator.list_task_acceptance_results_read_only",
+        read_only_fallback,
+    )
+
+    sections = build_report_sections("OP_DEGRADED", "example.com", "Check scope")
+
+    assert fallback_calls == [("OP_DEGRADED", "task-1")]
+    assert sections["acceptance_unavailable"] is False
+    assert sections["acceptance_enrichment"] == {
+        "available": True, "source": "read_only_fallback", "error": None, "checkpointed_only": False,
+    }
+    assert "checkpointed-only" not in sections["execution_history"]
+    assert sections["acceptance_storage_errors"] == []
+    assert sections["execution_history_rows"]["tasks"][0]["acceptance"] == "1/1"
+    assert sections["execution_history_rows"]["acceptance"][0]["status"] == "satisfied"
+    assert sections["execution_history_rows"]["acceptance"][0]["summary"] == "Endpoints mapped"
+    assert "Acceptance enrichment unavailable" not in sections["execution_history"]
+
+
+@patch("modules.tools.memory.QdrantMemoryClient")
+def test_report_non_store_acceptance_error_is_not_masked_as_unavailable(mock_client_cls, monkeypatch):
+    task = Task(
+        task_uid="task-1", title="Recon", phase=1, objective="Map endpoints",
+        acceptance=make_acceptance("t1"), status="done",
+    )
+    client = _degraded_report_client(mock_client_cls, task)
+    client.list_task_acceptance_results.side_effect = ValueError("bad task")
+    fallback_calls = []
+
+    monkeypatch.setattr(
+        "modules.handlers.report_generator.list_task_acceptance_results_read_only",
+        lambda *_args: fallback_calls.append(1) or (_ for _ in ()).throw(AssertionError("fallback called")),
+    )
+
+    sections = build_report_sections("OP_DEGRADED", "example.com", "Check scope")
+
+    assert sections == {"error": "bad task", "operation_id": "OP_DEGRADED",
+                        "target": "example.com", "objective": "Check scope"}
+    assert fallback_calls == []
+
+
+@patch("modules.tools.memory.QdrantMemoryClient")
+def test_report_normal_acceptance_path_is_marked_available(mock_client_cls):
+    task = Task(
+        task_uid="task-1", title="Recon", phase=1, objective="Map endpoints",
+        acceptance=make_acceptance("t1"), status="done",
+    )
+    client = _degraded_report_client(mock_client_cls, task)
+    client.list_task_acceptance_results.return_value = []
+
+    sections = build_report_sections("OP_DEGRADED", "example.com", "Check scope")
+
+    assert sections["acceptance_unavailable"] is False
+    assert sections["acceptance_enrichment"] == {
+        "available": True, "source": "primary", "error": None, "checkpointed_only": False,
+    }
+    assert sections["acceptance_storage_errors"] == []
+    assert sections["evidence_unavailable"] is False
+    assert sections["storage_errors"] == []
+    assert sections["execution_history_rows"]["tasks"][0]["acceptance"] == "0/1"
+    assert sections["execution_history_rows"]["acceptance"][0]["status"] == "not_recorded"
+
+
+@patch("modules.tools.memory.QdrantMemoryClient")
+def test_report_marks_immutable_acceptance_fallback_as_checkpointed_only(mock_client_cls, monkeypatch):
+    task = Task(
+        task_uid="task-1", title="Recon", phase=1, objective="Map endpoints",
+        acceptance=make_acceptance("t1"), status="done",
+    )
+    client = _degraded_report_client(mock_client_cls, task)
+    client.list_task_acceptance_results.side_effect = sqlite3.OperationalError("unable to open database file")
+
+    def immutable_fallback(operation_id, task_uid):
+        return [AcceptanceResult(
+            criterion_id="t1", status="satisfied", disposition="observation",
+            summary="Endpoints mapped", evidence_refs=("artifact:proof.txt",),
+        )], "immutable_fallback"
+
+    monkeypatch.setattr(
+        "modules.handlers.report_generator.list_task_acceptance_results_read_only",
+        immutable_fallback,
+    )
+
+    sections = build_report_sections("OP_DEGRADED", "example.com", "Check scope")
+
+    assert sections["acceptance_unavailable"] is False
+    assert sections["acceptance_enrichment"] == {
+        "available": True, "source": "immutable_fallback", "error": None, "checkpointed_only": True,
+    }
+    assert "checkpointed-only" in sections["execution_history"]
+    assert "uncheckpointed WAL" in sections["execution_history"]
+    assert sections["execution_history_rows"]["acceptance"][0]["status"] == "satisfied"
+    from modules.handlers.report_generator import _validate_report_consistency
+
+    completion = {"assessment_complete": True, "workflow_complete": True}
+    errors = _validate_report_consistency(sections, completion)
+    assert any("checkpointed-only" in error for error in errors)
+
+
+@patch("modules.tools.memory.QdrantMemoryClient")
+def test_report_degrades_non_acceptance_store_reads_without_error_envelope(mock_client_cls):
+    client = mock_client_cls.return_value
+    client.list_memories.return_value = [{
+        "id": "observation", "memory": "[OBSERVATION] The service responds to HTTP",
+        "metadata": {"category": "observation", "operation_id": "OP_DEGRADED"},
+    }]
+    client.list_finding_records.side_effect = sqlite3.OperationalError("finding records unavailable")
+    client.get_active_plan.side_effect = sqlite3.OperationalError("plan unavailable")
+    client.list_tasks.side_effect = OSError("task store unavailable")
+    client.list_credential_usage.side_effect = sqlite3.DatabaseError("credential store unavailable")
+
+    sections = build_report_sections("OP_DEGRADED", "example.com", "Check scope")
+
+    assert "error" not in sections
+    assert sections["observation_count"] == 1
+    assert sections["workflow_storage_errors"] == ["plan unavailable", "task store unavailable"]
+    assert len(sections["storage_errors"]) == 2
+    assert any("finding records unavailable" in error for error in sections["storage_errors"])
+    assert any("credential store unavailable" in error for error in sections["storage_errors"])
+    assert sections["evidence_unavailable"] is False
+    # No task records could be loaded, so acceptance status is unknown.
+    assert sections["acceptance_unavailable"] is True
+    assert sections["acceptance_enrichment"]["source"] == "unavailable"
+    assert "Report storage degraded" in sections["execution_history"]
+
+
+@patch("modules.tools.memory.QdrantMemoryClient")
+def test_report_marks_evidence_unavailable_when_memory_read_fails(mock_client_cls):
+    client = mock_client_cls.return_value
+    client.list_memories.side_effect = OSError("memory unavailable")
+    client.get_active_plan.return_value = None
+    client.list_tasks.return_value = []
+    client.list_finding_records.return_value = []
+    client.list_credential_usage.return_value = []
+
+    sections = build_report_sections("OP_DEGRADED", "example.com", "Check scope")
+
+    assert "error" not in sections
+    assert sections["evidence_unavailable"] is True
+    assert sections["evidence_count"] == 0
+    assert "Evidence unavailable" in sections["execution_history"]
+    assert "does not mean no verified findings were recorded" in sections["summary_table"]
+    from modules.handlers.report_generator import _validate_report_consistency
+
+    completion = {"assessment_complete": True, "workflow_complete": True}
+    errors = _validate_report_consistency(sections, completion)
+    assert completion["assessment_complete"] is False
+    assert any("Evidence unavailable" in error for error in errors)

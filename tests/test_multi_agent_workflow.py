@@ -33,14 +33,23 @@ from modules.handlers.tool_recovery import (
     ToolOutcome,
     ToolOutcomeJournal,
 )
+from modules.tools import artifact as artifact_mod
+from modules.tools import browser as browser_mod
+from modules.tools import browser_inventory as browser_inventory_tool
 from modules.tools import memory as memory_mod
 from modules.tools import optional_tool_selection as credential_selection
+from modules.tools.artifact_lineage import (
+    INVENTORY_CONVERSION,
+    ArtifactLineageLink,
+    extract_artifact_lineage,
+)
 from modules.tools.memory import (
     AcceptanceBasis,
     AcceptanceContract,
     AcceptanceCriterion,
     AcceptanceResult,
     CoverageResult,
+    DiscoveryProcedure,
     EvidenceRequirement,
     ExecutionRequirement,
     OperationPlan,
@@ -656,6 +665,45 @@ def test_controller_runs_privileged_authentication_worker_with_separate_tool_bun
     setup_events = [event for event in runtime.callback_handler.events if event["type"] == "authentication_setup"]
     assert setup_events[-1]["status"] == "failed"
     assert setup_events[-1]["credential_ids"] == ["credential-1"]
+
+
+def test_run_authentication_agent_worker_tools_exclude_technique_lookup(monkeypatch):
+    controller, plan, task = _refresh_setup_controller(monkeypatch, ("first",))
+    # Restore the real selection: the helper stubs it to checkout only, which
+    # would mask whether technique lookup is selected in the first place.
+    monkeypatch.setattr(
+        controller,
+        "_authentication_agent_tool_names",
+        lambda task: MultiAgentWorkflowController._authentication_agent_tool_names(controller, task),
+    )
+    technique_tool = _tool("get_technique")
+    technique_tool._cyber_technique_context = object()
+    controller.runtime.optional_tools_list = [
+        technique_tool, _tool("checkout_credential"), _tool("browser_goto_url"),
+    ]
+    assert "get_technique" not in controller._authentication_agent_tool_names(task)
+    captured = []
+    valid = set()
+
+    def worker(_task, _setup, credential, _flows, tools):
+        captured.extend(tools)
+        valid.add(credential["credential_id"])
+        return workflow_mod.AuthenticationWorkerResult(True)
+
+    monkeypatch.setattr(controller, "_run_authentication_credential_worker", worker)
+    # The worker marks the context valid only after it has run.
+    monkeypatch.setattr(
+        workflow_mod, "authentication_context_is_valid", lambda _op, _target, name: name in valid,
+    )
+
+    result = controller._run_authentication_agent(plan, task)
+
+    assert result.ready
+    assert captured
+    names = {workflow_mod.get_tool_name(tool) for tool in captured}
+    assert "checkout_credential" in names
+    assert "get_technique" not in names
+    assert all(not hasattr(tool, "_cyber_technique_context") for tool in captured)
 
 
 def test_authentication_browser_reset_failure_prevents_credential_worker(monkeypatch):
@@ -1548,7 +1596,7 @@ def test_authentication_refresh_does_not_retry_rejected_credential(monkeypatch):
     controller, plan, task = _refresh_setup_controller(monkeypatch, ("first",))
     monkeypatch.setattr(workflow_mod, "authentication_context_is_valid", lambda *_args: False)
     monkeypatch.setattr(workflow_mod, "authentication_attempt_result", lambda *_args: {"outcome": "credential_rejected"})
-    monkeypatch.setattr(controller, "_schedule_invalid_credential_replacement", lambda *_args: False)
+    monkeypatch.setattr(controller, "_schedule_invalid_credential_replacement", lambda *_args, **_kwargs: False)
     worker = Mock(return_value=workflow_mod.AuthenticationWorkerResult(True, "stalled", frozenset()))
     monkeypatch.setattr(controller, "_run_authentication_credential_worker", worker)
 
@@ -1557,6 +1605,949 @@ def test_authentication_refresh_does_not_retry_rejected_credential(monkeypatch):
     assert result.status == "unavailable"
     assert result.reason == "credential_replacement_unavailable"
     worker.assert_called_once()
+
+
+def _marker_rejection_controller(monkeypatch, credential_ids=("first",), registration_flows=()):
+    controller, plan, task = _refresh_setup_controller(monkeypatch, credential_ids)
+    store = SimpleNamespace(
+        authorize_credential_for_task=Mock(),
+        record_credential_status=Mock(),
+        record_credential_usage=Mock(),
+    )
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: store)
+    monkeypatch.setattr(workflow_mod, "authentication_context_is_valid", lambda *_args: False)
+    monkeypatch.setattr(
+        workflow_mod,
+        "authentication_attempt_result",
+        lambda *_args: {
+            "outcome": "credential_rejected",
+            "transport": "browser",
+            "login_url": "https://target.test/login",
+            "status": 500,
+            "error_marker": "user not found",
+            "evidence_refs": ["artifact://login.har"],
+        },
+    )
+    monkeypatch.setattr(controller, "_credential_registration_flows", lambda *_args: list(registration_flows))
+    worker = Mock(return_value=workflow_mod.AuthenticationWorkerResult(
+        True, "credential_rejected", frozenset({"perform_login_action"}),
+    ))
+    monkeypatch.setattr(controller, "_run_authentication_credential_worker", worker)
+    return controller, plan, task, store, worker
+
+
+def test_marker_rejection_invalidates_with_truthful_reason_and_schedules_replacement(monkeypatch):
+    registration_flow = {
+        "target": "https://target.test", "target_id": "target-1",
+        "url": "https://target.test/register", "roles": ("member",),
+    }
+    controller, plan, task, store, worker = _marker_rejection_controller(
+        monkeypatch, registration_flows=[registration_flow],
+    )
+
+    result = controller._run_authentication_agent(plan, task)
+
+    assert result.status == "unavailable"
+    assert result.reason == "credential_replacement_pending"
+    # No second worker sweep resubmits the rejected credential.
+    worker.assert_called_once()
+    store.record_credential_status.assert_called_once_with(
+        "OP_TEST", "first", "invalid", "operation",
+        "mapped login endpoint returned HTTP 500 (user not found)", ["artifact://login.har"],
+    )
+    store.record_credential_usage.assert_called_once_with(
+        "OP_TEST", "first", task_uid=task.task_uid, outcome="failed",
+        evidence_refs=["artifact://login.har"],
+    )
+    invalidated = [
+        event for event in controller.runtime.callback_handler.events
+        if event["type"] == "credential_invalidated"
+    ]
+    assert len(invalidated) == 1
+    assert invalidated[0]["status"] == 500
+    assert invalidated[0]["error_marker"] == "user not found"
+    assert invalidated[0]["reason"] == "mapped login endpoint returned HTTP 500 (user not found)"
+    assert any(
+        event["type"] == "credential_replacement_scheduled"
+        for event in controller.runtime.callback_handler.events
+    )
+    replacements = [
+        item for item in controller.state.tasks if item.task_uid.startswith("credential-replacement:")
+    ]
+    assert len(replacements) == 1
+    assert replacements[0].recovery_context["credential_replacement"] == {
+        "invalid_credential_id": "first",
+        "target": "https://target.test",
+        "role": "member",
+        "blocked_task_uid": task.task_uid,
+    }
+
+
+def test_marker_rejection_without_registration_flow_invalidates_before_lookup(monkeypatch):
+    controller, plan, task, store, worker = _marker_rejection_controller(monkeypatch)
+    order = []
+
+    def record_status(*args, **kwargs):
+        order.append("status")
+
+    def record_usage(*args, **kwargs):
+        order.append("usage")
+
+    def registration_flows(*args, **kwargs):
+        order.append("lookup")
+        return []
+
+    store.record_credential_status.side_effect = record_status
+    store.record_credential_usage.side_effect = record_usage
+    monkeypatch.setattr(controller, "_credential_registration_flows", registration_flows)
+
+    result = controller._run_authentication_agent(plan, task)
+
+    assert result.status == "unavailable"
+    assert result.reason == "credential_replacement_unavailable"
+    worker.assert_called_once()
+    # Invalidation (status then failed usage) precedes the registration-flow lookup.
+    assert order == ["status", "usage", "lookup"]
+    assert store.record_credential_status.call_args.args[4] == (
+        "mapped login endpoint returned HTTP 500 (user not found)"
+    )
+    assert any(
+        event["type"] == "credential_replacement_unavailable"
+        for event in controller.runtime.callback_handler.events
+    )
+    assert not any(
+        item.task_uid.startswith("credential-replacement:") for item in controller.state.tasks
+    )
+
+
+def test_markerless_error_response_does_not_invalidate_or_schedule_replacement(monkeypatch):
+    controller, plan, task = _refresh_setup_controller(monkeypatch, ("first",))
+    store = SimpleNamespace(
+        authorize_credential_for_task=Mock(),
+        record_credential_status=Mock(),
+        record_credential_usage=Mock(),
+    )
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: store)
+    monkeypatch.setattr(workflow_mod, "authentication_context_is_valid", lambda *_args: False)
+    monkeypatch.setattr(
+        workflow_mod,
+        "authentication_attempt_result",
+        lambda *_args: {
+            "outcome": "completed", "status": 500, "error_marker": "",
+            "login_url": "https://target.test/login", "evidence_refs": [],
+        },
+    )
+    worker = Mock(return_value=workflow_mod.AuthenticationWorkerResult(
+        True, "stalled", frozenset({"browser_perform_action"}),
+    ))
+    monkeypatch.setattr(controller, "_run_authentication_credential_worker", worker)
+
+    result = controller._run_authentication_agent(plan, task)
+
+    worker.assert_called_once()
+    store.record_credential_status.assert_not_called()
+    store.record_credential_usage.assert_not_called()
+    assert not any(
+        event["type"] in {"credential_invalidated", "credential_replacement_scheduled"}
+        for event in controller.runtime.callback_handler.events
+    )
+    assert not any(
+        item.task_uid.startswith("credential-replacement:") for item in controller.state.tasks
+    )
+    assert result.reason not in {"credential_replacement_pending", "credential_replacement_unavailable"}
+
+
+def _durable_rejection_store(monkeypatch, *, status):
+    store = SimpleNamespace(
+        authorize_credential_for_task=Mock(),
+        record_credential_status=Mock(),
+        record_credential_usage=Mock(),
+        get_credential=Mock(return_value={"credential_id": "first", "status": status}),
+        list_credential_history=Mock(return_value=[]),
+    )
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: store)
+    return store
+
+
+def test_persisted_invalid_credential_is_not_replayed_or_rerun(monkeypatch):
+    controller, plan, task = _refresh_setup_controller(monkeypatch, ("first",))
+    store = _durable_rejection_store(monkeypatch, status="invalid")
+    monkeypatch.setattr(workflow_mod, "authentication_context_is_valid", lambda *_args: False)
+    monkeypatch.setattr(workflow_mod, "authentication_attempt_result", lambda *_args: None)
+    monkeypatch.setattr(controller, "_credential_registration_flows", lambda *_args: [])
+    worker = Mock(return_value=workflow_mod.AuthenticationWorkerResult(True))
+    monkeypatch.setattr(controller, "_run_authentication_credential_worker", worker)
+
+    result = controller._run_authentication_agent(plan, task)
+
+    assert result.status == "unavailable"
+    assert result.reason == "credential_replacement_unavailable"
+    worker.assert_not_called()
+    # Already invalidated in the DB: do not record a second invalidation.
+    store.record_credential_status.assert_not_called()
+    store.record_credential_usage.assert_not_called()
+
+
+def test_persisted_exhausted_rejection_invalidates_without_worker_run(monkeypatch):
+    controller, plan, original_task = _refresh_setup_controller(monkeypatch, ("first",))
+    task = replace(original_task, recovery_context={
+        **original_task.recovery_context,
+        "authentication_worker_attempts": {
+            "first": {"target": "https://target.test", "status": "exhausted", "reason": "credential_rejected"},
+        },
+    })
+    controller.state.tasks = [task]
+    store = _durable_rejection_store(monkeypatch, status="unknown")
+    monkeypatch.setattr(workflow_mod, "authentication_context_is_valid", lambda *_args: False)
+    monkeypatch.setattr(workflow_mod, "authentication_attempt_result", lambda *_args: None)
+    monkeypatch.setattr(controller, "_credential_registration_flows", lambda *_args: [])
+    worker = Mock(return_value=workflow_mod.AuthenticationWorkerResult(True))
+    monkeypatch.setattr(controller, "_run_authentication_credential_worker", worker)
+
+    result = controller._run_authentication_agent(plan, task)
+
+    assert result.status == "unavailable"
+    assert result.reason == "credential_replacement_unavailable"
+    worker.assert_not_called()
+    store.record_credential_status.assert_called_once_with(
+        "OP_TEST", "first", "invalid", "operation",
+        "mapped login endpoint rejected credential", [],
+    )
+
+
+def test_persisted_exhausted_and_invalid_credential_invalidates_only_once_across_sequence(monkeypatch):
+    """Both persisted sources present after the first invalidation: no second one.
+
+    The worker completion persists the exhausted/``credential_rejected``
+    attempt before invalidation, so the next invocation sees both sources.
+    It must still consult the DB, see ``already_invalidated``, and keep the
+    replacement pending without invalidating again.
+    """
+    controller, plan, original_task = _refresh_setup_controller(monkeypatch, ("first",))
+    task = replace(original_task, recovery_context={
+        **original_task.recovery_context,
+        "authentication_worker_attempts": {
+            "first": {"target": "https://target.test", "status": "exhausted", "reason": "credential_rejected"},
+        },
+    })
+    controller.state.tasks = [task]
+    db_status = {"value": "unknown"}
+    store = SimpleNamespace(
+        authorize_credential_for_task=Mock(),
+        record_credential_status=Mock(),
+        record_credential_usage=Mock(),
+        get_credential=Mock(
+            side_effect=lambda *_args, **_kwargs: {"credential_id": "first", "status": db_status["value"]},
+        ),
+        list_credential_history=Mock(return_value=[]),
+    )
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: store)
+    monkeypatch.setattr(workflow_mod, "authentication_context_is_valid", lambda *_args: False)
+    monkeypatch.setattr(workflow_mod, "authentication_attempt_result", lambda *_args: None)
+    monkeypatch.setattr(controller, "_credential_registration_flows", lambda *_args: [{
+        "target": "https://target.test", "target_id": "target-1",
+        "url": "https://target.test/register", "roles": ("member",),
+    }])
+    worker = Mock(return_value=workflow_mod.AuthenticationWorkerResult(True))
+    monkeypatch.setattr(controller, "_run_authentication_credential_worker", worker)
+
+    first = controller._run_authentication_agent(plan, task)
+    assert first.status == "unavailable"
+    assert first.reason == "credential_replacement_pending"
+    store.record_credential_status.assert_called_once()
+    assert len([item for item in controller.state.tasks if item.task_uid.startswith("credential-replacement:")]) == 1
+
+    # First invalidation has now landed in the DB; the exhausted attempt persists.
+    db_status["value"] = "invalid"
+    second = controller._run_authentication_agent(plan, task)
+
+    assert second.status == "unavailable"
+    assert second.reason == "credential_replacement_pending"
+    worker.assert_not_called()
+    # Exactly one invalidation total across the sequence.
+    store.record_credential_status.assert_called_once()
+    store.record_credential_usage.assert_called_once()
+    assert len([item for item in controller.state.tasks if item.task_uid.startswith("credential-replacement:")]) == 1
+    assert len([
+        event for event in controller.runtime.callback_handler.events if event["type"] == "credential_invalidated"
+    ]) == 1
+
+
+def test_already_invalidated_with_history_schedules_replacement_without_reinvalidating(monkeypatch):
+    """``already_invalidated`` + registration flow: schedule, skip invalidation.
+
+    The truthful status/marker recovered from credential history must still
+    appear on the replacement-scheduling event even though invalidation is
+    skipped.
+    """
+    controller, plan, original_task = _refresh_setup_controller(monkeypatch, ("first",))
+    task = replace(original_task, recovery_context={
+        **original_task.recovery_context,
+        "authentication_worker_attempts": {
+            "first": {"target": "https://target.test", "status": "exhausted", "reason": "credential_rejected"},
+        },
+    })
+    controller.state.tasks = [task]
+    store = _durable_rejection_store(monkeypatch, status="invalid")
+    store.list_credential_history.return_value = [{
+        "status": "invalid",
+        "reason": "mapped login endpoint returned HTTP 500 (user not found)",
+        "evidence_refs": ["artifact://login.har"],
+    }]
+    monkeypatch.setattr(workflow_mod, "authentication_context_is_valid", lambda *_args: False)
+    monkeypatch.setattr(workflow_mod, "authentication_attempt_result", lambda *_args: None)
+    monkeypatch.setattr(controller, "_credential_registration_flows", lambda *_args: [{
+        "target": "https://target.test", "target_id": "target-1",
+        "url": "https://target.test/register", "roles": ("member",),
+    }])
+    worker = Mock(return_value=workflow_mod.AuthenticationWorkerResult(True))
+    monkeypatch.setattr(controller, "_run_authentication_credential_worker", worker)
+
+    result = controller._run_authentication_agent(plan, task)
+
+    assert result.status == "unavailable"
+    assert result.reason == "credential_replacement_pending"
+    worker.assert_not_called()
+    store.record_credential_status.assert_not_called()
+    store.record_credential_usage.assert_not_called()
+    assert not any(
+        event["type"] == "credential_invalidated" for event in controller.runtime.callback_handler.events
+    )
+    scheduled = [
+        event for event in controller.runtime.callback_handler.events
+        if event["type"] == "credential_replacement_scheduled"
+    ]
+    assert len(scheduled) == 1
+    assert scheduled[0]["status"] == 500
+    assert scheduled[0]["error_marker"] == "user not found"
+    assert scheduled[0]["rejection_reason"] == "mapped login endpoint returned HTTP 500 (user not found)"
+    replacements = [
+        item for item in controller.state.tasks if item.task_uid.startswith("credential-replacement:")
+    ]
+    assert len(replacements) == 1
+    assert replacements[0].recovery_context["credential_replacement"]["invalid_credential_id"] == "first"
+
+
+def test_persisted_rejection_history_scans_past_unparseable_invalid_event(monkeypatch):
+    """History recovery must not stop at the newest unparseable ``invalid`` event.
+
+    The most recent ``invalid`` entry's reason does not match either exact
+    fullmatch pattern, so recovery must scan past it to the older matching
+    entry instead of discarding the truthful status/marker. When no entry
+    matches, no status/marker is invented.
+    """
+    controller, _plan, task = _refresh_setup_controller(monkeypatch, ("first",))
+    credential = {
+        "credential_id": "first", "credential_type": "username_password",
+        "role": "member", "target": "https://target.test",
+    }
+    store = SimpleNamespace(
+        get_credential=Mock(return_value={"credential_id": "first", "status": "invalid"}),
+        list_credential_history=Mock(return_value=[
+            {
+                "status": "invalid",
+                "reason": "mapped login endpoint returned HTTP 403 (bad password)",
+                "evidence_refs": ["artifact://older.har"],
+            },
+            {
+                "status": "invalid",
+                "reason": "unparseable rejection note",
+                "evidence_refs": ["artifact://newer.har"],
+            },
+        ]),
+    )
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: store)
+
+    attempt = controller._persisted_credential_rejection(task, credential)
+
+    assert attempt is not None
+    assert attempt["outcome"] == "credential_rejected"
+    assert attempt["already_invalidated"] is True
+    assert attempt["status"] == 403
+    assert attempt["error_marker"] == "bad password"
+    assert attempt["evidence_refs"] == ["artifact://older.har"]
+
+    store.list_credential_history.return_value = [
+        {"status": "invalid", "reason": "unparseable rejection note", "evidence_refs": ["artifact://newer.har"]},
+    ]
+    unmatched = controller._persisted_credential_rejection(task, credential)
+    assert unmatched is not None
+    assert unmatched["outcome"] == "credential_rejected"
+    assert "status" not in unmatched
+    assert "error_marker" not in unmatched
+    assert unmatched["evidence_refs"] == []
+
+
+def test_persisted_rejection_db_error_falls_back_to_recovery_record_only(monkeypatch):
+    controller, _plan, original_task = _refresh_setup_controller(monkeypatch, ("first",))
+    credential = {
+        "credential_id": "first", "credential_type": "username_password",
+        "role": "member", "target": "https://target.test",
+    }
+    store = SimpleNamespace(
+        get_credential=Mock(side_effect=RuntimeError("store unavailable")),
+        list_credential_history=Mock(return_value=[]),
+    )
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: store)
+    exhausted_task = replace(original_task, recovery_context={
+        **original_task.recovery_context,
+        "authentication_worker_attempts": {
+            "first": {"target": "https://target.test", "status": "exhausted", "reason": "credential_rejected"},
+        },
+    })
+    controller.state.tasks = [exhausted_task]
+
+    attempt = controller._persisted_credential_rejection(exhausted_task, credential)
+    assert attempt == {"outcome": "credential_rejected", "evidence_refs": []}
+    assert "already_invalidated" not in attempt
+
+    controller.state.tasks = [original_task]
+    assert controller._persisted_credential_rejection(original_task, credential) is None
+
+
+def test_authenticated_context_refresh_rejected_routes_through_invalidation(monkeypatch):
+    controller, plan, original_task = _refresh_setup_controller(monkeypatch, ("first",))
+    task = replace(original_task, auth_context={"mode": "authenticated", "credential_ids": ["first"]})
+    store = SimpleNamespace(
+        authorize_credential_for_task=Mock(),
+        credential_ids_authorized_by_task=lambda *_args: ["first"],
+        record_credential_status=Mock(),
+        record_credential_usage=Mock(),
+        get_credential=Mock(return_value={"credential_id": "first", "status": "unknown"}),
+        list_credential_history=Mock(return_value=[]),
+    )
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: store)
+    monkeypatch.setattr(workflow_mod, "authentication_context_is_valid", lambda *_args: False)
+    monkeypatch.setattr(
+        workflow_mod,
+        "authentication_attempt_result",
+        lambda *_args: {
+            "outcome": "credential_rejected",
+            "login_url": "https://target.test/login",
+            "status": 500,
+            "error_marker": "user not found",
+            "evidence_refs": ["artifact://login.har"],
+        },
+    )
+    monkeypatch.setattr(controller, "_credential_registration_flows", lambda *_args: [{
+        "target": "https://target.test", "target_id": "target-1",
+        "url": "https://target.test/register", "roles": ("member",),
+    }])
+    worker = Mock(return_value=workflow_mod.AuthenticationWorkerResult(
+        True, "credential_rejected", frozenset({"perform_login_action"}),
+    ))
+    monkeypatch.setattr(controller, "_run_authentication_credential_worker", worker)
+
+    result = controller._perform_authenticated_context_refresh(plan, task, "first")
+
+    assert result == {"credential_id": "first", "status": "unavailable", "reason": "credential_replacement_pending"}
+    worker.assert_called_once()
+    store.record_credential_status.assert_called_once_with(
+        "OP_TEST", "first", "invalid", "operation",
+        "mapped login endpoint returned HTTP 500 (user not found)", ["artifact://login.har"],
+    )
+    assert len([item for item in controller.state.tasks if item.task_uid.startswith("credential-replacement:")]) == 1
+
+
+def test_rejection_reaches_invalidation_even_when_capture_validates(monkeypatch):
+    controller, plan, task, store, worker = _marker_rejection_controller(monkeypatch)
+    valid = {"first": False}
+
+    def _worker(_task, _setup, credential, _flows, _tools):
+        # Capture validates in the same run that recorded the rejection.
+        valid[credential["credential_id"]] = True
+        return workflow_mod.AuthenticationWorkerResult(
+            True, "credential_rejected", frozenset({"perform_login_action"}),
+        )
+
+    worker.side_effect = _worker
+    monkeypatch.setattr(workflow_mod, "authentication_context_is_valid", lambda _op, _t, cid: valid[cid])
+
+    result = controller._run_authentication_agent(plan, task)
+
+    assert result.status == "unavailable"
+    assert result.reason == "credential_replacement_unavailable"
+    worker.assert_called_once()
+    store.record_credential_status.assert_called_once_with(
+        "OP_TEST", "first", "invalid", "operation",
+        "mapped login endpoint returned HTTP 500 (user not found)", ["artifact://login.har"],
+    )
+
+
+def test_retryable_persisted_attempt_and_unknown_status_do_not_block_worker(monkeypatch):
+    controller, plan, original_task = _refresh_setup_controller(monkeypatch, ("first",))
+    task = replace(original_task, recovery_context={
+        **original_task.recovery_context,
+        "authentication_worker_attempts": {
+            "first": {"target": "https://target.test", "status": "retryable", "reason": "stalled"},
+        },
+    })
+    controller.state.tasks = [task]
+    store = _durable_rejection_store(monkeypatch, status="unknown")
+    monkeypatch.setattr(workflow_mod, "authentication_context_is_valid", lambda *_args: False)
+    monkeypatch.setattr(workflow_mod, "authentication_attempt_result", lambda *_args: None)
+    worker = Mock(return_value=workflow_mod.AuthenticationWorkerResult(
+        True, "stalled", frozenset({"browser_perform_action"}),
+    ))
+    monkeypatch.setattr(controller, "_run_authentication_credential_worker", worker)
+
+    controller._run_authentication_agent(plan, task)
+
+    worker.assert_called_once()
+    store.record_credential_status.assert_not_called()
+
+
+def test_credential_worker_entry_blocks_persisted_invalid_credential(monkeypatch):
+    controller, _plan_value, task = _refresh_setup_controller(monkeypatch, ("first",))
+    target = "https://target.test"
+    credential = {"credential_id": "first", "credential_type": "username_password", "role": "member", "target": target}
+    flow = {"flow_id": "flow", "kind": "browser_form", "login_url": f"{target}/login"}
+    setup = workflow_mod.AuthenticationSetupRequest(
+        task_uid=task.task_uid, workstream="authenticated_credential_coverage", targets=(target,),
+        allowed_origins=(target,), credentials=(credential,), authentication_flows=(flow,),
+    )
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: SimpleNamespace(
+        get_credential=lambda *_args, **_kwargs: {"credential_id": "first", "status": "invalid"},
+        list_credential_history=lambda *_args, **_kwargs: [],
+    ))
+    runner = Mock()
+    monkeypatch.setattr(controller, "_run_worker_agent", runner)
+
+    result = controller._run_authentication_credential_worker(task, setup, credential, (flow,), [])
+
+    assert result.terminal_reason == "credential_rejected"
+    assert result.browser_session_ready is True
+    runner.assert_not_called()
+
+
+def test_credential_worker_entry_runs_when_persisted_status_is_unknown(monkeypatch):
+    controller, _plan_value, task = _refresh_setup_controller(monkeypatch, ("first",))
+    target = "https://target.test"
+    credential = {"credential_id": "first", "credential_type": "username_password", "role": "member", "target": target}
+    flow = {"flow_id": "flow", "kind": "browser_form", "login_url": f"{target}/login", "request_format": ""}
+    setup = workflow_mod.AuthenticationSetupRequest(
+        task_uid=task.task_uid, workstream="authenticated_credential_coverage", targets=(target,),
+        allowed_origins=(target,), credentials=(credential,), authentication_flows=(flow,),
+    )
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: SimpleNamespace(
+        get_credential=lambda *_args, **_kwargs: {"credential_id": "first", "status": "unknown"},
+        list_credential_history=lambda *_args, **_kwargs: [],
+    ))
+    monkeypatch.setattr(workflow_mod, "reset_authentication_browser_session", AsyncMock())
+    runner = Mock(return_value=SimpleNamespace(
+        reason="stalled", details={"tool_call_counts": {"checkout_credential": 1}},
+    ))
+    monkeypatch.setattr(controller, "_run_worker_agent", runner)
+
+    result = controller._run_authentication_credential_worker(task, setup, credential, (flow,), [])
+
+    assert result.terminal_reason == "stalled"
+    runner.assert_called_once()
+
+
+def test_credential_worker_entry_exhausted_and_invalid_returns_credential_rejected(monkeypatch):
+    """Both persisted sources present: the exhausted short-circuit must not mask rejection.
+
+    The recovery context already holds ``exhausted``/``credential_rejected``
+    and the DB record is ``invalid``. The worker entry must return
+    ``credential_rejected`` (not ``authentication_attempt_exhausted``) so
+    refresh/agent callers route through invalidation/replacement, without
+    spawning a worker or replaying login actions.
+    """
+    controller, _plan_value, original_task = _refresh_setup_controller(monkeypatch, ("first",))
+    target = "https://target.test"
+    task = replace(original_task, recovery_context={
+        **original_task.recovery_context,
+        "authentication_worker_attempts": {
+            "first": {"target": target, "status": "exhausted", "reason": "credential_rejected"},
+        },
+    })
+    controller.state.tasks = [task]
+    credential = {"credential_id": "first", "credential_type": "username_password", "role": "member", "target": target}
+    flow = {"flow_id": "flow", "kind": "browser_form", "login_url": f"{target}/login"}
+    setup = workflow_mod.AuthenticationSetupRequest(
+        task_uid=task.task_uid, workstream="authenticated_credential_coverage", targets=(target,),
+        allowed_origins=(target,), credentials=(credential,), authentication_flows=(flow,),
+    )
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: SimpleNamespace(
+        get_credential=lambda *_args, **_kwargs: {"credential_id": "first", "status": "invalid"},
+        list_credential_history=lambda *_args, **_kwargs: [
+            {
+                "status": "invalid",
+                "reason": "mapped login endpoint returned HTTP 500 (user not found)",
+                "evidence_refs": ["artifact://login.har"],
+            },
+        ],
+    ))
+    runner = Mock()
+    monkeypatch.setattr(controller, "_run_worker_agent", runner)
+
+    result = controller._run_authentication_credential_worker(task, setup, credential, (flow,), [])
+
+    assert result.terminal_reason == "credential_rejected"
+    assert result.browser_session_ready is True
+    runner.assert_not_called()
+
+
+def test_authenticated_context_refresh_persisted_exhausted_reaches_invalidation(monkeypatch):
+    """Persisted exhausted state (no fresh rejection) must invalidate on refresh.
+
+    The real credential-worker entry is used and ``authentication_attempt_result``
+    returns ``None``: the worker entry itself must surface
+    ``credential_rejected`` from persisted state so refresh reaches
+    invalidation/replacement instead of ``context_validation_failed``.
+    """
+    controller, plan, original_task = _refresh_setup_controller(monkeypatch, ("first",))
+    task = replace(
+        original_task,
+        auth_context={"mode": "authenticated", "credential_ids": ["first"]},
+        recovery_context={
+            **original_task.recovery_context,
+            "authentication_worker_attempts": {
+                "first": {"target": "https://target.test", "status": "exhausted", "reason": "credential_rejected"},
+            },
+        },
+    )
+    controller.state.tasks = [task]
+    store = SimpleNamespace(
+        authorize_credential_for_task=Mock(),
+        credential_ids_authorized_by_task=lambda *_args: ["first"],
+        record_credential_status=Mock(),
+        record_credential_usage=Mock(),
+        get_credential=Mock(return_value={"credential_id": "first", "status": "unknown"}),
+        list_credential_history=Mock(return_value=[]),
+    )
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: store)
+    monkeypatch.setattr(workflow_mod, "authentication_context_is_valid", lambda *_args: False)
+    monkeypatch.setattr(workflow_mod, "authentication_attempt_result", lambda *_args: None)
+    monkeypatch.setattr(workflow_mod, "record_browser_authentication_attempt", lambda *_args: None)
+    monkeypatch.setattr(controller, "_credential_registration_flows", lambda *_args: [{
+        "target": "https://target.test", "target_id": "target-1",
+        "url": "https://target.test/register", "roles": ("member",),
+    }])
+    runner = Mock()
+    monkeypatch.setattr(controller, "_run_worker_agent", runner)
+
+    result = controller._perform_authenticated_context_refresh(plan, task, "first")
+
+    assert result == {"credential_id": "first", "status": "unavailable", "reason": "credential_replacement_pending"}
+    runner.assert_not_called()
+    store.record_credential_status.assert_called_once_with(
+        "OP_TEST", "first", "invalid", "operation", "mapped login endpoint rejected credential", [],
+    )
+    store.record_credential_usage.assert_called_once()
+    assert len([item for item in controller.state.tasks if item.task_uid.startswith("credential-replacement:")]) == 1
+
+
+def test_authenticated_context_refresh_valid_http_persisted_rejection_does_not_reuse(monkeypatch):
+    """Valid HTTP context must not short-circuit to ready/reused for a rejected credential."""
+    controller, plan, original_task = _refresh_setup_controller(monkeypatch, ("first",))
+    task = replace(
+        original_task,
+        auth_context={"mode": "authenticated", "credential_ids": ["first"]},
+        recovery_context={
+            **original_task.recovery_context,
+            "authentication_worker_attempts": {
+                "first": {"target": "https://target.test", "status": "exhausted", "reason": "credential_rejected"},
+            },
+        },
+    )
+    controller.state.tasks = [task]
+    store = SimpleNamespace(
+        authorize_credential_for_task=Mock(),
+        credential_ids_authorized_by_task=lambda *_args: ["first"],
+        record_credential_status=Mock(),
+        record_credential_usage=Mock(),
+        get_credential=Mock(return_value={"credential_id": "first", "status": "invalid"}),
+        list_credential_history=Mock(return_value=[{
+            "status": "invalid",
+            "reason": "mapped login endpoint returned HTTP 500 (user not found)",
+            "evidence_refs": ["artifact://login.har"],
+        }]),
+    )
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: store)
+    monkeypatch.setattr(workflow_mod, "authentication_context_is_valid", lambda *_args: True)
+    monkeypatch.setattr(workflow_mod, "authentication_attempt_result", lambda *_args: None)
+    monkeypatch.setattr(workflow_mod, "record_browser_authentication_attempt", lambda *_args: None)
+    monkeypatch.setattr(controller, "_credential_registration_flows", lambda *_args: [{
+        "target": "https://target.test", "target_id": "target-1",
+        "url": "https://target.test/register", "roles": ("member",),
+    }])
+    worker = Mock(return_value=workflow_mod.AuthenticationWorkerResult(True))
+    monkeypatch.setattr(controller, "_run_authentication_credential_worker", worker)
+
+    result = controller._perform_authenticated_context_refresh(plan, task, "first")
+
+    assert result == {"credential_id": "first", "status": "unavailable", "reason": "credential_replacement_pending"}
+    worker.assert_not_called()
+    # Already invalidated in the DB: no second invalidation, but the recovered
+    # status/marker still appears on the replacement-scheduling event.
+    store.record_credential_status.assert_not_called()
+    store.record_credential_usage.assert_not_called()
+    scheduled = [
+        event for event in controller.runtime.callback_handler.events
+        if event["type"] == "credential_replacement_scheduled"
+    ]
+    assert len(scheduled) == 1
+    assert scheduled[0]["status"] == 500
+    assert scheduled[0]["error_marker"] == "user not found"
+    assert len([item for item in controller.state.tasks if item.task_uid.startswith("credential-replacement:")]) == 1
+
+
+def test_refresh_stale_process_local_rejection_invalidates_only_once(monkeypatch):
+    """A stale process-local rejection must not re-invalidate a persisted one.
+
+    The first refresh invalidates the credential (DB ``unknown``). The
+    process-local ``_AUTHENTICATION_ATTEMPTS`` entry is never cleared, so a
+    second refresh still sees a ``credential_rejected`` attempt. The persisted
+    record (DB ``invalid``) must supply ``already_invalidated`` to that
+    preferred attempt, while the preferred attempt's truthful status/marker
+    still win over the distinct persisted-history values.
+    """
+    controller, plan, original_task = _refresh_setup_controller(monkeypatch, ("first",))
+    task = replace(
+        original_task,
+        auth_context={"mode": "authenticated", "credential_ids": ["first"]},
+        recovery_context={
+            **original_task.recovery_context,
+            "authentication_worker_attempts": {
+                "first": {"target": "https://target.test", "status": "exhausted", "reason": "credential_rejected"},
+            },
+        },
+    )
+    controller.state.tasks = [task]
+    db_status = {"value": "unknown"}
+    history = {"value": []}
+    store = SimpleNamespace(
+        authorize_credential_for_task=Mock(),
+        credential_ids_authorized_by_task=lambda *_args: ["first"],
+        record_credential_status=Mock(),
+        record_credential_usage=Mock(),
+        get_credential=Mock(
+            side_effect=lambda *_args, **_kwargs: {"credential_id": "first", "status": db_status["value"]},
+        ),
+        list_credential_history=Mock(side_effect=lambda *_args, **_kwargs: history["value"]),
+    )
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: store)
+    monkeypatch.setattr(workflow_mod, "authentication_context_is_valid", lambda *_args: False)
+    monkeypatch.setattr(
+        workflow_mod,
+        "authentication_attempt_result",
+        lambda *_args: {
+            "outcome": "credential_rejected",
+            "login_url": "https://target.test/login",
+            "status": 500,
+            "error_marker": "user not found",
+            "evidence_refs": ["artifact://login.har"],
+        },
+    )
+    monkeypatch.setattr(controller, "_credential_registration_flows", lambda *_args: [])
+    worker = Mock(return_value=workflow_mod.AuthenticationWorkerResult(True))
+    monkeypatch.setattr(controller, "_run_authentication_credential_worker", worker)
+
+    first = controller._perform_authenticated_context_refresh(plan, task, "first")
+    assert first == {
+        "credential_id": "first", "status": "unavailable", "reason": "credential_replacement_unavailable",
+    }
+    store.record_credential_status.assert_called_once()
+
+    # The first invalidation has landed; persisted history now carries a
+    # distinct status, which must not overwrite the preferred attempt.
+    db_status["value"] = "invalid"
+    history["value"] = [{
+        "status": "invalid",
+        "reason": "mapped login endpoint returned HTTP 401",
+        "evidence_refs": ["artifact://history.har"],
+    }]
+
+    second = controller._perform_authenticated_context_refresh(plan, task, "first")
+
+    assert second == {
+        "credential_id": "first", "status": "unavailable", "reason": "credential_replacement_unavailable",
+    }
+    worker.assert_not_called()
+    # Exactly one invalidation total across both refreshes.
+    store.record_credential_status.assert_called_once()
+    store.record_credential_usage.assert_called_once()
+    assert len([
+        event for event in controller.runtime.callback_handler.events
+        if event["type"] == "credential_invalidated"
+    ]) == 1
+    unavailable = [
+        event for event in controller.runtime.callback_handler.events
+        if event["type"] == "credential_replacement_unavailable"
+    ]
+    assert len(unavailable) == 2
+    assert unavailable[1]["status"] == 500
+    assert unavailable[1]["error_marker"] == "user not found"
+    assert unavailable[1]["rejection_reason"] == "mapped login endpoint returned HTTP 500 (user not found)"
+
+
+def test_refresh_process_local_rejection_for_invalid_credential_schedules_replacement_once(monkeypatch):
+    """Already-invalidated + stale process-local attempt: schedule, do not invalidate."""
+    controller, plan, original_task = _refresh_setup_controller(monkeypatch, ("first",))
+    task = replace(
+        original_task,
+        auth_context={"mode": "authenticated", "credential_ids": ["first"]},
+        recovery_context={
+            **original_task.recovery_context,
+            "authentication_worker_attempts": {
+                "first": {"target": "https://target.test", "status": "exhausted", "reason": "credential_rejected"},
+            },
+        },
+    )
+    controller.state.tasks = [task]
+    store = SimpleNamespace(
+        authorize_credential_for_task=Mock(),
+        credential_ids_authorized_by_task=lambda *_args: ["first"],
+        record_credential_status=Mock(),
+        record_credential_usage=Mock(),
+        get_credential=Mock(return_value={"credential_id": "first", "status": "invalid"}),
+        list_credential_history=Mock(return_value=[{
+            "status": "invalid",
+            "reason": "mapped login endpoint returned HTTP 401",
+            "evidence_refs": ["artifact://history.har"],
+        }]),
+    )
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: store)
+    monkeypatch.setattr(workflow_mod, "authentication_context_is_valid", lambda *_args: False)
+    monkeypatch.setattr(
+        workflow_mod,
+        "authentication_attempt_result",
+        lambda *_args: {
+            "outcome": "credential_rejected",
+            "login_url": "https://target.test/login",
+            "status": 500,
+            "error_marker": "user not found",
+            "evidence_refs": ["artifact://login.har"],
+        },
+    )
+    monkeypatch.setattr(controller, "_credential_registration_flows", lambda *_args: [{
+        "target": "https://target.test", "target_id": "target-1",
+        "url": "https://target.test/register", "roles": ("member",),
+    }])
+    worker = Mock(return_value=workflow_mod.AuthenticationWorkerResult(True))
+    monkeypatch.setattr(controller, "_run_authentication_credential_worker", worker)
+
+    result = controller._perform_authenticated_context_refresh(plan, task, "first")
+
+    assert result == {"credential_id": "first", "status": "unavailable", "reason": "credential_replacement_pending"}
+    worker.assert_not_called()
+    store.record_credential_status.assert_not_called()
+    store.record_credential_usage.assert_not_called()
+    scheduled = [
+        event for event in controller.runtime.callback_handler.events
+        if event["type"] == "credential_replacement_scheduled"
+    ]
+    assert len(scheduled) == 1
+    assert scheduled[0]["status"] == 500
+    assert scheduled[0]["error_marker"] == "user not found"
+    assert scheduled[0]["rejection_reason"] == "mapped login endpoint returned HTTP 500 (user not found)"
+    assert len([item for item in controller.state.tasks if item.task_uid.startswith("credential-replacement:")]) == 1
+
+
+def test_current_rejection_attempt_merges_persisted_flag_into_flow_classification(monkeypatch):
+    """Flow-classified rejections must also inherit ``already_invalidated``.
+
+    The classified attempt's truthful status/marker/evidence refs are
+    preferred over the persisted-history values; only the flag is merged.
+    """
+    controller, _plan, original_task = _refresh_setup_controller(monkeypatch, ("first",))
+    task = replace(original_task, recovery_context={
+        **original_task.recovery_context,
+        "authentication_worker_attempts": {
+            "first": {"target": "https://target.test", "status": "exhausted", "reason": "credential_rejected"},
+        },
+    })
+    controller.state.tasks = [task]
+    credential = {
+        "credential_id": "first", "credential_type": "username_password",
+        "role": "member", "target": "https://target.test",
+    }
+    store = SimpleNamespace(
+        get_credential=Mock(return_value={"credential_id": "first", "status": "invalid"}),
+        list_credential_history=Mock(return_value=[{
+            "status": "invalid",
+            "reason": "mapped login endpoint returned HTTP 403 (bad password)",
+            "evidence_refs": ["artifact://history.har"],
+        }]),
+    )
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: store)
+    monkeypatch.setattr(workflow_mod, "authentication_attempt_result", lambda *_args: None)
+    monkeypatch.setattr(
+        workflow_mod,
+        "record_browser_authentication_attempt",
+        lambda *_args: {
+            "outcome": "credential_rejected",
+            "login_url": "https://target.test/login",
+            "status": 500,
+            "error_marker": "user not found",
+            "evidence_refs": ["artifact://login.har"],
+        },
+    )
+
+    attempt = controller._current_rejection_attempt(
+        task, credential, flows=({"login_url": "https://target.test/login"},),
+    )
+
+    assert attempt is not None
+    assert attempt["outcome"] == "credential_rejected"
+    assert attempt["already_invalidated"] is True
+    assert attempt["status"] == 500
+    assert attempt["error_marker"] == "user not found"
+    assert attempt["evidence_refs"] == ["artifact://login.har"]
+    assert attempt["login_url"] == "https://target.test/login"
+
+
+@pytest.mark.parametrize(
+    ("attempt", "expected_reason", "expected_marker", "expected_refs"),
+    [
+        ({"status": 401, "evidence_refs": ["artifact://login.har"]},
+         "mapped login endpoint returned HTTP 401", "", ["artifact://login.har"]),
+        ({"status": 403, "error_marker": "invalid password", "evidence_refs": []},
+         "mapped login endpoint returned HTTP 403 (invalid password)", "invalid password", []),
+        ({"status": 500, "error_marker": "User not found"},
+         "mapped login endpoint returned HTTP 500 (user not found)", "user not found", []),
+        ({"error_marker": "invalid credentials", "evidence_refs": ["artifact://login.har"]},
+         "mapped login endpoint rejected credential (invalid credentials)",
+         "invalid credentials", ["artifact://login.har"]),
+        ({}, "mapped login endpoint rejected credential", "", []),
+        ({"status": True, "error_marker": ""}, "mapped login endpoint rejected credential", "", []),
+        ({"status": "500", "error_marker": "user not found"},
+         "mapped login endpoint rejected credential (user not found)", "user not found", []),
+        ({"status": 500, "error_marker": "  ", "evidence_refs": None},
+         "mapped login endpoint returned HTTP 500", "", []),
+    ],
+)
+def test_invalidate_rejected_credential_uses_actual_status_and_marker(
+    monkeypatch, attempt, expected_reason, expected_marker, expected_refs,
+):
+    plan = replace(_plan(), targets=[OperationTarget("target-1", "https://target.test", "network")])
+    task = Task(task_uid="auth-task", title="Auth", objective="Auth", phase=1, status="active")
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(), budget=BudgetConfig(max_duration_minutes=60), state_store=FakeState(plan, [task]),
+    )
+    store = SimpleNamespace(record_credential_status=Mock(), record_credential_usage=Mock())
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: store)
+
+    controller._invalidate_rejected_credential(
+        task,
+        {"credential_id": "credential-1", "target": "https://target.test", "role": "member"},
+        attempt,
+    )
+
+    store.record_credential_status.assert_called_once_with(
+        "OP_TEST", "credential-1", "invalid", "operation", expected_reason, expected_refs,
+    )
+    store.record_credential_usage.assert_called_once_with(
+        "OP_TEST", "credential-1", task_uid=task.task_uid, outcome="failed", evidence_refs=expected_refs,
+    )
+    event = [
+        item for item in controller.runtime.callback_handler.events if item["type"] == "credential_invalidated"
+    ][-1]
+    assert event["reason"] == expected_reason
+    assert event["error_marker"] == expected_marker
+    assert event["evidence_refs"] == expected_refs
 
 
 def test_authentication_setup_persists_only_valid_credential_subset():
@@ -1797,7 +2788,7 @@ def test_default_structured_runner_passes_schema_and_returns_validated_payload(m
 
     assert output == {"approved": True, "feedback": []}
     assert seen["prompt"] == "prompt"
-    assert seen["model"].__name__ == "CritiqueOutput"
+    assert seen["model"].__name__ == "PlanCritiqueOutput"
     assert cleanup_calls == ["cleanup"]
 
 
@@ -3067,6 +4058,20 @@ def test_controller_binds_later_editor_artifact_to_subject_matched_request(monke
     assert controller._resolve_controller_execution_evidence(plan, task, criterion, [request, editor]) == {
         "criterion-1-execution-1": ["artifact:artifacts/root-response.txt"]
     }
+    snapshot_criterion = replace(criterion, execution_requirements=[
+        replace(criterion.execution_requirements[0], capabilities=("request",)),
+    ])
+    snapshot_task = replace(task, acceptance=replace(
+        task.acceptance, basis=replace(task.acceptance.basis, kind="snapshot", procedure=None),
+        manifest_hash="", frozen_at=None, criteria=[snapshot_criterion],
+    ))
+    assert controller._resolve_controller_execution_evidence(
+        plan, snapshot_task, snapshot_criterion, [request, editor],
+    ) == {"criterion-1-execution-1": ["artifact:artifacts/root-response.txt"]}
+    assert controller._resolve_controller_execution_evidence(
+        plan, snapshot_task, snapshot_criterion, [editor],
+    ) == {}
+
     assert controller._valid_required_output_artifact_refs(
         plan,
         task,
@@ -3075,7 +4080,7 @@ def test_controller_binds_later_editor_artifact_to_subject_matched_request(monke
     ) == []
 
 
-def test_execution_recovery_tools_exclude_shell_when_contract_is_request_only():
+def test_execution_recovery_tools_preserve_authorized_request_providers():
     plan = OperationPlan(
         objective="assess",
         current_phase=1,
@@ -3121,7 +4126,7 @@ def test_execution_recovery_tools_exclude_shell_when_contract_is_request_only():
         [_tool("http_request"), _tool("shell"), _tool("editor"), _tool("runtime_request_tool")],
     )
 
-    assert [tool.__name__ for tool in tools] == ["http_request", "editor", "runtime_request_tool"]
+    assert [tool.__name__ for tool in tools] == ["http_request", "shell", "editor", "runtime_request_tool"]
 
 
 def test_credential_provisioning_recovery_preserves_registration_capabilities():
@@ -4026,9 +5031,11 @@ def test_execution_analysis_ignores_incidental_urls_and_prior_task_artifact(exec
 def test_execution_recovery_assembled_prompt_reuses_acquisition_and_matches_available_tools(execution_binding_case, mode):
     from modules.agents.prompt_context import fit_task_prompt
 
-    controller, plan, task, _criterion, producer, analysis, _root, _events = execution_binding_case
+    controller, plan, task, criterion, producer, analysis, _root, _events = execution_binding_case
     if mode == "unbound":
         analysis = replace(analysis, structured_input={"source_artifact": "artifact:artifacts/unrelated.txt"})
+    controller._resolve_controller_execution_evidence(plan, task, criterion, [producer, analysis])
+    task = next(item for item in controller.state.list_tasks() if item.task_uid == task.task_uid)
     prompt = controller._execution_prerequisite_recovery_prompt(
         plan, task, [], next_cycle=2, tool_outcomes=[producer, analysis],
     )
@@ -4037,17 +5044,89 @@ def test_execution_recovery_assembled_prompt_reuses_acquisition_and_matches_avai
     assembled = controller.runtime.system_prompt + "\n" + prompt + "\n" + contract
     fitted = fit_task_prompt(assembled + "\n## Task history\n" + "advisory " * 1000,
                              "", [], "", len(assembled) + 500, 0, lambda _details: None, estimate_input=len)
-    assert "execution_bindings[1]" in fitted
-    assert "missing_capabilities" in fitted and "acquire" in fitted
+    assert "Assigned authentication requirement:" in fitted
+    assert "phase instructions do not add authentication or comparison work" in fitted
+    assert "Missing request inputs and identities:" in fitted
+    assert "leave execution unresolved" in fitted
+    assert f"execution_bindings[{1 if mode == 'unbound' else 0}]" in fitted
+    assert "missing_capabilities" in fitted
+    if mode == "unbound":
+        assert "acquire" in fitted
     assert "Reuse matched acquisition and analysis" in fitted
     assert "The controller owns acceptance reconciliation for this turn" in fitted
     assert "For the assigned task, call `record_task_acceptance`" not in fitted
     assert "when record_task_acceptance is called" not in fitted
-    row = next(line.strip().split(",", 3) for line in fitted.splitlines() if line.startswith("  proof,"))
     if mode == "unbound":
-        assert row[1:3] == ['["request"]', '["analyze"]']
+        assert "missing_capability" in fitted and "acquire" in fitted
     else:
-        assert "analyze" in row[1] and "request" in row[1] and row[2] == "[]"
+        assert "  proof," not in fitted
+
+
+
+def test_recovery_capability_gap_preserves_runtime_providers(execution_binding_case):
+    controller, _plan, task, *_ = execution_binding_case
+    required = {capability for criterion in task.acceptance.criteria
+                for requirement in criterion.execution_requirements for capability in requirement.capabilities}
+    assert set(controller._missing_recovery_capabilities(task, [])) == required
+    assert set(controller._missing_recovery_capabilities(task, [_tool("editor")])) == required
+    assert controller._missing_recovery_capabilities(task, [_tool("runtime_mcp_provider")]) == []
+    assert controller._missing_recovery_capabilities(task, [_tool("http_request"), _tool("python_repl")]) == []
+
+
+def test_request_contract_repair_is_bounded_and_deduplicated(execution_binding_case):
+    controller, _plan, task, *_ = execution_binding_case
+    assert controller._schedule_request_contract_repair(task) is None
+    task = replace(task, recovery_context={"request_usage_mismatches": [{
+        "usage_id": "usage-A", "contract_diagnostics": [{"reason": "undeclared_path_placeholder"}],
+        "evidence_refs": [],
+    }]})
+    frozen = task.acceptance.to_dict()
+    repair = controller._schedule_request_contract_repair(task)
+    assert repair.acceptance.basis.procedure.output_kind == "inventory_manifest"
+    assert repair.target_ids == task.target_ids
+    assert repair.replacement_of is None
+    assert task.acceptance.to_dict() == frozen
+    assert controller._schedule_request_contract_repair(task).task_uid == repair.task_uid
+    assert controller._schedule_request_contract_repair(repair) is None
+
+
+@pytest.mark.parametrize("outcome", ["resolved", "unchanged", "ambiguous", "unreadable"])
+def test_contract_repair_successor_uses_new_snapshot(execution_binding_case, monkeypatch, outcome):
+    controller, _plan, task, *_ = execution_binding_case
+    task = replace(task, acceptance=replace(task.acceptance, manifest_hash="", basis=AcceptanceBasis(
+        kind="snapshot", description="Frozen request", source_refs=("artifact:old.json",),
+        snapshot_hash="a" * 64, item_ids=("old",),
+    )))
+    controller.state.store_task(task)
+    repair = replace(task, task_uid="repair", status="done", evidence=["artifact:new.json"],
+                     recovery_context={"request_contract_repair_of": task.task_uid})
+    controller.state.store_task(repair)
+    assert controller._complete_request_contract_repair(task) is None
+    old = {"items": [{"id": "old", "target_id": "target", "attributes": {"endpoint_group": "group"}}]}
+    new = {"items": [{"id": "new", "target_id": "target", "attributes": {
+        "endpoint_group": "group", "request_usage": {"method": "GET", "url": "https://target.test/users"},
+        "usage_evidence": [{"kind": "client_source"}],
+    }}]}
+    def load(ref):
+        if outcome == "unreadable":
+            raise OSError("Unavailable source")
+        if ref == "artifact:old.json":
+            return old, "a" * 64
+        if outcome == "ambiguous":
+            return {"items": []}, "b" * 64
+        return new, ("a" if outcome == "unchanged" else "b") * 64
+
+    monkeypatch.setattr(workflow_mod, "_load_inventory_manifest", load)
+    successor = controller._complete_request_contract_repair(repair)
+    if outcome != "resolved":
+        assert successor is None
+        return
+    assert successor.replacement_of == task.task_uid
+    assert successor.acceptance.basis.snapshot_hash == "b" * 64
+    assert successor.acceptance.basis.item_ids == ("new",)
+    assert successor.evidence == [] and successor.auth_context == {}
+    assert task.acceptance.basis.snapshot_hash == "a" * 64
+    assert controller._complete_request_contract_repair(repair).task_uid == successor.task_uid
 
 
 @pytest.mark.parametrize("path,expected", [
@@ -4324,11 +5403,668 @@ def test_controller_links_inventory_converter_to_subject_bound_recon_execution(m
         input_summary='{"source_artifact":"artifact:artifacts/recon.json"}',
         output_summary="artifact:artifacts/inventory.json",
         artifact_refs=("artifact:artifacts/inventory.json",),
+        artifact_lineage=(ArtifactLineageLink(
+            input_ref="artifact:artifacts/recon.json",
+            output_ref="artifact:artifacts/inventory.json",
+            producer_role=INVENTORY_CONVERSION,
+        ),),
     )
 
     resolved = controller._resolve_controller_execution_evidence(plan, task, criterion, [recon, converter])
 
     assert resolved == {"criterion-1-execution-1": ["artifact:artifacts/inventory.json"]}
+
+
+def _inventory_chain_context(monkeypatch, tmp_path, *, inventory_valid=True):
+    plan = OperationPlan(
+        objective="assess", current_phase=1, total_phases=1,
+        phases=[PlanPhase(id=1, title="Inventory", status="active")],
+        targets=[OperationTarget("target-1", "http://target.test", "network")],
+    )
+    task = TaskModel(
+        task_uid="inventory-chain", title="Create inventory", objective="Create inventory",
+        phase=1, status="active", target_ids=["target-1"], acceptance=_acceptance(),
+    )
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(), budget=BudgetConfig(max_duration_minutes=60),
+        state_store=FakeState(plan, tasks=[task]),
+    )
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    monkeypatch.setattr(workflow_mod, "_operation_output_root", lambda: str(tmp_path))
+    monkeypatch.setattr(
+        workflow_mod, "_artifact_path_from_ref",
+        lambda reference: str(tmp_path / reference.removeprefix("artifact:")),
+    )
+
+    def load(_plan, reference):
+        if inventory_valid and reference == "artifact:artifacts/inventory.json":
+            return {"schema_version": 1, "items": [{}], "unassessed_gaps": []}, "digest"
+        raise ValueError("not an inventory manifest")
+
+    monkeypatch.setattr(controller, "_load_controller_inventory_manifest", load)
+
+    def write(name, content):
+        path = artifacts / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+        return f"artifact:artifacts/{name}"
+
+    return SimpleNamespace(
+        controller=controller, plan=plan, task=task, artifacts=artifacts, write=write,
+        digest=lambda content: hashlib.sha256(content.encode("utf-8")).hexdigest(),
+    )
+
+
+def _chain_outcome(sequence, tool_use_id, tool_name, lineage=(), *, success=True, artifact_refs=(),
+                   invocation_context=None, input_summary="", output_summary=""):
+    return ToolOutcome(
+        sequence=sequence, tool_use_id=tool_use_id, tool_name=tool_name, success=success,
+        correctable=False, input_summary=input_summary, output_summary=output_summary,
+        artifact_refs=tuple(artifact_refs), artifact_lineage=tuple(lineage),
+        invocation_context=invocation_context,
+    )
+
+
+def _inventory_chain_outcomes(context):
+    page_ref = context.write("page.html", "<html>app</html>")
+    app_ref = context.write("app.js", 'const api = "/api/products";')
+    extraction_ref = context.write("extraction.json", '{"spa_routes": []}')
+    inventory_ref = context.write("inventory.json", '{"schema_version": 1, "items": [], "unassessed_gaps": []}')
+    capture = _chain_outcome(1, "capture-1", "browser_get_page_html", [
+        ArtifactLineageLink(output_ref=page_ref, producer_role="browser_capture",
+                            output_digest=context.digest("<html>app</html>"),
+                            subject="http://target.test/"),
+    ], artifact_refs=(page_ref,))
+    fetch = _chain_outcome(2, "fetch-1", "mapping_fetch_artifact", [
+        ArtifactLineageLink(output_ref=app_ref, producer_role="api_acquisition",
+                            output_digest=context.digest('const api = "/api/products";'),
+                            subject="http://target.test/app.js"),
+    ], artifact_refs=(app_ref,))
+    bundle = _chain_outcome(3, "bundle-1", "client_bundle_inventory", [
+        ArtifactLineageLink(input_ref=app_ref, output_ref=extraction_ref, producer_role="bundle_analysis",
+                            input_digest=context.digest('const api = "/api/products";'),
+                            output_digest=context.digest('{"spa_routes": []}'),
+                            subject="http://target.test/"),
+    ], artifact_refs=(extraction_ref,))
+    converter = _chain_outcome(4, "converter-1", "recon_output_to_inventory_manifest", [
+        ArtifactLineageLink(input_ref=extraction_ref, output_ref=inventory_ref,
+                            producer_role=INVENTORY_CONVERSION,
+                            input_digest=context.digest('{"spa_routes": []}'),
+                            output_digest=context.digest('{"schema_version": 1, "items": [], "unassessed_gaps": []}'),
+                            subject="http://target.test/"),
+    ], artifact_refs=(inventory_ref,))
+    matched = [(capture, frozenset({"request"})), (fetch, frozenset({"request"}))]
+    return capture, fetch, bundle, converter, matched, inventory_ref
+
+
+def test_inventory_chain_browser_capture_fetch_bundle_conversion_validates(monkeypatch, tmp_path):
+    context = _inventory_chain_context(monkeypatch, tmp_path)
+    capture, fetch, bundle, converter, matched, inventory_ref = _inventory_chain_outcomes(context)
+
+    assert context.controller._valid_inventory_output_refs_linked_to_execution(
+        context.plan, context.task, [capture, fetch, bundle, converter], matched, subject_ref="/",
+    ) == [inventory_ref]
+
+
+def test_inventory_chain_rejects_cycle_detached_from_seeds(monkeypatch, tmp_path):
+    context = _inventory_chain_context(monkeypatch, tmp_path)
+    capture, fetch, _bundle, converter, matched, _inventory_ref = _inventory_chain_outcomes(context)
+    loop_ref = context.write("loop.json", "{}")
+    extraction_ref = "artifact:artifacts/extraction.json"
+    loop_a = _chain_outcome(3, "loop-a", "bundle_analysis", [
+        ArtifactLineageLink(input_ref=extraction_ref, output_ref=loop_ref, producer_role="bundle_analysis"),
+    ])
+    loop_b = _chain_outcome(4, "loop-b", "bundle_analysis", [
+        ArtifactLineageLink(input_ref=loop_ref, output_ref=extraction_ref, producer_role="bundle_analysis"),
+    ])
+    converter = replace(converter, sequence=5)
+
+    assert context.controller._valid_inventory_output_refs_linked_to_execution(
+        context.plan, context.task, [capture, fetch, loop_a, loop_b, converter], matched, subject_ref="/",
+    ) == []
+
+
+def test_inventory_chain_rejects_output_only_or_text_derived_link(monkeypatch, tmp_path):
+    context = _inventory_chain_context(monkeypatch, tmp_path)
+    capture, fetch, bundle, converter, matched, _inventory_ref = _inventory_chain_outcomes(context)
+    converter = replace(
+        converter, artifact_lineage=(), artifact_refs=("artifact:artifacts/inventory.json",),
+        input_summary='{"source_artifact":"artifact:artifacts/extraction.json"}',
+        output_summary="artifact:artifacts/inventory.json",
+        raw_output_summary="artifact:artifacts/inventory.json",
+    )
+
+    assert context.controller._valid_inventory_output_refs_linked_to_execution(
+        context.plan, context.task, [capture, fetch, bundle, converter], matched, subject_ref="/",
+    ) == []
+
+
+def test_inventory_chain_rejects_shared_filename_input_not_produced_by_seed(monkeypatch, tmp_path):
+    context = _inventory_chain_context(monkeypatch, tmp_path)
+    capture, fetch, bundle, converter, matched, _inventory_ref = _inventory_chain_outcomes(context)
+    context.write("sub/recon.json", "{}")
+    converter = replace(converter, artifact_lineage=(ArtifactLineageLink(
+        input_ref="artifact:artifacts/sub/recon.json", output_ref="artifact:artifacts/inventory.json",
+        producer_role=INVENTORY_CONVERSION,
+    ),))
+
+    assert context.controller._valid_inventory_output_refs_linked_to_execution(
+        context.plan, context.task, [capture, fetch, bundle, converter], matched, subject_ref="/",
+    ) == []
+
+
+def test_inventory_chain_rejects_subject_mismatch(monkeypatch, tmp_path):
+    context = _inventory_chain_context(monkeypatch, tmp_path)
+    capture, fetch, bundle, converter, matched, _inventory_ref = _inventory_chain_outcomes(context)
+    bad_link = replace(bundle.artifact_lineage[0], subject="http://other.test/app.js")
+    bundle = replace(bundle, artifact_lineage=(bad_link,))
+
+    assert context.controller._valid_inventory_output_refs_linked_to_execution(
+        context.plan, context.task, [capture, fetch, bundle, converter], matched, subject_ref="/",
+    ) == []
+
+
+def test_inventory_chain_rejects_identity_mismatch(monkeypatch, tmp_path):
+    context = _inventory_chain_context(monkeypatch, tmp_path)
+    capture, fetch, bundle, converter, matched, _inventory_ref = _inventory_chain_outcomes(context)
+    converter = replace(converter, invocation_context={"authentication": [{
+        "operation_id": "OP_OTHER", "task_uid": context.task.task_uid, "credential_id": "A",
+        "target": "http://target.test", "input": {},
+    }]})
+
+    assert context.controller._valid_inventory_output_refs_linked_to_execution(
+        context.plan, context.task, [capture, fetch, bundle, converter], matched, subject_ref="/",
+    ) == []
+
+
+def test_inventory_chain_rejects_schema_invalid_conversion(monkeypatch, tmp_path):
+    context = _inventory_chain_context(monkeypatch, tmp_path, inventory_valid=False)
+    capture, fetch, bundle, converter, matched, _inventory_ref = _inventory_chain_outcomes(context)
+
+    assert context.controller._valid_inventory_output_refs_linked_to_execution(
+        context.plan, context.task, [capture, fetch, bundle, converter], matched, subject_ref="/",
+    ) == []
+
+
+def test_inventory_chain_rejects_hash_mismatch(monkeypatch, tmp_path):
+    context = _inventory_chain_context(monkeypatch, tmp_path)
+    capture, fetch, bundle, converter, matched, _inventory_ref = _inventory_chain_outcomes(context)
+    bad_link = replace(bundle.artifact_lineage[0], output_digest="0" * 64)
+    bundle = replace(bundle, artifact_lineage=(bad_link,))
+
+    assert context.controller._valid_inventory_output_refs_linked_to_execution(
+        context.plan, context.task, [capture, fetch, bundle, converter], matched, subject_ref="/",
+    ) == []
+
+
+def test_inventory_chain_retains_minimum_sequence_for_duplicate_producer(monkeypatch, tmp_path):
+    context = _inventory_chain_context(monkeypatch, tmp_path)
+    capture, fetch, _bundle, _converter, matched, inventory_ref = _inventory_chain_outcomes(context)
+    app_ref = "artifact:artifacts/app.js"
+    shared_ref = "artifact:artifacts/extraction.json"
+    # A high-sequence matched seed trusts the shared reference first in the seed phase.
+    high_seed = _chain_outcome(9, "high-seed-1", "bundle_analysis", [
+        ArtifactLineageLink(output_ref=shared_ref, producer_role="bundle_analysis",
+                            output_digest=context.digest('{"spa_routes": []}'),
+                            subject="http://target.test/"),
+    ], artifact_refs=(shared_ref,))
+    # A lower-sequence hop also produces the shared reference from a trusted seed.
+    low_hop = _chain_outcome(3, "low-hop-1", "bundle_analysis", [
+        ArtifactLineageLink(input_ref=app_ref, output_ref=shared_ref, producer_role="bundle_analysis",
+                            input_digest=context.digest('const api = "/api/products";'),
+                            output_digest=context.digest('{"spa_routes": []}'),
+                            subject="http://target.test/"),
+    ], artifact_refs=(shared_ref,))
+    # The consumer is sequenced between the low hop and the high seed.
+    converter = _chain_outcome(5, "converter-1", "recon_output_to_inventory_manifest", [
+        ArtifactLineageLink(input_ref=shared_ref, output_ref=inventory_ref,
+                            producer_role=INVENTORY_CONVERSION,
+                            input_digest=context.digest('{"spa_routes": []}'),
+                            output_digest=context.digest(
+                                '{"schema_version": 1, "items": [], "unassessed_gaps": []}'),
+                            subject="http://target.test/"),
+    ], artifact_refs=(inventory_ref,))
+
+    assert context.controller._valid_inventory_output_refs_linked_to_execution(
+        context.plan, context.task, [capture, fetch, low_hop, converter, high_seed],
+        [*matched, (high_seed, frozenset({"request"}))], subject_ref="/",
+    ) == [inventory_ref]
+
+
+def test_inventory_chain_accepts_anchored_cycle_to_trusted_seed(monkeypatch, tmp_path):
+    context = _inventory_chain_context(monkeypatch, tmp_path)
+    capture, fetch, bundle, converter, matched, inventory_ref = _inventory_chain_outcomes(context)
+    loop_ref = context.write("loop.json", "{}")
+    loop_a = _chain_outcome(3, "loop-a", "bundle_analysis", [
+        ArtifactLineageLink(input_ref="artifact:artifacts/app.js", output_ref=loop_ref,
+                            producer_role="bundle_analysis",
+                            input_digest=context.digest('const api = "/api/products";'),
+                            output_digest=context.digest("{}")),
+    ])
+    # The loop returns to the already-trusted seed reference instead of a detached cycle.
+    loop_b = _chain_outcome(4, "loop-b", "bundle_analysis", [
+        ArtifactLineageLink(input_ref=loop_ref, output_ref="artifact:artifacts/app.js",
+                            producer_role="bundle_analysis",
+                            input_digest=context.digest("{}"),
+                            output_digest=context.digest('const api = "/api/products";')),
+    ])
+    bundle = replace(bundle, sequence=5)
+    converter = replace(converter, sequence=6)
+
+    assert context.controller._valid_inventory_output_refs_linked_to_execution(
+        context.plan, context.task, [capture, fetch, loop_a, loop_b, bundle, converter], matched,
+        subject_ref="/",
+    ) == [inventory_ref]
+
+
+def test_inventory_chain_rejects_consumer_sequenced_before_producer(monkeypatch, tmp_path):
+    context = _inventory_chain_context(monkeypatch, tmp_path)
+    capture, fetch, bundle, converter, matched, _inventory_ref = _inventory_chain_outcomes(context)
+    # The converter (sequence 4) is sequenced before the bundle producer (sequence 5).
+    bundle = replace(bundle, sequence=5)
+
+    assert context.controller._valid_inventory_output_refs_linked_to_execution(
+        context.plan, context.task, [capture, fetch, bundle, converter], matched, subject_ref="/",
+    ) == []
+
+
+def test_inventory_chain_rejects_input_digest_mismatch(monkeypatch, tmp_path):
+    context = _inventory_chain_context(monkeypatch, tmp_path)
+    capture, fetch, bundle, converter, matched, _inventory_ref = _inventory_chain_outcomes(context)
+    bad_link = replace(bundle.artifact_lineage[0], input_digest="0" * 64)
+    bundle = replace(bundle, artifact_lineage=(bad_link,))
+
+    assert context.controller._valid_inventory_output_refs_linked_to_execution(
+        context.plan, context.task, [capture, fetch, bundle, converter], matched, subject_ref="/",
+    ) == []
+
+
+def test_inventory_chain_rejects_failed_downstream_outcome(monkeypatch, tmp_path):
+    context = _inventory_chain_context(monkeypatch, tmp_path)
+    capture, fetch, bundle, converter, matched, _inventory_ref = _inventory_chain_outcomes(context)
+    bundle = replace(bundle, success=False)
+
+    assert context.controller._valid_inventory_output_refs_linked_to_execution(
+        context.plan, context.task, [capture, fetch, bundle, converter], matched, subject_ref="/",
+    ) == []
+
+
+def test_inventory_chain_rejects_cross_operation_input(monkeypatch, tmp_path):
+    context = _inventory_chain_context(monkeypatch, tmp_path)
+    capture, fetch, bundle, converter, matched, _inventory_ref = _inventory_chain_outcomes(context)
+    outside = tmp_path.parent / "inventory-chain-outside.json"
+    outside.write_text("{}", encoding="utf-8")
+    converter = replace(converter, artifact_lineage=(ArtifactLineageLink(
+        input_ref=f"artifact:{outside}", output_ref="artifact:artifacts/inventory.json",
+        producer_role=INVENTORY_CONVERSION,
+    ),))
+
+    assert context.controller._valid_inventory_output_refs_linked_to_execution(
+        context.plan, context.task, [capture, fetch, bundle, converter], matched, subject_ref="/",
+    ) == []
+
+
+def test_inventory_chain_accepts_absolute_seed_reference(monkeypatch, tmp_path):
+    context = _inventory_chain_context(monkeypatch, tmp_path)
+    capture, fetch, bundle, converter, matched, inventory_ref = _inventory_chain_outcomes(context)
+    fetch = replace(fetch, artifact_lineage=(),
+                    artifact_refs=(f"artifact:{context.artifacts / 'app.js'}",))
+
+    assert context.controller._valid_inventory_output_refs_linked_to_execution(
+        context.plan, context.task, [capture, fetch, bundle, converter], matched, subject_ref="/",
+    ) == [inventory_ref]
+
+
+def test_inventory_chain_rejects_unknown_target_and_non_url_subjects(monkeypatch, tmp_path):
+    context = _inventory_chain_context(monkeypatch, tmp_path)
+    capture, fetch, bundle, converter, matched, _inventory_ref = _inventory_chain_outcomes(context)
+
+    assert context.controller._valid_inventory_output_refs_linked_to_execution(
+        context.plan, context.task, [capture, fetch, bundle, converter], matched,
+        subject_ref="target:target-99",
+    ) == []
+    bad_link = replace(bundle.artifact_lineage[0], subject="filesystem:/workspace/source")
+    bundle = replace(bundle, artifact_lineage=(bad_link,))
+    assert context.controller._valid_inventory_output_refs_linked_to_execution(
+        context.plan, context.task, [capture, fetch, bundle, converter], matched, subject_ref="/",
+    ) == []
+
+
+def test_inventory_chain_browser_downstream_uses_current_identity_helper(monkeypatch, tmp_path):
+    context = _inventory_chain_context(monkeypatch, tmp_path)
+    capture, fetch, bundle, converter, matched, inventory_ref = _inventory_chain_outcomes(context)
+    task = replace(context.task, auth_context={"mode": "authenticated", "credential_ids": ["A"]})
+    bundle = replace(bundle, tool_name="browser_get_page_html")
+    monkeypatch.setattr(context.controller, "_browser_identity_is_current_for_all_bound",
+                        Mock(return_value=False))
+
+    assert context.controller._valid_inventory_output_refs_linked_to_execution(
+        context.plan, task, [capture, fetch, bundle, converter], matched, subject_ref="/",
+    ) == []
+    monkeypatch.setattr(context.controller, "_browser_identity_is_current_for_all_bound",
+                        Mock(return_value=True))
+
+    assert context.controller._valid_inventory_output_refs_linked_to_execution(
+        context.plan, task, [capture, fetch, bundle, converter], matched, subject_ref="/",
+    ) == [inventory_ref]
+
+
+def _browser_observation_chain(context):
+    page_ref = context.write("browser_page.html", "<html>private</html>")
+    har_ref = context.write("navigation.har", '{"log": {"entries": []}}')
+    inventory_ref = context.write(
+        "inventory.json", '{"schema_version": 1, "items": [], "unassessed_gaps": []}')
+    subject = "http://target.test/"
+    goto = _chain_outcome(1, "goto-1", "browser_goto_url", [
+        ArtifactLineageLink(output_ref=har_ref, producer_role="browser_capture",
+                            output_digest=context.digest('{"log": {"entries": []}}'), subject=subject),
+        ArtifactLineageLink(output_ref=page_ref, producer_role="browser_capture",
+                            output_digest=context.digest("<html>private</html>"), subject=subject),
+    ], artifact_refs=(page_ref, har_ref))
+    converter = _chain_outcome(2, "observation-1", "inventory_from_browser_observations", [
+            ArtifactLineageLink(input_ref=page_ref, output_ref=inventory_ref,
+                                producer_role=INVENTORY_CONVERSION,
+                                input_digest=context.digest("<html>private</html>"),
+                                output_digest=context.digest(
+                                    '{"schema_version": 1, "items": [], "unassessed_gaps": []}'),
+                                subject=subject),
+            ArtifactLineageLink(input_ref=har_ref, output_ref=inventory_ref,
+                                producer_role=INVENTORY_CONVERSION,
+                                input_digest=context.digest('{"log": {"entries": []}}'),
+                                output_digest=context.digest(
+                                    '{"schema_version": 1, "items": [], "unassessed_gaps": []}'),
+                                subject=subject),
+        ], artifact_refs=(inventory_ref,))
+    return [goto, converter], [(goto, frozenset({"request"}))], inventory_ref
+
+
+def test_browser_observation_lineage_accepted_from_subject_matched_goto(monkeypatch, tmp_path):
+    context = _inventory_chain_context(monkeypatch, tmp_path)
+    outcomes, matched, inventory_ref = _browser_observation_chain(context)
+    assert context.controller._valid_inventory_output_refs_linked_to_execution(
+        context.plan, context.task, outcomes, matched, subject_ref="/",
+    ) == [inventory_ref]
+
+
+def test_browser_observation_lineage_rejected_without_matched_goto(monkeypatch, tmp_path):
+    context = _inventory_chain_context(monkeypatch, tmp_path)
+    outcomes, _matched, _inventory_ref = _browser_observation_chain(context)
+    converter = outcomes[-1]
+    # The conversion alone (analyze only) is not a trusted seed.
+    assert context.controller._valid_inventory_output_refs_linked_to_execution(
+        context.plan, context.task, outcomes, [], subject_ref="/",
+    ) == []
+    assert context.controller._valid_inventory_output_refs_linked_to_execution(
+        context.plan, context.task, outcomes, [(converter, frozenset({"analyze"}))], subject_ref="/",
+    ) == []
+
+
+def test_browser_observation_lineage_rejected_with_stale_identity_generation(monkeypatch, tmp_path):
+    context = _inventory_chain_context(monkeypatch, tmp_path)
+    task = replace(context.task, auth_context={"mode": "authenticated", "credential_ids": ["A"]})
+    page_ref = context.write("browser_page.html", "<html>private</html>")
+    har_ref = context.write("navigation.har", '{"log": {"entries": []}}')
+    inventory_ref = context.write(
+        "inventory.json", '{"schema_version": 1, "items": [], "unassessed_gaps": []}')
+    subject = "http://target.test/"
+    goto = _chain_outcome(1, "goto-1", "browser_goto_url", [
+        ArtifactLineageLink(output_ref=har_ref, producer_role="browser_capture",
+                            output_digest=context.digest('{"log": {"entries": []}}'), subject=subject),
+    ], artifact_refs=(har_ref,))
+    page_hop = _chain_outcome(2, "page-1", "browser_get_page_html", [
+        ArtifactLineageLink(input_ref=har_ref, output_ref=page_ref, producer_role="browser_capture",
+                            input_digest=context.digest('{"log": {"entries": []}}'),
+                            output_digest=context.digest("<html>private</html>"), subject=subject),
+    ], artifact_refs=(page_ref,))
+    # The conversion consumes only the browser-hop page, so a stale identity
+    # for that hop leaves its input untrusted.
+    converter = _chain_outcome(3, "observation-1", "inventory_from_browser_observations", [
+        ArtifactLineageLink(input_ref=page_ref, output_ref=inventory_ref,
+                            producer_role=INVENTORY_CONVERSION,
+                            input_digest=context.digest("<html>private</html>"),
+                            output_digest=context.digest(
+                                '{"schema_version": 1, "items": [], "unassessed_gaps": []}'),
+                            subject=subject),
+    ], artifact_refs=(inventory_ref,))
+    outcomes = [goto, page_hop, converter]
+    matched = [(goto, frozenset({"request"}))]
+    monkeypatch.setattr(context.controller, "_browser_identity_is_current_for_all_bound",
+                        Mock(return_value=False))
+    assert context.controller._valid_inventory_output_refs_linked_to_execution(
+        context.plan, task, outcomes, matched, subject_ref="/",
+    ) == []
+    monkeypatch.setattr(context.controller, "_browser_identity_is_current_for_all_bound",
+                        Mock(return_value=True))
+    assert context.controller._valid_inventory_output_refs_linked_to_execution(
+        context.plan, task, outcomes, matched, subject_ref="/",
+    ) == [inventory_ref]
+
+
+def test_browser_observation_tool_has_analyze_capability_only():
+    from modules.agents.multi_agent_workflow import _TOOL_EXECUTION_CAPABILITIES
+
+    assert _TOOL_EXECUTION_CAPABILITIES["inventory_from_browser_observations"] == {"analyze"}
+    assert "inventory_from_browser_observations" in workflow_mod._PUBLICATION_ONLY_RECOVERY_TOOL_NAMES
+    outcome = _chain_outcome(1, "obs-1", "inventory_from_browser_observations")
+    capabilities = MultiAgentWorkflowController._outcome_execution_capabilities(outcome)
+    assert capabilities == {"analyze"}
+    assert "request" not in capabilities
+
+
+def test_publication_only_recovery_tools_offer_browser_inventory_converter():
+    tools = [
+        _tool(name)
+        for name in (
+            "browser_goto_url", "shell", "record_task_acceptance", "read_artifact",
+            "inventory_from_browser_observations", "recon_output_to_inventory_manifest", "editor",
+        )
+    ]
+
+    selected = MultiAgentWorkflowController._publication_only_recovery_tools(tools)
+
+    assert [tool.__name__ for tool in selected] == [
+        "read_artifact", "inventory_from_browser_observations",
+        "recon_output_to_inventory_manifest", "editor",
+    ]
+
+
+def test_execution_recovery_tools_offer_browser_inventory_converter_for_interactive_procedure():
+    plan = OperationPlan(
+        objective="assess", current_phase=1, total_phases=1,
+        phases=[PlanPhase(id=1, title="Inventory", status="active")],
+        targets=[OperationTarget("target-1", "http://target.test", "network")],
+    )
+    task = TaskModel(
+        task_uid="interactive-recovery-tools", title="Explore", objective="Explore",
+        phase=1, status="active", target_ids=["target-1"],
+        acceptance=AcceptanceContract(
+            mode="outcome",
+            basis=AcceptanceBasis(
+                kind="procedure", description="Interactive discovery",
+                source_refs=("target:target-1",),
+                procedure=DiscoveryProcedure(
+                    methods=("browser", "analyze"),
+                    limits={"max_depth": 2, "max_items": 500, "max_duration_minutes": 2,
+                            "max_elapsed_duration_minutes": 10},
+                    stop_condition="first_limit_reached", gap_policy="record_unassessed",
+                    output_kind="inventory_manifest",
+                ),
+            ),
+            criteria=[AcceptanceCriterion(
+                id="interactive-discovery", description="Exercise assigned client surface",
+                evidence_requirements=[EvidenceRequirement(kind="inventory_manifest")],
+            )],
+        ),
+    )
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(), budget=BudgetConfig(max_duration_minutes=60),
+        state_store=FakeState(plan, tasks=[task]),
+    )
+
+    tools = controller._execution_recovery_tools(
+        plan, task, [_tool("browser_goto_url"), _tool("inventory_from_browser_observations"), _tool("shell")],
+    )
+
+    # Browser navigation is analyze/request execution, not publication; the
+    # converter is analyze-only and remains available for retained captures.
+    assert [tool.__name__ for tool in tools] == [
+        "inventory_from_browser_observations", "shell",
+    ]
+
+
+def test_real_browser_inventory_output_resolves_interactive_requirement(monkeypatch, tmp_path):
+    """A manifest produced by the real tool from goto captures must validate.
+
+    Regression for OP_20261216_221815: the converter recorded the canonical
+    inventory digest from ``write_inventory_manifest`` while the lineage
+    check compared only the raw file hash, so a valid lineage-bound manifest
+    was reported as ``missing_or_invalid``.
+    """
+
+    subject = "http://target.test/private"
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    page_path = artifacts / "browser_page.html"
+    page_path.write_text('<a href="/private">Private</a>', encoding="utf-8")
+    har_path = artifacts / "navigation.har"
+    har_path.write_text(json.dumps({"log": {"entries": [
+        {"request": {"method": "GET", "url": subject}, "response": {"status": 200}},
+    ]}}), encoding="utf-8")
+    for module_obj in (artifact_mod, memory_mod, workflow_mod):
+        monkeypatch.setattr(module_obj, "_operation_output_root", lambda: str(tmp_path))
+    monkeypatch.setattr(
+        workflow_mod, "_artifact_path_from_ref",
+        lambda reference: str(tmp_path / reference.removeprefix("artifact:")),
+    )
+    monkeypatch.setattr(
+        browser_inventory_tool, "resolve_inventory_target",
+        lambda target, target_id="target-1": ("http://target.test", target_id),
+    )
+    monkeypatch.setattr(browser_inventory_tool, "_active_interactive_task", lambda: SimpleNamespace(
+        recovery_context={"interactive_discovery": {"url": subject}},
+        auth_context={"mode": "authenticated", "credential_ids": ["cred-1"]},
+        target_ids=["target-1"],
+    ))
+    monkeypatch.setattr("modules.tools.browser.browser_identity_generation", lambda: 1, raising=False)
+
+    result = json.loads(browser_inventory_tool.inventory_from_browser_observations(
+        har_artifacts=["artifact:artifacts/navigation.har"],
+        html_artifacts=["artifact:artifacts/browser_page.html"],
+        output_file="artifacts/inventory.json",
+    ))
+    converter_lineage = extract_artifact_lineage(json.dumps(result))
+    assert converter_lineage
+    goto_lineage = tuple(
+        link
+        for marker in (
+            browser_mod._browser_capture_marker(str(har_path), subject),
+            browser_mod._browser_capture_marker(str(page_path), subject),
+        )
+        for link in extract_artifact_lineage(marker)
+    )
+    assert goto_lineage
+
+    plan = OperationPlan(
+        objective="assess", current_phase=1, total_phases=1,
+        phases=[PlanPhase(id=1, title="Inventory", status="active")],
+        targets=[OperationTarget("target-1", "http://target.test", "network")],
+    )
+    requirement = ExecutionRequirement(
+        id="interactive-discovery-execution", description="Navigate the assigned authenticated UI",
+        subject_ref=subject, capabilities=("request",),
+    )
+    criterion = AcceptanceCriterion(
+        id="interactive-discovery", description="Exercise assigned client surface",
+        evidence_requirements=(EvidenceRequirement(kind="durable_evidence"),
+                               EvidenceRequirement(kind="inventory_manifest")),
+        execution_requirements=(requirement,),
+    )
+    task = TaskModel(
+        task_uid="interactive-adaptive:repro", title="Explore", objective="Explore",
+        phase=1, status="active", target_ids=["target-1"],
+        auth_context={"mode": "authenticated", "credential_ids": ["cred-1"]},
+        acceptance=AcceptanceContract(
+            mode="outcome",
+            basis=AcceptanceBasis(
+                kind="procedure", description="Interactive discovery",
+                source_refs=("target:target-1",),
+                procedure=DiscoveryProcedure(
+                    methods=("browser", "analyze"),
+                    limits={"max_depth": 2, "max_items": 500, "max_duration_minutes": 2,
+                            "max_elapsed_duration_minutes": 10},
+                    stop_condition="first_limit_reached", gap_policy="record_unassessed",
+                    output_kind="inventory_manifest",
+                ),
+            ), criteria=(criterion,),
+        ),
+        recovery_context={
+            "interactive_discovery": {"url": subject, "source_ref": "artifact:artifacts/source.json"},
+            "supplemental_inventory": {"target": "http://target.test", "role": "user"},
+            "phase_task_contract": {"module": "web", "task_role": "mapping"},
+        },
+    )
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(), budget=BudgetConfig(max_duration_minutes=60),
+        state_store=FakeState(plan, tasks=[task]),
+    )
+    monkeypatch.setattr(controller, "_browser_identity_is_current_for_all_bound", Mock(return_value=True))
+    monkeypatch.setattr(controller, "_emit_workflow_event", Mock())
+    monkeypatch.setattr(controller, "_retain_mapping_assessment", Mock(return_value=None))
+
+    goto = ToolOutcome(
+        sequence=1, tool_use_id="goto-1", tool_name="browser_goto_url", success=True, correctable=False,
+        input_summary=json.dumps({"url": subject}), output_summary="HTML content saved",
+        artifact_refs=("artifact:artifacts/browser_page.html", "artifact:artifacts/navigation.har"),
+        artifact_lineage=goto_lineage,
+    )
+    converter = ToolOutcome(
+        sequence=2, tool_use_id="converter-1", tool_name="inventory_from_browser_observations",
+        success=True, correctable=False,
+        input_summary=json.dumps({
+            "har_artifacts": ["artifact:artifacts/navigation.har"],
+            "html_artifacts": ["artifact:artifacts/browser_page.html"],
+            "output_file": "artifacts/inventory.json",
+        }),
+        output_summary=json.dumps(result),
+        artifact_refs=("artifact:artifacts/inventory.json",),
+        artifact_lineage=converter_lineage,
+        structured_input={
+            "har_artifacts": ["artifact:artifacts/navigation.har"],
+            "html_artifacts": ["artifact:artifacts/browser_page.html"],
+            "output_file": "artifacts/inventory.json",
+        },
+    )
+
+    assert controller._resolve_controller_execution_evidence(
+        plan, task, criterion, [goto, converter],
+    ) == {"interactive-discovery-execution": ["artifact:artifacts/inventory.json"]}
+    assert controller._has_valid_required_output(plan, task, [goto, converter]) is True
+
+    # Tampering with the published manifest invalidates both digest forms.
+    manifest_path = artifacts / "inventory.json"
+    manifest_path.write_text(manifest_path.read_text().replace(subject, "http://target.test/tampered"), encoding="utf-8")
+    assert controller._valid_inventory_output_refs_linked_to_execution(
+        plan, task, [goto, converter], [(goto, frozenset({"request"}))], subject_ref=subject,
+    ) == []
+
+
+def test_inventory_chain_rejects_malformed_and_mis_scoped_identity_context(monkeypatch, tmp_path):
+    context = _inventory_chain_context(monkeypatch, tmp_path)
+    capture, fetch, bundle, converter, matched, _inventory_ref = _inventory_chain_outcomes(context)
+    converter = replace(converter, invocation_context={"authentication": "not-a-list"})
+
+    assert context.controller._valid_inventory_output_refs_linked_to_execution(
+        context.plan, context.task, [capture, fetch, bundle, converter], matched, subject_ref="/",
+    ) == []
+    task = replace(context.task, auth_context={"mode": "authenticated", "credential_ids": ["A"]})
+    converter = replace(converter, invocation_context={"authentication": [{
+        "operation_id": "OP_TEST", "task_uid": task.task_uid, "credential_id": "A",
+        "target": "http://other.test", "input": {},
+    }]})
+    assert context.controller._valid_inventory_output_refs_linked_to_execution(
+        context.plan, task, [capture, fetch, bundle, converter], matched, subject_ref="/",
+    ) == []
 
 
 def test_controller_accepts_target_bound_artifact_from_unknown_mcp_producer(monkeypatch, tmp_path):
@@ -6346,6 +8082,9 @@ def test_mapping_review_policy_survives_all_assembled_prompt_paths(worker_flow_c
         assert "Caller candidates are unverified declarations, not resolved operations" in normalized
         assert "Explain limits only when structured analysis status records them" in normalized
         assert "zero resolved operations alone is not failure" in normalized
+        assert "attributes.role_declarations" in normalized
+        assert "Path names alone do not establish roles or access policy" in normalized
+        assert "Missing identities leave assigned mapping coverage incomplete" in normalized
         assert "not prove server execution" in normalized
     evaluator = " ".join(prompts[-2].split())
     assert "review worker compliance, do not execute these instructions" in evaluator
@@ -7270,7 +9009,8 @@ def test_contract_prerequisite_repairs_failed_synthesis_from_retained_recon_evid
     assert repaired.acceptance == failed_synthesis.acceptance
 
 
-def test_web_inventory_synthesis_runs_in_controller_without_prompt_or_executor(monkeypatch):
+@pytest.mark.parametrize("lost_source", [False, True])
+def test_web_inventory_synthesis_runs_in_controller_without_prompt_or_executor(monkeypatch, lost_source):
     plan = OperationPlan(
         objective="assess",
         current_phase=1,
@@ -7340,7 +9080,9 @@ def test_web_inventory_synthesis_runs_in_controller_without_prompt_or_executor(m
         }
 
     monkeypatch.setattr(workflow_mod, "consolidate_recon_artifacts", consolidate)
-    monkeypatch.setattr(controller, "_load_controller_inventory_manifest", lambda *_args: ({"items": [{}, {}]}, "hash"))
+    monkeypatch.setattr(controller, "_load_controller_inventory_manifest", lambda *_args: (
+        {"items": [{}, {}], "mapping_coverage": [{"workstream": "bounded_crawl", "complete": not lost_source,
+          "rejected_sources": [{"source_artifact": "artifact:artifacts/bad.json"}] if lost_source else []}]}, "hash"))
     monkeypatch.setattr(controller, "_build_task_prompt", lambda *_args: pytest.fail("executor prompt must not be built"))
 
     controller._run_task_in_trace(plan, plan.phases[0], synthesis)
@@ -7354,6 +9096,7 @@ def test_web_inventory_synthesis_runs_in_controller_without_prompt_or_executor(m
                 "target_id": "target-1", "target": "https://target.test",
                 "mapping_coverage": [{
                     "workstream": "bounded_crawl", "complete": True,
+                    "source_artifact_refs": ["artifact:artifacts/katana.json"],
                     "tasks": [{"task_uid": "crawl", "status": "done", "reason": None}],
                 }],
             },
@@ -7609,6 +9352,7 @@ def test_controller_baseline_request_installs_scoped_redirect_handler(monkeypatc
         "status": 200,
         "headers": {},
         "body": "baseline",
+        "body_complete": True,
     }
     assert len(handlers) == 1
     assert handlers[0].service == "https://target.test"
@@ -7769,7 +9513,9 @@ def test_web_workflow_baseline_runs_in_controller_without_prompt_or_executor(mon
         "kind": "workflow",
         "target_id": "target-1",
         "value": "Authentication route: https://target.test/login",
-        "attributes": {"client_route": {"url": "https://target.test/login"}},
+        "attributes": {"client_route": {"url": "https://target.test/login"}, "request_usage": {
+            "id": "login", "method": "GET", "url": "https://target.test/login", "parameters": [],
+            "headers": [], "body": {"state": "absent"}}},
     }]}
 
     monkeypatch.setattr(workflow_mod, "_load_inventory_manifest", lambda *_args: (manifest, "inventory-hash"))
@@ -7868,7 +9614,9 @@ def test_controller_authenticated_coverage_reuses_validated_context_without_exec
     monkeypatch.setattr(workflow_mod, "_load_inventory_manifest", lambda *_args: ({"items": [{
         "id": "endpoint-private", "kind": "endpoint", "target_id": "target-1",
         "value": "https://target.test/private",
-        "attributes": {"interaction": {"operations": ["GET"]}},
+        "attributes": {"interaction": {"operations": ["GET"]}, "request_usage": {
+            "id": "private", "method": "GET", "url": "https://target.test/private", "parameters": [],
+            "headers": [], "body": {"state": "absent"}}},
     }]}, "inventory-hash"))
     monkeypatch.setattr(workflow_mod, "_operation_output_root", lambda: str(tmp_path))
     monkeypatch.setattr(memory_mod, "_operation_output_root", lambda: str(tmp_path))
@@ -8559,7 +10307,8 @@ def test_credential_flow_deficits_require_two_usable_credentials_per_role(monkey
     assert deficits == {"user": 0, "admin": 2}
 
 
-def test_web_inventory_synthesis_does_not_retry_unchanged_failed_inputs(monkeypatch):
+@pytest.mark.parametrize("failed_before", [True, False])
+def test_web_inventory_synthesis_does_not_retry_unchanged_failed_inputs(monkeypatch, failed_before):
     plan = OperationPlan(
         objective="assess",
         current_phase=1,
@@ -8614,19 +10363,34 @@ def test_web_inventory_synthesis_does_not_retry_unchanged_failed_inputs(monkeypa
             },
         },
     )
+    if not failed_before:
+        synthesis = replace(synthesis, recovery_context={key: value for key, value in synthesis.recovery_context.items()
+                                                       if key != "controller_inventory_synthesis"})
     state.tasks.append(synthesis)
-    monkeypatch.setattr(
-        workflow_mod,
-        "consolidate_recon_artifacts",
-        lambda *_args, **_kwargs: pytest.fail("unchanged inputs must not be consolidated again"),
-    )
+    diagnostic = {"source_artifact": mapping.evidence[0], "reason": "invalid inventory field"}
+
+    def consolidate(*_args, **_kwargs):
+        if failed_before:
+            pytest.fail("unchanged inputs must not be consolidated again")
+        raise workflow_mod.InventorySynthesisError([diagnostic])
+
+    monkeypatch.setattr(workflow_mod, "consolidate_recon_artifacts", consolidate)
 
     assert controller._run_controller_inventory_synthesis(plan, plan.phases[0], synthesis) is True
     assert next(task for task in state.tasks if task.task_uid == "synthesis").status == "partial_failure"
     assert any(
-        event["type"] == "controller_inventory_synthesis" and event["outcome"] == "unchanged_inputs"
+        event["type"] == "controller_inventory_synthesis"
+        and event["outcome"] == ("unchanged_inputs" if failed_before else "failed")
         for event in runtime.callback_handler.events
     )
+
+
+def test_controller_inventory_correction_bypasses_controller_synthesis():
+    task = Task("correction", "Repair artifact", "Correct retained artifact", phase=1, status="active",
+                recovery_context={"inventory_source_correction_active": True})
+    controller = MultiAgentWorkflowController(runtime=_runtime(), budget=BudgetConfig(max_duration_minutes=60),
+                                            state_store=FakeState(_plan(), tasks=[task]))
+    assert controller._run_controller_inventory_synthesis(_plan(), _plan().phases[0], task) is False
 
 
 def test_contract_prerequisite_failed_recovery_is_not_repeated_without_new_inputs(monkeypatch):
@@ -8725,8 +10489,8 @@ def test_contract_prerequisite_blocks_dependent_task_creation_for_ambiguous_fail
     )
     monkeypatch.setattr(controller, "_create_tasks", lambda *_args: pytest.fail("dependent task creation must not run"))
 
-    with pytest.raises(WorkflowInvariantError, match="Task creation for phase 2 is blocked"):
-        controller.run()
+    controller.run()
+    assert controller.state.plan.phases[1].status == "blocked"
 
 
 def test_contract_prerequisite_blocks_when_its_replacement_has_already_failed():
@@ -9081,7 +10845,7 @@ def test_execution_proof_state_is_independent_of_acceptance(resolved, method, su
     assert state["resolved_requirement_ids"] == list(resolved)
     assert state["unresolved_requirement_ids"] == sorted({"first", "second"} - set(resolved))
     assert state["status"] == ("satisfied" if len(resolved) == 2 else "incomplete")
-    assert controller._controller_execution_gate_status(task, [])[0] is False
+    assert controller._controller_execution_gate_status(task, [])[0] is (len(resolved) == 2)
     contract = controller._task_executor_contract(task, {"http_request"}, execution_state=state)
     assert ("## Execution Evidence Prerequisite" in contract) is (len(resolved) < 2)
     providers = contract.split("## Execution Requirements and Available Providers", 1)
@@ -9445,6 +11209,7 @@ def test_phase_inventory_merge_deduplicates_and_preserves_source_provenance(monk
                 }},
             }],
             "unassessed_gaps": ["first gap"],
+            "route_candidates": [{"value": "/api/unbound", "classification": "unbound_api_path"}],
         },
         "artifact:second.json": {
             "items": [
@@ -9474,6 +11239,7 @@ def test_phase_inventory_merge_deduplicates_and_preserves_source_provenance(monk
                 },
             ],
             "unassessed_gaps": ["second gap"],
+            "route_candidates": [{"value": "/api/unbound", "classification": "unbound_api_path"}],
         },
     }
     monkeypatch.setattr(workflow_mod, "_operation_output_root", lambda: str(tmp_path))
@@ -9510,6 +11276,7 @@ def test_phase_inventory_merge_deduplicates_and_preserves_source_provenance(monk
     assert parameter["value"] == "endpoint-1"
     assert parameter["attributes"]["endpoint_id"] == endpoint["id"]
     assert payload["unassessed_gaps"] == ["first gap", "second gap"]
+    assert payload["route_candidates"] == [{"value": "/api/unbound", "classification": "unbound_api_path"}]
     assert controller._merge_phase_inventory_manifests(
         _plan(), 1, ["artifact:second.json", "artifact:first.json"]
     ) == reference
@@ -10243,6 +12010,7 @@ def test_complete_acceptance_supersedes_repeated_rejection_after_recovery(replay
                 correctable=False,
                 input_summary="corrected-payload",
                 output_summary=json.dumps({"complete": True, "replayed": replayed}),
+                structured_output={"complete": True, "replayed": replayed},
                 recovery_role="correction",
             )],
         )
@@ -10683,7 +12451,9 @@ def test_task_acceptance_gate_skips_evaluator_and_lists_missing_criteria():
     assert "assess-the-assigned-endpoint" in state.tasks[0].status_reason
 
 
-def test_missing_acceptance_replays_mechanically_complete_evidence(monkeypatch, tmp_path):
+@pytest.mark.parametrize("cycles", [1, 3])
+@pytest.mark.parametrize("evaluation", ["done", "blocked"])
+def test_missing_acceptance_replays_mechanically_complete_evidence(monkeypatch, tmp_path, cycles, evaluation):
     artifact = tmp_path / "endpoint.html"
     artifact.write_text("endpoint response", encoding="utf-8")
     task = TaskModel(
@@ -10722,7 +12492,7 @@ def test_missing_acceptance_replays_mechanically_complete_evidence(monkeypatch, 
         if role == "task_prompt_builder":
             return '{"prompt":"assess endpoint","tools":[]}'
         if role == "task_evaluator":
-            return '{"status":"done","reason":"acceptance recorded"}'
+            return json.dumps({"status": evaluation, "reason": "Independent evaluation result"})
         raise AssertionError(role)
 
     def work_runner(role, prompt, tools, system_prompt, run_policy):
@@ -10771,7 +12541,7 @@ def test_missing_acceptance_replays_mechanically_complete_evidence(monkeypatch, 
             ],
         )
 
-    runtime = _runtime(env_ints={"CYBER_WORKFLOW_TASK_EXECUTION_CYCLES": 1})
+    runtime = _runtime(env_ints={"CYBER_WORKFLOW_TASK_EXECUTION_CYCLES": cycles})
     controller = MultiAgentWorkflowController(
         runtime=runtime,
         budget=BudgetConfig(max_duration_minutes=60),
@@ -10787,7 +12557,10 @@ def test_missing_acceptance_replays_mechanically_complete_evidence(monkeypatch, 
     assert len(calls) == 1
     event = next(event for event in runtime.callback_handler.events if event["type"] == "controller_acceptance_replay")
     assert event["outcome"] == "recorded"
-    assert state.tasks[0].status == "done"
+    assert state.tasks[0].status == evaluation
+    assert event["cycle"] == 1
+    assert event["stage"] == "before_missing_acceptance"
+    assert event["criterion_id"] == "assess-the-assigned-endpoint"
 
 
 def test_missing_acceptance_without_durable_evidence_does_not_get_terminal_recovery():
@@ -11433,6 +13206,7 @@ def test_task_evaluator_does_not_invent_memory_requirement_for_gathered_informat
 
 def test_task_executor_recovers_in_same_session_and_evaluator_receives_authoritative_outcomes():
     runtime = _runtime()
+    supplied_tool_names = []
     state = FakeState(
         _plan(),
         tasks=[Task(task_uid="active", title="Active", objective="enumerate paths", phase=1, status="active")],
@@ -11467,6 +13241,7 @@ def test_task_executor_recovers_in_same_session_and_evaluator_receives_authorita
         raise AssertionError(role)
 
     def work_runner(role, prompt, tools, system_prompt, run_policy):
+        supplied_tool_names.append(controller._tool_names(tools))
         captured["executor_prompts"].append(prompt)
         if len(captured["executor_prompts"]) == 1:
             return workflow_mod.TaskExecutorCycleResult(
@@ -11492,7 +13267,7 @@ def test_task_executor_recovers_in_same_session_and_evaluator_receives_authorita
     )
     assert captured["executor_prompts"][0].endswith(
         controller._task_executor_contract(
-            state.tasks[0], {"store_finding", "record_task_acceptance"},
+            state.tasks[0], supplied_tool_names[0],
             execution_state=controller._controller_execution_state(state.tasks[0]),
             task_policy=controller._task_policy_guidance(state.tasks[0]),
         )
@@ -11849,6 +13624,7 @@ def test_acceptance_recovery_context_includes_only_successful_task_created_memor
             False,
             "observation",
             '{"memory_ref":"memory:task-observation"}',
+            structured_output={"memory_ref": "memory:task-observation"},
         ),
         ToolOutcome(
             2,
@@ -11858,6 +13634,7 @@ def test_acceptance_recovery_context_includes_only_successful_task_created_memor
             True,
             "knowledge",
             '{"memory_ref":"memory:failed"}',
+            structured_output={"memory_ref": "memory:failed"},
         ),
         ToolOutcome(
             3,
@@ -11880,6 +13657,29 @@ def test_acceptance_recovery_context_includes_only_successful_task_created_memor
     context = controller._acceptance_recovery_context(task, [], outcomes, None)
 
     assert context == [{"reference": "memory:task-observation", "source": "task_memory:store_observation"}]
+
+
+def test_task_memory_refs_and_acceptance_replay_use_structured_result_over_500_chars():
+    from modules.handlers.tool_recovery import ToolOutcomeJournal
+
+    journal = ToolOutcomeJournal()
+    memory_payload = {"memory_ref": "memory:long-observation", "detail": "x" * 600}
+    memory_outcome = journal.append(
+        tool_use_id="store", tool_name="store_observation", success=True, correctable=False,
+        tool_input={}, output=json.dumps(memory_payload), raw_output=json.dumps(memory_payload))
+    assert len(memory_outcome.output_summary) <= 500 and memory_outcome.output_summary.endswith("...")
+    assert MultiAgentWorkflowController._task_memory_refs_from_tool_outcomes(
+        [memory_outcome]) == [{"reference": "memory:long-observation", "source": "task_memory:store_observation"}]
+    acceptance_payload = {"complete": True, "replayed": True, "detail": "y" * 600}
+    acceptance_outcome = journal.append(
+        tool_use_id="accept", tool_name="record_task_acceptance", success=True, correctable=False,
+        tool_input={}, output=json.dumps(acceptance_payload), raw_output=json.dumps(acceptance_payload))
+    assert len(acceptance_outcome.output_summary) <= 500
+    assert MultiAgentWorkflowController._acceptance_outcome_replayed(acceptance_outcome)
+    # A truncated summary alone must never prove a replay.
+    assert not MultiAgentWorkflowController._acceptance_outcome_replayed(
+        ToolOutcome(1, "truncated", "record_task_acceptance", True, False, "",
+                    acceptance_outcome.output_summary))
 
 
 def test_final_memory_acceptance_recovery_replaces_only_rejected_memory_refs():
@@ -11986,6 +13786,7 @@ def test_task_executor_recovers_final_hallucinated_memory_reference_deterministi
                     False,
                     "observation",
                     '{"memory_ref":"memory:task-hypotheses"}',
+                    structured_output={"memory_ref": "memory:task-hypotheses"},
                 )
                 if len(attempted_payloads) == 1
                 else ToolOutcome(
@@ -12108,6 +13909,7 @@ def test_invalid_memory_acceptance_reference_requires_storage_before_closure():
                         False,
                         "Endpoint behavior was assessed.",
                         '{"memory_ref":"memory:task-hypotheses"}',
+                        structured_output={"memory_ref": "memory:task-hypotheses"},
                     )
                 ],
             )
@@ -12162,6 +13964,7 @@ def test_invalid_memory_acceptance_reference_requires_storage_before_closure():
 
 def test_task_executor_unresolved_recovery_is_partial_without_evaluator_approval():
     runtime = _runtime()
+    supplied_tool_names = []
     state = FakeState(
         _plan(),
         tasks=[Task(task_uid="active", title="Active", objective="enumerate paths", phase=1, status="active")],
@@ -12176,6 +13979,7 @@ def test_task_executor_unresolved_recovery_is_partial_without_evaluator_approval
         raise AssertionError(role)
 
     def work_runner(role, prompt, tools, system_prompt, run_policy):
+        supplied_tool_names.append(controller._tool_names(tools))
         executor_calls.append(prompt)
         return workflow_mod.TaskExecutorCycleResult(
             text="claimed success",
@@ -12198,7 +14002,7 @@ def test_task_executor_unresolved_recovery_is_partial_without_evaluator_approval
     assert executor_calls[0].startswith("enumerate paths\n\n## Frozen Task Acceptance Contract (Controller-owned)")
     assert executor_calls[0].endswith(
         controller._task_executor_contract(
-            state.tasks[0], {"store_finding", "record_task_acceptance"},
+            state.tasks[0], supplied_tool_names[0],
             execution_state=controller._controller_execution_state(state.tasks[0]),
             task_policy=controller._task_policy_guidance(state.tasks[0]),
         )
@@ -13024,6 +14828,7 @@ def test_output_truncation_recovery_rejects_closure_without_required_terminal_st
         correctable=False,
         input_summary="observed route response",
         output_summary='{"memory_ref":"memory:current-observation"}',
+        structured_output={"memory_ref": "memory:current-observation"},
     )
     repeated_outcome = ToolOutcome(
         sequence=2,
@@ -13033,6 +14838,7 @@ def test_output_truncation_recovery_rejects_closure_without_required_terminal_st
         correctable=False,
         input_summary="observed route response",
         output_summary='{"memory_ref":"memory:current-observation"}',
+        structured_output={"memory_ref": "memory:current-observation"},
     )
 
     def text_runner(role, prompt, tools, system_prompt):
@@ -13154,6 +14960,7 @@ def test_output_truncation_recovery_uses_synthesis_after_acceptance_correction()
                     correctable=False,
                     input_summary="observation",
                     output_summary='{"memory_ref":"memory:existing-observation"}',
+                    structured_output={"memory_ref": "memory:existing-observation"},
                 ),
                 rejected_acceptance,
             ])
@@ -15668,6 +17475,7 @@ def test_task_creator_uses_controller_prompt_with_complete_plan_and_contract():
 
 
 def test_task_creation_batches_use_resolved_context_and_preserve_atomic_groups(monkeypatch):
+    monkeypatch.setattr(workflow_mod, "_publish_inventory_snapshot", lambda ref, manifest: ref)
     plan = OperationPlan(
         objective="assess",
         current_phase=2,
@@ -15843,6 +17651,7 @@ def test_static_asset_filter_keeps_uncertain_or_non_read_only_routes(
 
 
 def test_snapshot_dependent_batches_use_an_earlier_inventory_manifest(monkeypatch):
+    monkeypatch.setattr(workflow_mod, "_publish_inventory_snapshot", lambda ref, manifest: ref)
     plan = OperationPlan(
         objective="assess",
         current_phase=3,
@@ -15917,6 +17726,7 @@ def test_snapshot_dependent_batches_require_a_completed_inventory_manifest():
 
 
 def test_hypothesis_dependent_batches_cover_every_completed_hypothesis(monkeypatch):
+    monkeypatch.setattr(workflow_mod, "_publish_inventory_snapshot", lambda ref, manifest: ref)
     plan = OperationPlan(
         objective="assess",
         current_phase=3,
@@ -16008,6 +17818,7 @@ def test_hypothesis_dependent_batches_cover_every_completed_hypothesis(monkeypat
 
 
 def test_hypothesis_dependent_batches_record_gaps_and_use_covered_groups(monkeypatch):
+    monkeypatch.setattr(workflow_mod, "_publish_inventory_snapshot", lambda ref, manifest: ref)
     plan = OperationPlan(
         objective="assess",
         current_phase=3,
@@ -16090,6 +17901,7 @@ def test_hypothesis_dependent_batches_record_gaps_and_use_covered_groups(monkeyp
 
 
 def test_hypothesis_dependent_phase_with_zero_completed_groups_finishes_incomplete(monkeypatch):
+    monkeypatch.setattr(workflow_mod, "_publish_inventory_snapshot", lambda ref, manifest: ref)
     plan = OperationPlan(
         objective="assess",
         current_phase=3,
@@ -16218,6 +18030,7 @@ def test_missing_hypothesis_manifest_finishes_as_incomplete_coverage():
 
 
 def test_hypothesis_inventory_binding_survives_empty_producer_phase(monkeypatch):
+    monkeypatch.setattr(workflow_mod, "_publish_inventory_snapshot", lambda ref, manifest: ref)
     reference = "artifact:artifacts/inventory.json"
     plan = OperationPlan(
         objective="assess", current_phase=2, total_phases=3,
@@ -16255,6 +18068,7 @@ def test_hypothesis_inventory_binding_survives_empty_producer_phase(monkeypatch)
 
 
 def test_hypothesis_inventory_binding_preserves_separate_manifest_item_ids(monkeypatch):
+    monkeypatch.setattr(workflow_mod, "_publish_inventory_snapshot", lambda ref, manifest: ref)
     references = ("artifact:artifacts/one.json", "artifact:artifacts/two.json")
     plan = OperationPlan(
         objective="assess", current_phase=3, total_phases=3,
@@ -16456,6 +18270,25 @@ def test_web_snapshot_metadata_moves_with_coverage_after_credential_phase_insert
         (3, "snapshot_dependent"),
         (4, "snapshot_dependent"),
     ]
+    assert planned["phases"][2]["technique_contexts"] == ["execution"]
+    assert planned["phases"][3]["technique_contexts"] == ["hypothesis_generation"]
+    assert "vulnerability_verification" not in planned["phases"][3]["technique_contexts"]
+
+
+def test_web_recon_mapping_and_verification_keep_distinct_technique_contexts():
+    runtime = _runtime()
+    runtime.config.module = "web_recon"
+    controller = MultiAgentWorkflowController(
+        runtime=runtime, budget=BudgetConfig(max_duration_minutes=60), state_store=FakeState(None),
+    )
+    normalized = controller._normalize_module_phase_metadata({"phases": [
+        {"id": 2, "technique_contexts": ["vulnerability_verification"]},
+        {"id": 4, "technique_contexts": ["reconnaissance"]},
+    ]})
+    planned = controller._materialize_controller_owned_phases(normalized)
+    assert [(phase["id"], phase["technique_contexts"]) for phase in planned["phases"]] == [
+        (2, ["reconnaissance"]), (4, ["vulnerability_verification"]),
+    ]
 
 
 def test_controller_owned_phase_replaces_explicitly_marked_model_duplicate():
@@ -16576,13 +18409,16 @@ def test_controller_inventory_filter_retains_unusual_in_scope_routes_and_removes
     monkeypatch.setattr(
         workflow_mod,
         "_load_inventory_manifest",
-        lambda _reference: (json.loads(manifest_path.read_text(encoding="utf-8")), "filtered-hash"),
+        lambda _reference, **kwargs: (kwargs.get("document", json.loads(manifest_path.read_text(encoding="utf-8"))),
+                                     "filtered-hash"),
     )
     monkeypatch.setattr(controller, "_emit_workflow_event", events.append)
 
+    source_bytes = manifest_path.read_bytes()
     manifest, _snapshot_hash = controller._load_controller_inventory_manifest(
         plan, "artifact:artifacts/inventory_manifest.json"
     )
+    assert manifest_path.read_bytes() == source_bytes
 
     assert [item["id"] for item in manifest["items"]] == ["in-scope", "unlinked-parameter"]
     assert "invalid or out-of-scope" in manifest["unassessed_gaps"][-1]
@@ -16672,7 +18508,7 @@ def test_default_task_creation_batch_estimates_compact_fallback_prompt():
     assert "Never emit `work_type`" in prompt
 
 
-def test_snapshot_batch_prompt_requires_separate_coverage_families():
+def test_snapshot_batch_prompt_requires_separate_coverage_families(monkeypatch):
     plan = _plan()
     controller = MultiAgentWorkflowController(
         runtime=_runtime(),
@@ -16690,9 +18526,16 @@ def test_snapshot_batch_prompt_requires_separate_coverage_families():
 
     prompt = controller._task_creator_prompt(plan, plan.phases[0], batch)
 
+    monkeypatch.setattr(controller, "_eligible_snapshot_handles", lambda: "artifact:artifacts/stale.json")
+    prompt = controller._task_creator_prompt(plan, plan.phases[0], batch)
+    assert "artifact:artifacts/stale.json" not in prompt
+    assert "Required procedure methods for" not in prompt
+    assert "Eligible Canonical Snapshot Handles\nartifact:artifacts/inventory.json" in prompt
     assert "Choose one stable non-empty workstream for each independently executable coverage family" in prompt
     assert "Live Tool Context" in prompt
     assert "every submitted proposal into one route-scoped task" in prompt
+    assert "Archived reset tasks do not satisfy coverage" in prompt
+    assert "creating some tasks does not establish complete coverage" in prompt
     assert "distinct non-empty `workstream`" in prompt
 
 
@@ -17543,7 +19386,7 @@ def test_workflow_prompts_serialize_single_tasks_and_phases_as_json():
     assert "## Existing Tasks Across All Phases\ntask_phase_status_counts[1]" in creator_prompt
     assert "task_creation_relevant_tasks[1]" in creator_prompt
     assert '## Canonical task acceptance ledger\n{"acceptance_status_counts"' in phase_evaluator_prompt
-    assert "criteria[1]{task_uid,task_status,criterion_id" in phase_evaluator_prompt
+    assert '"criterion_count": 1' in phase_evaluator_prompt
 
 
 def test_phase_evaluator_uses_accepted_artifact_instead_of_predicted_task_evidence(
@@ -17594,7 +19437,12 @@ def test_phase_evaluator_uses_accepted_artifact_instead_of_predicted_task_eviden
     decision = controller._evaluate_phase(_plan(), _plan().phases[0])
 
     assert decision.status == "done"
-    assert "artifact:artifacts/accepted.json" in captured["prompt"]
+    from pathlib import Path
+
+    from modules.tools.memory import _operation_output_root
+
+    ledger_path = Path(_operation_output_root()) / controller._phase_review_refs[0].removeprefix("artifact:")
+    assert "artifact:artifacts/accepted.json" in ledger_path.read_text()
     assert str(accepted_artifact) not in captured["prompt"]
     assert "read_path" not in captured["prompt"]
     assert "artifact:artifacts/predicted.json" not in captured["prompt"]
@@ -19028,6 +20876,12 @@ def test_task_prompt_critic_permits_http_request_and_curl_overlap(monkeypatch):
 
 
 def test_task_prompt_spec_accepts_tools_and_commands_in_either_selection_list(monkeypatch):
+    from modules.tools import mapping_authentication
+
+    monkeypatch.setattr(mapping_authentication, "_ADAPTERS", {})
+    mapping_authentication.register_mapping_authentication_adapter(
+        "katana", mapping_authentication.MappingAuthenticationAdapter("external", lambda **kwargs: None)
+    )
     runtime = _runtime()
     runtime.optional_tools_list.append(_tool("dual_probe"))
     runtime.config.available_tools = ["curl", "whatweb", "katana", "feroxbuster", "dual_probe"]
@@ -19377,7 +21231,7 @@ def test_phase_evaluator_receives_module_termination_policy():
 
     assert decision.status == "done"
     assert captured["role"] == "phase_evaluator"
-    assert captured["tools"] == []
+    assert len(captured["tools"]) == 2
     assert "## Module Termination Policy" in captured["system_prompt"]
     assert "Require verified exploitability" in captured["system_prompt"]
     assert "Apply the module termination policy" in captured["prompt"]
@@ -20354,7 +22208,7 @@ def test_json_text_agent_retries_invalid_json_by_default():
 
     assert prompt_spec["prompt"] == "fixed prompt"
     assert [role for role, _prompt in calls] == ["task_prompt_builder", "task_prompt_builder"]
-    assert "previous response could not be parsed" in calls[1][1]
+    assert "previous response failed JSON parsing or output-contract validation" in calls[1][1]
     assert "not json" not in calls[1][1]
     assert "Original prompt:" in calls[1][1]
 
@@ -21180,7 +23034,8 @@ def test_evaluator_execution_defect_gets_one_evidence_producing_actor_cycle(
 
 
 @pytest.mark.parametrize("repair_resolves", [True, False])
-def test_evaluator_synthesis_repair_is_closure_only_and_bounded(repair_resolves):
+@pytest.mark.parametrize("discovery", [True, False])
+def test_evaluator_synthesis_repair_is_closure_only_and_bounded(repair_resolves, discovery, monkeypatch):
     runtime = _runtime(env_ints={"CYBER_WORKFLOW_TASK_EXECUTION_CYCLES": 1})
     task = Task(task_uid="active", title="Protocol summary", objective="Summarize the assessed protocol", phase=1,
                 status="active")
@@ -21192,9 +23047,18 @@ def test_evaluator_synthesis_repair_is_closure_only_and_bounded(repair_resolves)
         summary="The protocol was assessed.",
         evidence_refs=("artifact:artifacts/protocol.txt",),
     )]
+    if discovery:
+        task.recovery_context.update(inventory_resolution=True, inventory_assignment=[
+            {"item_id": "subject", "target_id": "target-1", "kind": "parameter", "reason": "No binding"}])
+        monkeypatch.setattr(workflow_mod, "_load_inventory_manifest", lambda _: ({"unassessed_gaps": [
+            {"item_id": "subject", "target_id": "target-1", "reason": "No binding"}]}, "digest"))
     evaluator_calls = 0
     actor_prompts = []
     policies = []
+    monkeypatch.setattr("modules.techniques.integration.recommendation_prompt",
+                        lambda prompt, tools: prompt + "\nRECOMMENDATION_MARKER")
+    monkeypatch.setattr("modules.techniques.delivery.execution_guidance_prompt",
+                        lambda runtime, task, prompt, system, tools: prompt + "\nTECHNIQUE_MARKER")
 
     def text_runner(role, prompt, tools, system_prompt):
         nonlocal evaluator_calls
@@ -21234,11 +23098,31 @@ def test_evaluator_synthesis_repair_is_closure_only_and_bounded(repair_resolves)
 
     controller._run_task(_plan(), _plan().phases[0], task)
 
+    if discovery:
+        # Existing immutable acceptance is reviewed before another actor can publish over it.
+        assert len(actor_prompts) == 0
+        replacement = next(item for item in state.tasks if item.replacement_of == task.task_uid)
+        assert replacement.recovery_context["publication_repair"]["attempt"] == 1
+        assert next(item for item in state.tasks if item.task_uid == task.task_uid).status == "partial_failure"
+        return
     assert len(actor_prompts) == 2
+    assert "TECHNIQUE_MARKER" in actor_prompts[0]
+    assert "RECOMMENDATION_MARKER" in actor_prompts[0]
+    assert "TECHNIQUE_MARKER" not in actor_prompts[1]
+    assert "RECOMMENDATION_MARKER" not in actor_prompts[1]
+    assert "Tool Selection Policy" in actor_prompts[0]
+    assert "Tool Selection Policy" not in actor_prompts[1]
+    assert "Closure Repair Contract" in actor_prompts[1]
+    assert "Do not assume preceding-cycle tools" in actor_prompts[1]
     assert "Evaluator Terminal Synthesis Repair" in actor_prompts[1]
     assert "Do not perform discovery, scanning, new testing" in actor_prompts[1]
     assert policies[1].min_tool_calls == 0
     assert policies[1].allow_text_final_after_tools is True
+    assert ("editor" in policies[1].recovery_allowed_tool_names) == discovery
+    assert ("recon_output_to_inventory_manifest" in policies[1].recovery_allowed_tool_names) == discovery
+    assert "shell" not in policies[1].recovery_allowed_tool_names
+    assert policies[1].max_tool_calls == 2
+    assert ("edit a corrected copy" in policies[1].recovery_next_action) == discovery
     repair_events = [
         event for event in runtime.callback_handler.events
         if event["type"] == "evaluator_synthesis_repair"
@@ -21647,7 +23531,7 @@ def test_output_prerequisite_recovery_failure_when_output_ids_unresolved(monkeyp
     assert cycle_calls == 2
     assert state.tasks[0].status == "partial_failure"
     assert (
-        "Output prerequisite recovery did not produce the required task-local output for: criterion-1-execution-1"
+        "Execution prerequisite recovery did not produce task-local proof for: criterion-1-execution-1"
         in state.tasks[0].status_reason
     )
 
@@ -22955,6 +24839,7 @@ def test_registration_success_uses_task_local_storage_for_shared_and_operation_c
     outcome = ToolOutcome(
         sequence=1, tool_use_id="store", tool_name="store_credential", success=True, correctable=False,
         input_summary="", output_summary=json.dumps({"stored": True, "credential": {"credential_id": "first"}}),
+        structured_output={"stored": True, "credential": {"credential_id": "first"}},
     )
     assert controller._registered_worker_success(task, record["target"], ("member",), [outcome])
     assert not controller._registered_worker_success(task, record["target"], ("member",), [])
@@ -23255,7 +25140,12 @@ def test_prompt_roles_share_frozen_requirements_without_phase_expansion(
                 target_scope="subset", target_ids=["target-1"], acceptance=_artifact_acceptance("result"),
                 recovery_context={"authentication_requirement": {"comparison": comparison, "roles": roles},
                                   "authentication_matrix": matrix,
-                                  "phase_task_contract": {"workstream": workstream}})
+                                  "phase_task_contract": {"module": "web", "workstream": workstream}})
+    if baseline:
+        task = replace(task, objective="INHERITED_AUTHENTICATE_ALL_ROLES", acceptance=replace(
+            task.acceptance, criteria=tuple(replace(criterion, description="INHERITED_COMPARE_ALL_ACCOUNTS")
+                                            for criterion in task.acceptance.criteria), manifest_hash="",
+        ))
     completed = replace(task, task_uid="completed-baseline", status="done", recovery_context={
         "phase_task_contract": {"workstream": "unauthenticated_baseline"},
     })
@@ -23284,8 +25174,16 @@ def test_prompt_roles_share_frozen_requirements_without_phase_expansion(
         assert prompt.count("Unique target execution boundary") == 1
         assert prompt.count("## Task Policy (Controller-owned)") == 1
         assert "Phase-wide requirement must not become task work" not in prompt
+        if baseline:
+            assert "INHERITED_AUTHENTICATE_ALL_ROLES" not in prompt
+            assert "INHERITED_COMPARE_ALL_ACCOUNTS" not in prompt
     fallback = controller._deterministic_task_prompt_spec(plan, phase, task, RuntimeError("failed"))["prompt"]
     assert fallback.count(shared) == 1
+    if baseline:
+        assert "INHERITED_AUTHENTICATE_ALL_ROLES" not in fallback
+        assert "INHERITED_COMPARE_ALL_ACCOUNTS" not in fallback
+        recovery = controller._execution_prerequisite_recovery_prompt(plan, task, [], next_cycle=2)
+        assert "INHERITED_AUTHENTICATE_ALL_ROLES" not in recovery
     assert "Phase-wide requirement must not become task work" not in fallback
     assert "swarm` only when" not in prompts[1]
     assert "not stylistic preferences or optional refinements" in prompts[1]
@@ -23343,7 +25241,8 @@ def test_large_phase_ledger_preserves_all_criteria_and_stored_evidence(monkeypat
     assert [result.to_dict() for results in state.acceptance_results.values() for result in results] == before
     prompt = controller._phase_evaluator_prompt(plan, plan.phases[0])
     fitted = controller._fit_task_prompt_input("phase_evaluator", prompt, "system", [])
-    assert ledger in fitted
+    assert ledger not in fitted
+    assert "Zero reads never prevents done" in fitted
     assert "## Task history" not in prompt
     assert "Long narrative" not in prompt
     assert "Artifact availability alone does not establish" in prompt
@@ -23678,6 +25577,7 @@ def test_hypothesis_recovery_state_survives_sqlite_reload(worker_flow_case, tmp_
 
 @pytest.mark.parametrize("case", ["none", "supplied", "missing", "corrupt", "uncovered", "mixed"])
 def test_no_hypothesis_subjects_do_not_create_downstream_gaps_or_tests(worker_flow_case, monkeypatch, case):
+    monkeypatch.setattr(workflow_mod, "_publish_inventory_snapshot", lambda ref, manifest: ref)
     from tests.test_hypotheses import hypothesis
 
     controller, *_rest = worker_flow_case
@@ -23733,6 +25633,9 @@ def test_no_hypothesis_subjects_do_not_create_downstream_gaps_or_tests(worker_fl
         assert decision.status == "not_applicable"
         creator = Mock(side_effect=AssertionError("No test task should be created"))
         monkeypatch.setattr(controller, "_create_tasks", creator)
+        monkeypatch.setattr(
+            workflow_mod._get_database_store(), "reset_interrupted_tasks", lambda _operation: [], raising=False,
+        )
         controller.run()
         creator.assert_not_called()
         assert controller.state.get_plan().phases[1].status == "not_applicable"
@@ -24114,7 +26017,7 @@ def test_partial_publication_recovers_only_missing_subjects(worker_flow_case, mo
 
 
 @pytest.mark.parametrize("roles", [[], ["member"], ["unknown"]])
-def test_hypothesis_authentication_roles_are_scoped_to_declared_targets(worker_flow_case, monkeypatch, roles):
+def test_hypothesis_future_roles_do_not_require_catalog_membership(worker_flow_case, monkeypatch, roles):
     controller, task, *_rest = worker_flow_case
     plan = replace(_plan(), targets=[OperationTarget("target-1", "https://target.test", "network"),
                                      OperationTarget("target-2", "tcp://target.test:9000", "network")])
@@ -24123,11 +26026,7 @@ def test_hypothesis_authentication_roles_are_scoped_to_declared_targets(worker_f
         "https://target.test": {"member": []},
     })
     requirement = workflow_mod.AuthenticationRequirement(roles=roles)
-    if roles == ["unknown"]:
-        with pytest.raises(ValueError, match="declared"):
-            controller._validate_hypothesis_authentication(plan, task, requirement)
-    else:
-        controller._validate_hypothesis_authentication(plan, task, requirement)
+    controller._validate_hypothesis_authentication(plan, task, requirement)
 
 
 @pytest.mark.parametrize("target", ["https://target.test", "tcp://target.test:9000", "/workspace/source"])
@@ -24181,6 +26080,9 @@ def test_hypothesis_identity_context_includes_unknown_and_expired_role_declarati
     assert "unknown" in store.list_credentials.call_args.kwargs["statuses"]
     assert "expired" in store.list_credentials.call_args.kwargs["statuses"]
     assert "do not establish valid credentials" in rendered
+    assert "credential_metadata_count,session_readiness" in rendered
+    assert "check_at_execution" in rendered
+    assert "unavailable lifecycle states" in rendered
 
 
 def test_hypothesis_task_batch_rejects_atomically_before_any_persistence(worker_flow_case, monkeypatch):
@@ -24290,6 +26192,8 @@ def test_task_creation_reports_aggregate_persisted_count_once(monkeypatch, caplo
             controller.run()
     word = "task" if created_count == 1 else "tasks"
     expected = f"Phase 1 task creation: created {created_count} {word}."
+    if not created_count:
+        expected += " Coverage incomplete: Rejected batch"
     outputs = [event["content"] for event in controller.runtime.callback_handler.events
                if event["type"] == "output" and event.get("content", "").startswith("Phase 1 task creation:")]
     assert outputs == [expected]
@@ -24448,6 +26352,9 @@ def test_complete_hypothesis_prompts_agree_on_publication_and_repair(worker_flow
         assert "registration_flow:declared-flow" in prompt
         assert "generation only, not proposed future tests" in prompt
         assert "Declare future identity needs even when sessions are not yet available" in prompt
+        assert "Role catalogs are advisory for future proposals, not an allowlist" in prompt
+        assert "use declared roles" not in prompt
+        assert "two distinct declared roles" not in prompt
         assert "One role is not a cross-role gap" in prompt
         assert "Missing session readiness does not justify an empty" in prompt
         assert "explicitly linked parameter records" in prompt
@@ -25064,7 +26971,8 @@ def test_recorded_negative_does_not_override_reported_semantic_gap(subject, gap,
     def evaluate(role, prompt, tools, system_prompt):
         prompts.append(prompt)
         return json.dumps({
-            "status": "done", "reason": "Recorded negative",
+            "status": "partial_failure" if gap and repair_kind != "none" else "done",
+            "reason": "Recorded negative",
             "repair": {"kind": repair_kind, "evidence_gaps": ["Assigned test lacks a supported assessment"] if gap else []},
         })
 
@@ -25073,8 +26981,9 @@ def test_recorded_negative_does_not_override_reported_semantic_gap(subject, gap,
     )
     decision = controller._evaluate_task(_plan(), _plan().phases[0], task,
                                          acceptance_results=state.acceptance_results[task.task_uid])
-    assert decision.status == ("partial_failure" if gap else "done")
-    assert decision.repair_kind == ("acceptance" if repair_kind == "acceptance" else "execution" if gap else "none")
+    assert decision.status == ("partial_failure" if gap and repair_kind != "none" else "done")
+    assert decision.repair_kind == repair_kind
+    assert bool(decision.unresolved_evidence_gaps) == gap
     assert memory_mod.ASSESSMENT_OUTCOME_GUIDANCE in prompts[0]
 
 
@@ -25232,7 +27141,7 @@ def test_checkpoint_entry_failure_skips_task_preparation(worker_flow_case, monke
 
 
 @pytest.mark.parametrize("declared", [True, False])
-def test_explicit_no_repair_prevents_legacy_instruction_retry(declared):
+def test_explicit_no_repair_with_instructions_gets_schema_correction(declared):
     runtime = _runtime(env_ints={"CYBER_WORKFLOW_TASK_EXECUTION_CYCLES": 1})
     task = Task(task_uid="active", title="Compare retained observations", objective="Assess the observations",
                 phase=1, status="active")
@@ -25267,7 +27176,9 @@ def test_explicit_no_repair_prevents_legacy_instruction_retry(declared):
                                              state_store=state, text_runner=text_runner, work_runner=work_runner)
     controller._run_task(_plan(), _plan().phases[0], task)
     assert len(actor_prompts) == (1 if declared else 2)
-    assert state.tasks[0].status == ("partial_failure" if declared else "done")
+    assert state.tasks[0].status == "done"
+    if declared:
+        assert "repair.kind=none requires empty instructions" in evaluations[1]
 
 
 @pytest.mark.parametrize("profile", ["HTTP response", "network capture", "filesystem audit"])
@@ -25661,3 +27572,3781 @@ def test_structured_role_waits_for_probe_recovery():
     assert invoked.is_set()
     assert len(attempts) == 2
     assert monitor.failure is None
+
+
+@pytest.mark.parametrize("module", ["web", "web_recon"])
+def test_usage_policy_and_comparison_rules_survive_assembled_evaluation(worker_flow_case, module):
+    from modules.agents.prompt_context import fit_task_prompt
+
+    controller, task, *_ = worker_flow_case
+    controller.runtime.config.module = module
+    task = replace(task, recovery_context={"authentication_requirement": {"comparison": "account", "roles": ["user"]}})
+    controller.state.store_task(task)
+    plan = _plan()
+    prompt = controller._task_evaluator_system_prompt() + "\n" + controller._task_evaluator_prompt(
+        plan, plan.phases[0], task,
+    )
+    fitted = fit_task_prompt(prompt + "\n## Task history\n" + "advisory " * 10_000,
+                             "", [], "", len(prompt) + 1000, 0, lambda _: None, estimate_input=len)
+    assert "another method or body on the same URL cannot satisfy" in fitted
+    assert "Do not record assessed_negative/no_vulnerability" in fitted
+    assert "status-code difference alone" in fitted
+    assert "retain their concrete bindings" in fitted
+    assert "policy_evidence_refs" in fitted
+    assert "A source candidate is provenance, not proof" in fitted
+
+
+def test_snapshot_executor_guidance_uses_requirement_capabilities():
+    task = _execution_requirement_task(["analyze"], [ExecutionRequirement(
+        "proof", "Request frozen usage", "target:one", capabilities=("request",), item_ids=("file",),
+    )])
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(), budget=BudgetConfig(max_duration_minutes=60),
+        state_store=FakeState(_plan(), tasks=[task]),
+    )
+    contract = controller._task_executor_contract(task, {"http_request"})
+    assert "Frozen item IDs: file" in contract
+    assert "Declared procedure capability `request`: native `http_request`" in contract
+    assert "Declared procedure capability `analyze`" not in contract
+
+
+def test_evaluator_investigation_has_notes_contract_and_retains_evidence(worker_flow_case):
+    controller, task, *_ = worker_flow_case
+    plan = _plan()
+    controller.runtime.config.module = "web"
+    notes = controller._task_evaluator_prompt(plan, plan.phases[0], task, investigation=True)
+    final = controller._task_evaluator_prompt(plan, plan.phases[0], task)
+    assert "Return concise notes" in notes
+    assert "Return JSON only" not in notes
+    assert "Required comparison assessment" not in notes
+    assert "Return JSON only" in final
+    for prompt in (notes, final):
+        assert "Frozen acceptance results" in prompt
+        assert "Controller execution-gate status" in prompt
+        assert "Artifact Review Limits" in prompt
+        assert "readable artifacts" in prompt
+        assert "call api_manifest_inventory" not in prompt
+
+
+@pytest.mark.parametrize("value,kind", [
+    ("https://target.test:8443", "network"), ("tcp://target.test:9000", "network"),
+    ("/workspace/source", "filesystem"),
+])
+@pytest.mark.parametrize("valid", [True, False])
+def test_snapshot_receipts_use_explicit_capabilities_without_procedure(execution_binding_case, value, kind, valid):
+    controller, plan, task, criterion, producer, _analysis, _root, _events = execution_binding_case
+    plan = replace(plan, targets=[OperationTarget("target-1", value, kind)])
+    criterion = replace(criterion, execution_requirements=[
+        ExecutionRequirement("proof", "Inspect assigned subject", "target:target-1", capabilities=["request"]),
+    ])
+    task = replace(task, acceptance=AcceptanceContract(
+        mode="coverage", basis=AcceptanceBasis(
+            kind="snapshot", description="Frozen subjects", source_refs=["artifact:inventory.json"],
+        ), criteria=[criterion],
+    ))
+    controller.state.store_task(task)
+    producer = replace(producer, structured_input={"target": value}, success=valid)
+    assert bool(controller._resolve_controller_execution_evidence(plan, task, criterion, [producer])) == valid
+
+
+@pytest.mark.parametrize("include_second", [False, True])
+def test_snapshot_request_diagnostics_are_per_requirement(execution_binding_case, monkeypatch, include_second):
+    from modules.tools.http_request_usages import request_usage
+
+    controller, plan, task, criterion, producer, _analysis, _root, _events = execution_binding_case
+    controller.runtime.config.module = "web"
+    usages = [request_usage("GET", f"https://target.test:8443/{name}?q=required") for name in ("first", "second")]
+    manifest = {"items": [
+        {"id": name, "attributes": {"request_usage": usage}}
+        for name, usage in zip(("first", "second"), usages, strict=True)
+    ]}
+    monkeypatch.setattr(workflow_mod, "_load_inventory_manifest", lambda _: (manifest, "frozen"))
+    criterion = replace(criterion, execution_requirements=[
+        ExecutionRequirement(name, "Execute frozen request", "target:target-1", capabilities=["request"], item_ids=[name])
+        for name in ("first", "second")
+    ])
+    task = replace(task, auth_context={}, acceptance=AcceptanceContract(
+        mode="coverage", basis=AcceptanceBasis(
+            kind="snapshot", description="Frozen requests", source_refs=["artifact:inventory.json"],
+            snapshot_hash="frozen", item_ids=["first", "second"],
+        ), criteria=[criterion],
+    ))
+    controller.state.store_task(task)
+    requests = [replace(producer, tool_name="http_request", tool_use_id="first-call", structured_input={
+        "method": "GET", "url": "https://target.test:8443/first",
+    })]
+    if include_second:
+        requests.append(replace(producer, sequence=2, tool_name="http_request", tool_use_id="second-call",
+                                structured_input={"method": "GET", "url": "https://target.test:8443/second?q=required"}))
+    resolved = controller._resolve_controller_execution_evidence(plan, task, criterion, requests)
+    assert set(resolved) == ({"second"} if include_second else set())
+    updated = next(item for item in controller.state.list_tasks() if item.task_uid == task.task_uid)
+    diagnostics = updated.recovery_context["execution_requirement_diagnostics"]
+    assert set(diagnostics) == {"first", "second"}
+    assert diagnostics["first"]["item_ids"] == ["first"]
+    assert diagnostics["first"]["request_mismatches"]
+    assert diagnostics["first"]["reason"] == "request_mismatch"
+    assert diagnostics["second"]["reason"] == ("matched" if include_second else "request_mismatch")
+    assert updated.recovery_context["request_usage_mismatches"]
+    # Rendering is read-only and uses the same decision, without running matching again.
+    monkeypatch.setattr(controller, "_execution_subject_matches", lambda *args, **kwargs: pytest.fail("rematched"))
+    prompt = controller._execution_prerequisite_recovery_prompt(plan, updated, [], next_cycle=2)
+    assert "first-call" in prompt
+    assert f"execution_bindings[{1 if include_second else 2}]" in prompt
+    assert json.loads(json.dumps(updated.recovery_context)) == updated.recovery_context
+
+
+def test_recovery_provider_check_uses_unresolved_missing_capabilities(worker_flow_case):
+    controller, task, *_ = worker_flow_case
+    task = replace(task, recovery_context={"execution_requirement_diagnostics": {
+        "done": {"reason": "matched", "missing_capabilities": ["request"]},
+        "output": {"reason": "missing_output", "missing_capabilities": []},
+    }})
+    assert controller._missing_recovery_capabilities(task, [_tool("editor")]) == []
+    task = replace(task, recovery_context={"execution_requirement_diagnostics": {
+        "missing": {"reason": "missing_capability", "missing_capabilities": ["request"]},
+    }})
+    assert controller._missing_recovery_capabilities(task, [_tool("editor")]) == ["request"]
+
+
+def _evidence_repair_task(diagnostics):
+    plan = _plan()
+    criterion = AcceptanceCriterion(
+        "criterion", "Acquire and publish", evidence_requirements=[EvidenceRequirement(kind="artifact")],
+        execution_requirements=[
+            ExecutionRequirement("pub", "Publish matched output", "target:target-1"),
+            ExecutionRequirement("exec", "Execute frozen request", "target:target-1"),
+            ExecutionRequirement("ident", "Execute for each identity", "target:target-1"),
+        ],
+    )
+    task = Task(
+        task_uid="repair-route-task", title="Repair route", objective="Acquire and publish", phase=1,
+        status="active", target_ids=["target-1"],
+        acceptance=AcceptanceContract(
+            mode="outcome",
+            basis=AcceptanceBasis(
+                kind="procedure", description="Acquire", source_refs=["target:target-1"],
+                procedure={"methods": ["request", "analyze"], "limits": {"max_requests": 5}, "stop_condition": "first_limit_reached", "gap_policy": "record_unassessed", "output_kind": "artifact"},
+            ),
+            criteria=[criterion],
+        ),
+        recovery_context={"execution_requirement_diagnostics": diagnostics},
+    )
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(), budget=BudgetConfig(max_duration_minutes=60),
+        state_store=FakeState(plan, tasks=[task]),
+    )
+    return controller, plan, task
+
+
+@pytest.mark.parametrize("reason,expected_route", [
+    ("missing_output", "publication_only"),
+    ("unresolved_lineage", "publication_only"),
+    ("missing_identity", "identity"),
+    ("missing_request_execution", "execution"),
+    ("subject_or_request_mismatch", "execution"),
+    ("missing_capability", "execution"),
+    ("request_mismatch", "execution"),
+    ("contract_inconsistent", "blocked"),
+    ("source_error", "blocked"),
+    ("frozen_source_unavailable", "blocked"),
+    ("frozen_snapshot_mismatch", "blocked"),
+    ("assigned_http_subject_has_no_usable_execution_contract", "blocked"),
+    ("unrecognized_reason", "execution"),
+])
+def test_evidence_repair_routes_distinguish_all_failure_reasons(reason, expected_route):
+    controller, _plan, task = _evidence_repair_task({
+        "pub": {"reason": reason, "missing_identities": ["cred-2"], "missing_capabilities": ["request"]},
+        "exec": {"reason": "matched", "missing_capabilities": ["request"]},
+        "broken": "not-a-diagnostic",
+    })
+    routes = controller._evidence_repair_routes(task)
+    assert set(routes) == {"pub"}
+    assert routes["pub"]["reason"] == reason
+    assert routes["pub"]["route"] == expected_route
+    assert routes["pub"]["missing_identities"] == ["cred-2"]
+    assert routes["pub"]["missing_capabilities"] == ["request"]
+
+
+def test_evidence_repair_routes_empty_without_diagnostics():
+    controller, _plan, task = _evidence_repair_task({})
+    assert controller._evidence_repair_routes(task) == {}
+
+
+@pytest.mark.parametrize("reason", ["missing_output", "unresolved_lineage"])
+def test_publication_only_repair_prompt_is_scoped_to_missing_requirement(reason):
+    controller, plan, task = _evidence_repair_task({
+        "pub": {"reason": reason},
+        "exec": {"reason": "missing_capability", "missing_capabilities": ["request"]},
+    })
+    prompt = controller._publication_only_repair_prompt(
+        plan, task,
+        [{"reference": "artifact:artifacts/source.txt", "source": "tool_outcome"}],
+        next_cycle=2,
+    )
+    assert "Publication-Only Evidence Repair" in prompt
+    assert "- pub (" in prompt
+    assert "- exec (" not in prompt
+    assert "artifact:artifacts/source.txt" in prompt
+    assert "read_artifact" in prompt and "search_artifact" in prompt and "get_inventory_item" in prompt
+    assert "Do not call record_task_acceptance." in prompt
+    assert "Do not navigate" in prompt
+    assert "repeat completed" in prompt
+    assert "reconstruct lineage" in prompt
+    assert "historical evidence" in prompt
+    if reason == "unresolved_lineage":
+        assert "controller re-validates the producer chain" in prompt
+    else:
+        assert "do not repeat the request" in prompt
+
+
+def test_publication_only_prompt_guides_interactive_browser_inventory_converter():
+    controller, plan, task = _evidence_repair_task({"pub": {"reason": "unresolved_lineage"}})
+    task = replace(task, recovery_context={
+        **task.recovery_context,
+        "interactive_discovery": {"url": "http://target.test/private"},
+    })
+    prompt = controller._publication_only_repair_prompt(
+        plan, task, [{"reference": "artifact:artifacts/navigation.har", "source": "tool_outcome"}], next_cycle=2,
+    )
+    assert "inventory_from_browser_observations" in prompt
+    assert "har_artifacts/html_artifacts" in prompt
+    assert "do not supply" in prompt and "subject_ref" in prompt
+
+    plain, plan, task = _evidence_repair_task({"pub": {"reason": "unresolved_lineage"}})
+    assert "inventory_from_browser_observations" not in plain._publication_only_repair_prompt(
+        plan, task, [], next_cycle=2,
+    )
+
+
+def test_publication_only_prompt_and_routes_do_not_mutate_persisted_state():
+    controller, plan, task = _evidence_repair_task({
+        "pub": {"reason": "unresolved_lineage"},
+        "exec": {"reason": "missing_capability", "missing_capabilities": ["request"]},
+    })
+    before = json.dumps(task.recovery_context, sort_keys=True)
+    controller._evidence_repair_routes(task)
+    controller._publication_only_repair_prompt(plan, task, [], next_cycle=2)
+    stored = next(item for item in controller.state.list_tasks() if item.task_uid == task.task_uid)
+    assert json.dumps(stored.recovery_context, sort_keys=True) == before
+
+
+def test_execution_recovery_prompt_delegates_publication_only_requirements():
+    controller, plan, task = _evidence_repair_task({
+        "pub": {"reason": "unresolved_lineage"},
+        "exec": {"reason": "matched"},
+    })
+    prompt = controller._execution_prerequisite_recovery_prompt(plan, task, [], next_cycle=2)
+    assert "Publication-Only Evidence Repair" in prompt
+    assert "execution_bindings[" not in prompt
+
+
+def test_execution_recovery_prompt_routes_each_reason_distinctly():
+    controller, plan, task = _evidence_repair_task({
+        "pub": {"reason": "unresolved_lineage"},
+        "exec": {"reason": "missing_capability", "missing_capabilities": ["request"]},
+        "ident": {"reason": "missing_identity", "missing_identities": ["cred-2"]},
+    })
+    prompt = controller._execution_prerequisite_recovery_prompt(plan, task, [], next_cycle=2)
+    assert "Execution Evidence Recovery" in prompt
+    assert "execution_bindings[3]" in prompt
+    assert "pub (unresolved_lineage)" in prompt
+    assert "controller re-validates the producer chain" in prompt
+    assert "Do not reconstruct lineage" in prompt
+    assert "exec (missing_capability)" in prompt
+    assert "ident (missing_identity)" in prompt
+    assert "cred-2" in prompt
+    assert "reuse verified acquisitions" in prompt
+    assert "Do not re-navigate" in prompt
+    assert "do not fabricate identity" in prompt
+    assert "obtain missing authorized identity" not in prompt
+    assert "cites its task-local source artifacts" not in prompt
+
+
+def test_execution_recovery_prompt_leaves_blocked_requirements_incomplete():
+    controller, plan, task = _evidence_repair_task({
+        "pub": {"reason": "contract_inconsistent"},
+        "exec": {"reason": "matched"},
+        "ident": {"reason": "matched"},
+    })
+    prompt = controller._execution_prerequisite_recovery_prompt(plan, task, [], next_cycle=2)
+    assert "pub (contract_inconsistent)" in prompt
+    assert "do not guess" in prompt
+    assert "leave acceptance incomplete" in prompt
+
+
+@pytest.mark.parametrize("reason", [
+    "frozen_source_unavailable",
+    "frozen_snapshot_mismatch",
+    "assigned_http_subject_has_no_usable_execution_contract",
+])
+def test_legacy_concrete_source_errors_route_blocked_in_prompt(reason):
+    controller, plan, task = _evidence_repair_task({
+        "pub": {"reason": reason},
+        "exec": {"reason": "matched"},
+        "ident": {"reason": "matched"},
+    })
+    assert controller._evidence_repair_routes(task)["pub"]["route"] == "blocked"
+    prompt = controller._execution_prerequisite_recovery_prompt(plan, task, [], next_cycle=2)
+    assert f"pub ({reason})" in prompt
+    assert "do not guess" in prompt
+    assert "leave acceptance incomplete" in prompt
+    assert "Issue a corrected request" not in prompt
+
+
+def test_execution_recovery_prompt_tolerates_malformed_diagnostic_rows():
+    controller, plan, task = _evidence_repair_task({
+        "pub": {"reason": "contract_inconsistent"},
+        "broken": "not-a-diagnostic",
+        "noreason": {},
+        "exec": {"reason": "matched"},
+    })
+    prompt = controller._execution_prerequisite_recovery_prompt(plan, task, [], next_cycle=2)
+    assert "Execution Evidence Recovery" in prompt
+    assert "execution_bindings[2]" in prompt
+    assert "pub (contract_inconsistent)" in prompt
+    assert "broken" not in prompt
+    assert "do not guess" in prompt
+    task = replace(task, recovery_context={"execution_requirement_diagnostics": "not-a-mapping"})
+    controller.state.store_task(task)
+    prompt = controller._execution_prerequisite_recovery_prompt(plan, task, [], next_cycle=2)
+    assert "Execution Evidence Recovery" in prompt
+    assert "execution_bindings[0]" in prompt
+
+
+@pytest.mark.parametrize("loader,detail", [
+    (Mock(side_effect=OSError("unavailable")), "frozen_source_unavailable"),
+    (lambda _reference: ({"items": []}, "other"), "frozen_snapshot_mismatch"),
+])
+def test_resolver_normalizes_source_errors_to_blocked_route(execution_binding_case, monkeypatch, loader, detail):
+    controller, plan, _task, _criterion, producer, _analysis, _root, _events = execution_binding_case
+    controller.runtime.config.module = "web"
+    criterion = replace(_criterion, execution_requirements=[
+        ExecutionRequirement("proof", "Execute frozen request", "target:target-1",
+                             capabilities=["request"], item_ids=["first"]),
+    ])
+    task = replace(_task, auth_context={}, acceptance=AcceptanceContract(
+        mode="coverage", basis=AcceptanceBasis(
+            kind="snapshot", description="Frozen requests", source_refs=["artifact:inventory.json"],
+            snapshot_hash="frozen", item_ids=["first"],
+        ), criteria=[criterion],
+    ))
+    controller.state.store_task(task)
+    monkeypatch.setattr(workflow_mod, "_load_inventory_manifest", loader)
+    controller._resolve_controller_execution_evidence(plan, task, criterion, [producer])
+    stored = next(item for item in controller.state.list_tasks() if item.task_uid == task.task_uid)
+    diagnostic = stored.recovery_context["execution_requirement_diagnostics"]["proof"]
+    assert diagnostic["reason"] == "source_error"
+    assert diagnostic["source_error_detail"] == detail
+    assert controller._evidence_repair_routes(stored)["proof"]["route"] == "blocked"
+    prompt = controller._execution_prerequisite_recovery_prompt(plan, stored, [], next_cycle=2)
+    assert "proof (source_error)" in prompt
+    assert detail in prompt
+    assert "Issue a corrected request" not in prompt
+
+
+def test_controller_execution_repair_decision_returns_none_when_reconciliation_satisfies(
+    execution_binding_case,
+):
+    controller, plan, task, _criterion, producer, analysis, _root, _events = execution_binding_case
+    assert controller._controller_execution_repair_decision(plan, task, [producer, analysis]) is None
+
+
+def test_controller_execution_repair_decision_routes_remaining_gaps_per_reason(execution_binding_case):
+    controller, plan, task, _criterion, producer, _analysis, _root, _events = execution_binding_case
+    decision = controller._controller_execution_repair_decision(plan, task, [producer])
+    assert decision.repair_kind == "execution"
+    assert "proof (missing_capability)" in decision.instructions
+    assert "supply only the missing capabilities" in decision.instructions
+
+
+def test_controller_execution_repair_decision_publication_only_uses_retained_evidence(monkeypatch):
+    controller, plan, task = _evidence_repair_task({"pub": {"reason": "missing_output"}})
+    monkeypatch.setattr(controller, "_resolve_controller_execution_evidence", lambda *args, **kwargs: {})
+    monkeypatch.setattr(
+        controller, "_acceptance_recovery_context",
+        lambda *_args, **_kwargs: [{"reference": "artifact:artifacts/retained.txt", "source": "tool_outcome"}],
+    )
+    decision = controller._controller_execution_repair_decision(plan, task, [])
+    assert decision.repair_kind == "execution"
+    assert "Publication-Only Evidence Repair" in decision.instructions
+    assert "artifact:artifacts/retained.txt" in decision.instructions
+
+
+def test_controller_execution_repair_decision_blocked_is_terminal(monkeypatch):
+    controller, plan, task = _evidence_repair_task({"pub": {"reason": "source_error",
+                                                            "source_error_detail": "frozen_source_unavailable"}})
+    monkeypatch.setattr(controller, "_resolve_controller_execution_evidence", lambda *args, **kwargs: {})
+    decision = controller._controller_execution_repair_decision(plan, task, [])
+    assert decision.repair_kind == "none"
+    assert decision.instructions == ""
+
+
+def test_incomplete_execution_gate_decision_empty_routes_is_terminal_without_receipt_tool_wording():
+    # Empty routes mean no diagnostic row exists at all, so there is no
+    # per-reason route to dispatch. The choice is repair_kind="none":
+    # execution receipts are controller-owned and no receipt tool is exposed
+    # to the LLM, so an "execution" instruction would ask the agent to
+    # produce something it cannot, or to re-execute blindly. Terminal
+    # (fail-closed) with the gaps recorded is the correct fallback.
+    controller, _plan, task = _evidence_repair_task({})
+    decision = controller._incomplete_execution_gate_decision(task)
+    assert decision.status == "partial_failure"
+    assert decision.repair_kind == "none"
+    assert decision.instructions == ""
+    assert "receipt" not in decision.reason.lower()
+    assert "receipt" not in decision.instructions.lower()
+    assert "re-execute" not in decision.reason.lower()
+    assert "re-execute" not in decision.instructions.lower()
+    assert len(decision.unresolved_evidence_gaps) == 3
+    assert decision.unresolved_evidence_gaps[0].startswith("pub:")
+
+
+def test_controller_execution_repair_decision_ignores_blocked_rows_for_unresolved_requirements(monkeypatch):
+    # Only routes for requirements the gate still considers unresolved may
+    # make the decision terminally blocked. A stale blocked diagnostic for a
+    # requirement with no unresolved acceptance requirement (here "ghost")
+    # must not suppress the per-reason execution repair for real gaps.
+    controller, plan, task = _evidence_repair_task({
+        "ghost": {"reason": "source_error", "source_error_detail": "frozen_source_unavailable"},
+    })
+    monkeypatch.setattr(controller, "_resolve_controller_execution_evidence", lambda *args, **kwargs: {})
+    monkeypatch.setattr(controller, "_acceptance_recovery_context", lambda *_args, **_kwargs: [])
+    decision = controller._controller_execution_repair_decision(plan, task, [])
+    assert decision.repair_kind == "execution"
+    assert decision.instructions
+    assert "blocked by contract" not in decision.reason
+
+
+def test_evaluator_mapping_incomplete_resolving_all_skips_repair_decision(
+    execution_binding_case, monkeypatch,
+):
+    controller, plan, task, _criterion, producer, analysis, _root, _events = execution_binding_case
+    monkeypatch.setattr(
+        controller, "_retain_mapping_assessment",
+        lambda *_args, **_kwargs: {"execution_complete": False, "coverage_gaps": ["assigned identity gap"]},
+    )
+    monkeypatch.setattr(controller, "_endpoint_evidence_guard", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(controller, "_interactive_denial_gate", lambda *_args, **_kwargs: "")
+    monkeypatch.setattr(controller, "_task_evaluator_prompt", lambda *_args, **_kwargs: "evaluator prompt")
+    evaluator_calls = []
+
+    def run_json_text_agent(*_args, **_kwargs):
+        evaluator_calls.append(1)
+        return {"status": "done", "reason": "execution reconciled"}
+
+    monkeypatch.setattr(controller, "_run_json_text_agent", run_json_text_agent)
+    decision = controller._evaluate_task(plan, plan.phases[0], task, "", [producer, analysis], [])
+    assert decision.status == "done"
+    assert decision.repair_kind == "none"
+    assert evaluator_calls == [1]
+
+
+def test_mixed_publication_and_execution_routes_use_per_reason_prompt_not_publication_only():
+    controller, plan, task = _evidence_repair_task({
+        "pub": {"reason": "missing_output"},
+        "exec": {"reason": "missing_capability", "missing_capabilities": ["request"]},
+    })
+    prompt = controller._execution_prerequisite_recovery_prompt(plan, task, [], next_cycle=2)
+    assert "Execution Evidence Recovery" in prompt
+    assert "Publication-Only Evidence Repair" not in prompt
+    assert "pub (missing_output)" in prompt
+    assert "exec (missing_capability)" in prompt
+
+
+def _acceptance_gate_task(diagnostics):
+    criterion = AcceptanceCriterion(
+        id="criterion-1", description="Request endpoint",
+        evidence_requirements=[EvidenceRequirement(kind="artifact")],
+        execution_requirements=[ExecutionRequirement("pub", "Publish output", "target:target-1"),
+                                ExecutionRequirement("exec", "Execute request", "target:target-1")],
+    )
+    task = Task(
+        task_uid="acceptance-gate-task", title="Gate repair", objective="Request endpoint", phase=1,
+        status="active", target_ids=["target-1"],
+        acceptance=AcceptanceContract(
+            mode="outcome",
+            basis=AcceptanceBasis(
+                kind="procedure", description="Bounded request", source_refs=["target:target-1"],
+                procedure={"methods": ["request"], "limits": {"max_requests": 1},
+                           "stop_condition": "first_limit_reached", "gap_policy": "record_unassessed",
+                           "output_kind": "artifact"},
+            ), criteria=[criterion],
+        ),
+        recovery_context={"execution_requirement_diagnostics": diagnostics},
+    )
+    return _plan(), task
+
+
+@pytest.mark.parametrize("diagnostics", [
+    {"pub": {"reason": "source_error", "source_error_detail": "frozen_source_unavailable"},
+     "exec": {"reason": "source_error", "source_error_detail": "frozen_snapshot_mismatch"}},
+    {"pub": {"reason": "contract_inconsistent"}, "exec": {"reason": "frozen_source_unavailable"}},
+])
+def test_acceptance_gate_blocked_routes_do_not_reinvoke_agent(monkeypatch, diagnostics):
+    plan, task = _acceptance_gate_task(diagnostics)
+    state = FakeState(plan, tasks=[task], acceptance_complete=False)
+    prompts = []
+
+    def text_runner(role, _prompt, _tools, _system_prompt):
+        if role == "task_prompt_builder":
+            return '{"prompt":"request endpoint","tools":[]}'
+        raise AssertionError(role)
+
+    def work_runner(_role, prompt, _tools, _system, _policy):
+        prompts.append(prompt)
+        return workflow_mod.TaskExecutorCycleResult(
+            text="Attempted acceptance",
+            outcomes=[ToolOutcome(
+                sequence=1, tool_use_id="acceptance-1", tool_name="record_task_acceptance", success=False,
+                correctable=True, input_summary="record acceptance",
+                output_summary="Execution evidence is required before acceptance.",
+            )],
+        )
+
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(env_ints={"CYBER_WORKFLOW_TASK_EXECUTION_CYCLES": 3}),
+        budget=BudgetConfig(max_duration_minutes=60), state_store=state, text_runner=text_runner,
+        work_runner=work_runner, executor_session_factory=retained_work_runner(work_runner),
+    )
+    monkeypatch.setattr(controller, "_auto_reconcile_execution_evidence", lambda *args, **kwargs: False)
+    # Preserve the seeded resolver-shaped diagnostics through the gate.
+    monkeypatch.setattr(controller, "_resolve_controller_execution_evidence", lambda *args, **kwargs: {})
+    controller._run_task(plan, plan.phases[0], task)
+    assert len(prompts) == 1
+    assert state.tasks[0].status == "partial_failure"
+
+
+def test_acceptance_gate_mixed_routes_still_repair_execution_requirement(monkeypatch):
+    plan, task = _acceptance_gate_task({
+        "pub": {"reason": "missing_output", "missing_capabilities": [], "missing_identities": []},
+        "exec": {"reason": "missing_capability", "missing_capabilities": ["request"], "missing_identities": []},
+    })
+    state = FakeState(plan, tasks=[task], acceptance_complete=False)
+    prompts = []
+
+    def text_runner(role, _prompt, _tools, _system_prompt):
+        if role == "task_prompt_builder":
+            return '{"prompt":"request endpoint","tools":[]}'
+        raise AssertionError(role)
+
+    def work_runner(_role, prompt, _tools, _system, _policy):
+        prompts.append(prompt)
+        if len(prompts) == 1:
+            return workflow_mod.TaskExecutorCycleResult(
+                text="Attempted acceptance",
+                outcomes=[ToolOutcome(
+                    sequence=1, tool_use_id="acceptance-1", tool_name="record_task_acceptance", success=False,
+                    correctable=True, input_summary="record acceptance",
+                    output_summary="Execution evidence is required before acceptance.",
+                )],
+            )
+        return workflow_mod.TaskExecutorCycleResult(text="repair attempted", outcomes=[])
+
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(env_ints={"CYBER_WORKFLOW_TASK_EXECUTION_CYCLES": 3}),
+        budget=BudgetConfig(max_duration_minutes=60), state_store=state, text_runner=text_runner,
+        work_runner=work_runner, executor_session_factory=retained_work_runner(work_runner),
+    )
+    monkeypatch.setattr(controller, "_auto_reconcile_execution_evidence", lambda *args, **kwargs: False)
+    monkeypatch.setattr(controller, "_resolve_controller_execution_evidence", lambda *args, **kwargs: {})
+    controller._run_task(plan, plan.phases[0], task)
+    assert len(prompts) == 2
+    assert "Execution Evidence Recovery" in prompts[1]
+    assert "Publication-Only Evidence Repair" not in prompts[1]
+    assert "exec (missing_capability)" in prompts[1]
+
+
+def test_evaluator_publication_only_repair_carries_evidence_and_restricted_tools(monkeypatch):
+    plan, task = _acceptance_gate_task({
+        "pub": {"reason": "missing_output", "missing_capabilities": [], "missing_identities": []},
+        "exec": {"reason": "matched", "missing_capabilities": [], "missing_identities": []},
+    })
+    state = FakeState(plan, tasks=[task], acceptance_complete=False)
+    state.acceptance_results[task.task_uid] = [AcceptanceResult(
+        criterion_id="criterion-1", status="satisfied", disposition="observation",
+        summary="Accepted", evidence_refs=("artifact:artifacts/retained.txt",),
+    )]
+    calls = []
+
+    def text_runner(role, _prompt, _tools, _system_prompt):
+        if role == "task_prompt_builder":
+            return json.dumps({"prompt": "request endpoint", "tools": [
+                "shell", "editor", "read_artifact", "record_task_acceptance", "store_observation",
+            ]})
+        raise AssertionError(role)
+
+    def work_runner(_role, prompt, tools, _system, _policy):
+        calls.append((prompt, {workflow_mod.get_tool_name(tool) for tool in tools}))
+        return workflow_mod.TaskExecutorCycleResult(text="cycle", outcomes=[])
+
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(env_ints={"CYBER_WORKFLOW_TASK_EXECUTION_CYCLES": 2}),
+        budget=BudgetConfig(max_duration_minutes=60), state_store=state, text_runner=text_runner,
+        work_runner=work_runner, executor_session_factory=retained_work_runner(work_runner),
+    )
+    monkeypatch.setattr(controller, "_resolve_controller_execution_evidence", lambda *args, **kwargs: {})
+    monkeypatch.setattr(
+        controller, "_acceptance_recovery_context",
+        lambda *_args, **_kwargs: [{"reference": "artifact:artifacts/retained.txt", "source": "prior_acceptance"}],
+    )
+    controller._run_task(plan, plan.phases[0], task)
+    assert len(calls) == 2
+    assert "Publication-Only Evidence Repair" in calls[1][0]
+    assert "artifact:artifacts/retained.txt" in calls[1][0]
+    assert calls[1][1] <= set(workflow_mod._PUBLICATION_ONLY_RECOVERY_TOOL_NAMES)
+    assert "shell" not in calls[1][1]
+    assert "record_task_acceptance" not in calls[1][1]
+
+
+def test_controller_comparison_publication_only_retained_instruction_is_verbatim_and_restricted():
+    plan, task = _acceptance_gate_task({})
+    instructions = (
+        "## Publication-Only Evidence Repair\n"
+        "Start fresh actor cycle 1 for the existing task. Execution already matched.\n"
+        "Retained artifact references:\n- artifact:artifacts/retained.txt (source: controller_capture)\n"
+        "Do not call record_task_acceptance. Do not navigate or run shell tools."
+    )
+    task = replace(task, recovery_context={
+        "controller_comparison_repair": {
+            "attempted": True, "instructions": instructions,
+            "reason": "Controller comparison repair", "evidence_gaps": ["pub: missing output"],
+        },
+    })
+    state = FakeState(plan, tasks=[task], acceptance_complete=False)
+    calls = []
+
+    def text_runner(role, _prompt, _tools, _system_prompt):
+        if role == "task_prompt_builder":
+            return json.dumps({"prompt": "request endpoint", "tools": [
+                "shell", "editor", "read_artifact", "record_task_acceptance", "store_observation",
+            ]})
+        raise AssertionError(role)
+
+    def work_runner(_role, prompt, tools, _system, _policy):
+        calls.append((prompt, {workflow_mod.get_tool_name(tool) for tool in tools}))
+        return workflow_mod.TaskExecutorCycleResult(text="cycle", outcomes=[])
+
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(env_ints={"CYBER_WORKFLOW_TASK_EXECUTION_CYCLES": 3}),
+        budget=BudgetConfig(max_duration_minutes=60), state_store=state, text_runner=text_runner,
+        work_runner=work_runner, executor_session_factory=retained_work_runner(work_runner),
+    )
+    controller._run_task(plan, plan.phases[0], task)
+    assert len(calls) == 1
+    assert calls[0][0].startswith(instructions)
+    assert "Repair the retained comparison evidence" not in calls[0][0]
+    assert "'instructions':" not in calls[0][0]
+    assert calls[0][1] <= set(workflow_mod._PUBLICATION_ONLY_RECOVERY_TOOL_NAMES)
+    assert "shell" not in calls[0][1]
+    assert "record_task_acceptance" not in calls[0][1]
+
+
+@pytest.mark.parametrize("diagnostics", [
+    {"pub": {"reason": "source_error", "source_error_detail": "frozen_source_unavailable"},
+     "exec": {"reason": "source_error", "source_error_detail": "frozen_snapshot_mismatch"}},
+    {"pub": {"reason": "contract_inconsistent"},
+     "exec": {"reason": "assigned_http_subject_has_no_usable_execution_contract"}},
+])
+def test_evaluator_all_blocked_routes_do_not_reinvoke_agent(monkeypatch, diagnostics):
+    plan, task = _acceptance_gate_task(diagnostics)
+    state = FakeState(plan, tasks=[task], acceptance_complete=False)
+    state.acceptance_results[task.task_uid] = [AcceptanceResult(
+        criterion_id="criterion-1", status="satisfied", disposition="observation",
+        summary="Accepted", evidence_refs=("artifact:artifacts/retained.txt",),
+    )]
+    calls = []
+
+    def text_runner(role, _prompt, _tools, _system_prompt):
+        if role == "task_prompt_builder":
+            return '{"prompt":"request endpoint","tools":[]}'
+        raise AssertionError(role)
+
+    def work_runner(_role, prompt, tools, _system, _policy):
+        calls.append((prompt, {workflow_mod.get_tool_name(tool) for tool in tools}))
+        return workflow_mod.TaskExecutorCycleResult(text="cycle", outcomes=[])
+
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(env_ints={"CYBER_WORKFLOW_TASK_EXECUTION_CYCLES": 3}),
+        budget=BudgetConfig(max_duration_minutes=60), state_store=state, text_runner=text_runner,
+        work_runner=work_runner, executor_session_factory=retained_work_runner(work_runner),
+    )
+    monkeypatch.setattr(controller, "_resolve_controller_execution_evidence", lambda *args, **kwargs: {})
+    controller._run_task(plan, plan.phases[0], task)
+    assert len(calls) == 1
+    assert "Publication-Only Evidence Repair" not in calls[0][0]
+    assert "Execution Evidence Recovery" not in calls[0][0]
+    assert state.tasks[0].status == "partial_failure"
+
+
+def test_auto_reconcile_persists_valid_evidence_before_repair_routing(execution_binding_case, tmp_path):
+    controller, plan, task, _criterion, producer, analysis, root, _events = execution_binding_case
+    before = {path.name: path.read_text() for path in root.iterdir()}
+    assert controller._auto_reconcile_execution_evidence(plan, task, []) is False
+    assert controller._auto_reconcile_execution_evidence(plan, task, [producer, analysis]) is True
+    stored = next(item for item in controller.state.list_tasks() if item.task_uid == task.task_uid)
+    assert stored.recovery_context["execution_evidence_receipts"]["proof"]
+    assert {path.name: path.read_text() for path in root.iterdir()} == before
+
+
+def test_auto_reconcile_returns_false_without_execution_requirements():
+    controller, plan, task = _evidence_repair_task({})
+    task = replace(task, acceptance=AcceptanceContract(
+        mode="outcome",
+        basis=AcceptanceBasis(
+            kind="procedure", description="Acquire", source_refs=["target:target-1"],
+            procedure={"methods": ["request"], "limits": {"max_requests": 5}, "stop_condition": "first_limit_reached", "gap_policy": "record_unassessed", "output_kind": "artifact"},
+        ),
+        criteria=[AcceptanceCriterion("criterion", "Observe", evidence_requirements=[EvidenceRequirement(kind="artifact")])],
+    ))
+    assert controller._auto_reconcile_execution_evidence(plan, task, []) is False
+
+
+def test_run_task_real_auto_reconcile_suppresses_repair_prompt_for_stale_diagnostic(execution_binding_case):
+    """Drive ``_run_task`` through the real auto-reconcile path.
+
+    Real (not mocked): ``_auto_reconcile_execution_evidence``,
+    ``_resolve_controller_execution_evidence`` and receipt persistence. The
+    seeded task carries a stale ``missing_capability`` diagnostic, but the
+    first actor cycle's journal now contains both the producer and the
+    analysis outcome, so the real resolver satisfies the requirement on
+    re-run. Only the LLM-facing ``text_runner``/``work_runner`` are fakes,
+    mirroring the other acceptance-gate integration tests; neither
+    ``_auto_reconcile_execution_evidence`` nor
+    ``_resolve_controller_execution_evidence`` is patched.
+    """
+    controller, plan, task, _criterion, producer, analysis, _root, _events = execution_binding_case
+    task = replace(task, recovery_context={
+        "execution_requirement_diagnostics": {
+            "proof": {"reason": "missing_capability", "missing_capabilities": ["analyze"]},
+        },
+    })
+    controller.state.store_task(task)
+    controller.state.acceptance_complete = False
+    controller.state.acceptance_results[task.task_uid] = []
+    prompts = []
+    receipts_at_prompt = []
+
+    def text_runner(role, _prompt, _tools, _system_prompt):
+        if role == "task_prompt_builder":
+            return '{"prompt":"request endpoint","tools":[]}'
+        raise AssertionError(role)
+
+    def work_runner(_role, prompt, _tools, _system, _policy):
+        prompts.append(prompt)
+        stored = next(item for item in controller.state.list_tasks() if item.task_uid == task.task_uid)
+        receipts_at_prompt.append(dict(stored.recovery_context.get("execution_evidence_receipts") or {}))
+        if len(prompts) == 1:
+            return workflow_mod.TaskExecutorCycleResult(
+                text="Attempted acceptance",
+                outcomes=[
+                    producer,
+                    analysis,
+                    ToolOutcome(
+                        sequence=3, tool_use_id="acceptance-1", tool_name="record_task_acceptance",
+                        success=False, correctable=True, input_summary="record acceptance",
+                        output_summary="Execution evidence is required before acceptance.",
+                    ),
+                ],
+            )
+        return workflow_mod.TaskExecutorCycleResult(text="resubmitting acceptance", outcomes=[])
+
+    controller.text_runner = text_runner
+    controller.executor_session_factory = retained_work_runner(work_runner)
+    controller._run_task(plan, plan.phases[0], task)
+
+    assert len(prompts) >= 2
+    # Nothing was reconciled before the first actor cycle; the real
+    # resolver persisted the receipt between the first and second cycles.
+    assert receipts_at_prompt[0] == {}
+    assert receipts_at_prompt[1].get("proof")
+    # Every follow-up turn is an acceptance resubmission only: no
+    # execution or publication repair prompt is issued.
+    for prompt in prompts[1:]:
+        assert "Compact Task Continuation" in prompt
+        assert "record_task_acceptance" in prompt
+        assert "Execution Evidence Recovery" not in prompt
+        assert "Publication-Only Evidence Repair" not in prompt
+    final = next(item for item in controller.state.list_tasks() if item.task_uid == task.task_uid)
+    assert final.recovery_context["execution_evidence_receipts"]["proof"]
+    assert final.recovery_context["execution_requirement_diagnostics"]["proof"]["reason"] == "matched"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [200, 400, 500])
+@pytest.mark.parametrize("navigation", [False, True])
+async def test_raw_http_capture_satisfies_fresh_snapshot_receipt(execution_binding_case, monkeypatch, status, navigation):
+    import httpx
+
+    from modules.tools import memory
+    from modules.tools.http_request import http_request
+    from modules.tools.http_request_usages import request_usage
+
+    controller, plan, task, criterion, _producer, _analysis, root, _events = execution_binding_case
+    controller.runtime.config.module = "web"
+    url = "https://target.test:8443/item?name=owned"
+    usage = request_usage("GET", url)
+    attributes = {"http_subject_kind": "navigation"} if navigation else {"request_usage": usage}
+    manifest = {"items": [{"id": "item", "kind": "endpoint", "value": url, "attributes": attributes}]}
+    monkeypatch.setattr(workflow_mod, "_load_inventory_manifest", lambda _: (manifest, "frozen"))
+    criterion = replace(criterion, execution_requirements=[ExecutionRequirement(
+        "proof", "Execute frozen usage", "target:target-1", capabilities=["request"], item_ids=["item"],
+    )])
+    task = replace(task, auth_context={}, recovery_context={"http_execution_kind": "navigation" if navigation else "request_usage"},
+                   acceptance=AcceptanceContract(
+        mode="coverage", basis=AcceptanceBasis(
+            kind="snapshot", description="Frozen usage", source_refs=["artifact:inventory.json"],
+            snapshot_hash="frozen", item_ids=["item"],
+        ), criteria=[criterion],
+    ))
+    controller.state.store_task(task)
+    monkeypatch.setattr(memory, "_get_database_store", lambda: object())
+    monkeypatch.setattr(memory, "active_credential_task", lambda *_: task)
+    monkeypatch.setattr(memory, "_operation_output_root", lambda: str(root.parent))
+    client_type = httpx.AsyncClient
+    calls = []
+
+    def respond(request):
+        calls.append(request)
+        return httpx.Response(status, text="observed response")
+
+    monkeypatch.setattr("modules.tools.http_request.httpx.AsyncClient", lambda **kwargs: client_type(
+        transport=httpx.MockTransport(respond), **kwargs,
+    ))
+    result = await http_request("GET", url, tool_context=SimpleNamespace(
+        cancel_signal=None, tool_use={"toolUseId": "request"},
+    ))
+    outcome = ToolOutcome(
+        sequence=1, tool_use_id="request", tool_name="http_request", success=True, correctable=False,
+        input_summary="", structured_input={"method": "GET", "url": url}, output_summary=json.dumps(result),
+    )
+    assert controller._resolve_controller_execution_evidence(plan, task, criterion, [outcome]) == {
+        "proof": [result["capture_ref"]],
+    }
+    assert controller._all_execution_requirements_resolved(plan, task, [outcome])
+    assert len(calls) == 1
+
+
+def test_execution_telemetry_excludes_sensitive_binding_values(execution_binding_case):
+    controller, _plan_value, task, criterion, _producer, _analysis, _root, events = execution_binding_case
+    diagnostics = {"proof": {"reason": "matched", "request_bindings": {"call": [{"body": "private-value"}]}}}
+    controller._emit_controller_execution_evidence(task, criterion, {}, {}, {"request"}, diagnostics)
+    assert "private-value" not in json.dumps(events[-1])
+    assert diagnostics["proof"]["request_bindings"]  # Persisted state remains exact.
+
+
+def test_navigation_assignments_preserve_accessibility_through_identity_expansion(worker_flow_case, monkeypatch):
+    from modules.operation_plugins.web.inventory_assignment import assign_inventory_tasks
+    from modules.tools.http_request_usages import request_usage
+
+    controller, original, *_ = worker_flow_case
+    plan = replace(_plan(), targets=[OperationTarget("target-1", "https://target.test", "network")])
+    phase = plan.phases[0]
+    contract = SimpleNamespace(
+        module="web", authentication_matrix_workstreams={"authenticated_credential_coverage": ["none"]},
+        controller_mapping_workstreams=[], authentication_comparison_workstreams=[],
+    )
+    monkeypatch.setattr(controller, "_phase_task_contract", lambda _: contract)
+    item = {"id": "route", "kind": "endpoint", "value": "https://target.test/marketplace", "attributes": {
+        "http_subject_kind": "navigation", "interaction": {"operations": ["POST"]},
+    }}
+    criterion = replace(original.acceptance.criteria[0], execution_requirements=(ExecutionRequirement(
+        "navigation", "Access assigned route", "target:target-1", capabilities=("request",), item_ids=("route",),
+    ),))
+    original = replace(original, target_ids=["target-1"], acceptance=AcceptanceContract(
+        mode="coverage", basis=AcceptanceBasis(kind="snapshot", description="Route", item_ids=("route",),
+                                               source_refs=("artifact:inventory.json",), snapshot_hash="digest"),
+        criteria=(criterion,),
+    ), recovery_context={"phase_task_contract": {"module": "web", "workstream": "authenticated_credential_coverage"}})
+    task = assign_inventory_tasks([original], [], lambda _: ({"items": [item]}, "digest"))[0]
+    # Navigation does not inherit an endpoint summary's method.
+    assert controller._controller_baseline_input({"items": [item]}, ["route"]) == (item["value"], ["GET"])
+    catalog = {"https://target.test": {"user": ["credential:first"]}}
+    monkeypatch.setattr(controller, "_web_comparison_execution_metadata", lambda _p, _ph, task: task)
+    expanded = controller._expand_authentication_comparisons(plan, phase, [task], [], catalog)
+    assert expanded
+    assert all(candidate.objective == task.objective for candidate in expanded)
+    assert all(not controller._requires_comparison_assessment(phase, candidate) for candidate in expanded)
+    item["attributes"] = {"request_usage": request_usage("GET", item["value"])}
+    proposal = SimpleNamespace(workstream="authorization_comparison")
+    assert controller._controller_web_baseline_execution_owner(
+        contract, proposal, {"items": [item]}, ["route"], plan.targets,
+    ) == "executor"
+
+
+def test_inventory_subject_guidance_is_rendered_once_across_prompt_paths(worker_flow_case, monkeypatch):
+    controller, original, *_ = worker_flow_case
+    controller.runtime.config.module = "web"
+    task = replace(original, recovery_context={"inventory_assignment": [
+        {"item_id": "route", "kind": "navigation", "reason": "declared_navigation_surface"},
+        {"item_id": "param", "kind": "discovery_candidate", "reason": "missing_request_contract"},
+    ]})
+    controller.state.store_task(task)
+    plan = _plan()
+    phase = plan.phases[0]
+    monkeypatch.setattr(workflow_mod, "build_role_tools", lambda *_args, **_kwargs: [])
+    draft = {"prompt": "Inspect assigned sources", "tools": [], "shell_commands": []}
+    prompts = [
+        controller._task_prompt_builder_prompt(plan, phase, task),
+        controller._task_prompt_critic_prompt(plan, phase, task, draft),
+        controller._task_prompt_revision_prompt(plan, phase, task, draft, ["Stay within assignment"]),
+        controller._task_prompt_bounded_repair_prompt(plan, phase, task, draft, ["Stay within assignment"]),
+        controller._task_executor_contract(task, {"record_task_acceptance"}, plan=plan,
+                                           task_policy=controller._task_policy_guidance(task)),
+    ]
+    for prompt in prompts:
+        assert prompt.count("inventory_subjects[2]{item_id,kind,reason}") == 1
+        assert '"inventory_assignment"' not in prompt
+        assert "Standalone parameter names" in prompt
+    evaluator = controller._task_evaluator_prompt(plan, phase, task)
+    assert "does not require executing login or registration" in " ".join(evaluator.split())
+    assert "naming the frozen criterion ID and the missing fact" in evaluator
+
+
+@pytest.mark.parametrize("profile", ["HTTP", "network", "filesystem"])
+def test_controller_repair_consistency_preserves_terminal_gaps(profile):
+    parse = MultiAgentWorkflowController._evaluator_repair_from_data
+    with pytest.raises(workflow_mod.WorkflowInvariantError, match="requires empty instructions"):
+        parse({"repair": {"kind": "none"}, "instructions": f"Revise {profile} evidence"})
+    assert parse({"repair": {"kind": "none", "evidence_gaps": [f"{profile} prerequisite unavailable"]},
+                  "instructions": ""})["kind"] == "none"
+
+
+def test_web_evaluator_retains_acquisition_facts_and_mapping_scope(worker_flow_case, monkeypatch):
+    from modules.agents.prompt_context import fit_task_prompt
+
+    controller, task, *_ = worker_flow_case
+    controller.runtime.config.module = "web"
+    outcome = ToolOutcome(sequence=1, tool_use_id="acquire", tool_name="api_manifest_inventory",
+                          success=True, correctable=False, input_summary="", output_summary=json.dumps({
+                              "artifact_ref": "artifact:inventory.json"}),
+                          structured_output={"artifact_ref": "artifact:inventory.json"})
+    manifest = {"items": [], "mapping_coverage": [{"workstream": "api_contracts", "attempts": [
+        {"outcome": "contract", "url": "https://target.test/spec", "artifact_ref": "artifact:spec.json"},
+        {"outcome": "unavailable"},
+    ]}]}
+    monkeypatch.setattr(workflow_mod, "_load_inventory_manifest", lambda _: (manifest, "digest"))
+    for investigation in (False, True):
+        prompt = controller._task_evaluator_prompt(_plan(), _plan().phases[0], task,
+            worker_context="Worker claims all schemas failed", tool_outcomes=[outcome], investigation=investigation)
+        assert prompt.count("contracts=1, request_usages=0, failed_candidates=1") == 1
+        assert "does not require executing login or registration" in " ".join(prompt.split())
+        assert "criterion_ids" in prompt
+        fitted = fit_task_prompt(prompt, "", [], "test", 100000, 1000, lambda _: None,
+                                 estimate_input=lambda text: len(text) // 4)
+        assert "https://target.test/spec,artifact:spec.json" in fitted
+        assert "Repair missing documentation from retained source/browser evidence" in fitted
+    # Tool-free finalization appends its contract to retained investigation messages.
+    final = controller._task_evaluator_prompt(_plan(), _plan().phases[0], task, decision_only=True)
+    assert "synthesize a missing artifact from retained evidence" in final
+
+
+@pytest.mark.parametrize("outcome", ["done", "partial_failure"])
+def test_inventory_correction_uses_diagnostics_once_and_retained_evidence(monkeypatch, outcome):
+    plan = _plan()
+    diagnostic = {"source_artifact": "artifact:artifacts/bad.json", "source_sha256": "a" * 64,
+                  "reason": "$.items[0].value requires an absolute URL"}
+    parent = Task("source", "Synthesis", "Build inventory", phase=1, status="partial_failure",
+                  recovery_context={"controller_inventory_synthesis": {"rejected_sources": [diagnostic]}})
+    replacement = replace(parent, task_uid="repair", status="pending", replacement_of="source")
+    state = FakeState(plan, tasks=[parent, replacement])
+    controller = MultiAgentWorkflowController(runtime=_runtime(), budget=BudgetConfig(max_duration_minutes=60),
+                                            state_store=state)
+    monkeypatch.setattr(controller, "_create_contract_prerequisite_replacement_task", lambda _: replacement)
+    calls = []
+
+    def run(_plan, _phase, task):
+        assert task.recovery_context["inventory_source_correction_active"]
+        assert "Do not perform target requests" in task.objective
+        assert diagnostic["source_sha256"] in task.objective
+        prompt = controller._task_prompt_builder_prompt(plan, plan.phases[0], task)
+        assert "Artifact correction only" in prompt
+        assert "Do not perform target requests" in prompt
+        assert controller._run_controller_inventory_synthesis(plan, plan.phases[0], task) is False
+        calls.append("correction")
+        state.patch_task(task.task_uid, status=outcome, evidence_additions=["artifact:artifacts/corrected.json"])
+
+    def synthesize(_plan, _phase, task):
+        if task.recovery_context["inventory_source_correction_active"]:
+            return False
+        assert not task.recovery_context["inventory_source_correction_active"]
+        assert "artifact:artifacts/corrected.json" in task.evidence
+        calls.append("synthesis")
+        return True
+
+    monkeypatch.setattr(controller, "_run_task", run)
+    monkeypatch.setattr(controller, "_run_controller_inventory_synthesis", synthesize)
+    assert controller._repair_failed_inventory_synthesis(plan, parent) == (outcome == "done")
+    assert calls == (["correction", "synthesis"] if outcome == "done" else ["correction"])
+
+
+@pytest.mark.parametrize("required,complete,expected", [(True, False, ["auth_workflow"]),
+                                                       (False, False, []), (True, True, [])])
+def test_partial_inventory_blocks_only_declared_dependencies(monkeypatch, required, complete, expected):
+    acceptance = _acceptance()
+    acceptance = replace(acceptance, basis=replace(acceptance.basis, kind="snapshot", procedure=None,
+                         source_refs=("artifact:artifacts/inventory.json",)), manifest_hash="")
+    task = Task("consumer", "Assess available inventory", "Assess", phase=1, status="active", acceptance=acceptance,
+                recovery_context={"phase_task_contract": {
+                    "depends_on_workstreams": ["auth_workflow"] if required else []}})
+    state = FakeState(_plan(), tasks=[task])
+    controller = MultiAgentWorkflowController(runtime=_runtime(), budget=BudgetConfig(max_duration_minutes=60),
+                                            state_store=state)
+    monkeypatch.setattr(controller, "_load_controller_inventory_manifest", lambda *_: (
+        {"mapping_coverage": [{"workstream": "auth_workflow", "complete": complete}]}, "digest"))
+    assert controller._missing_inventory_workstreams(_plan(), task) == expected
+    if expected:
+        controller._run_task_in_trace(_plan(), _plan().phases[0], task)
+        assert state.list_tasks()[0].status == "blocked"
+
+
+def test_discovery_structural_guard_repairs_before_semantic_review(worker_flow_case, monkeypatch):
+    controller, task, *_ = worker_flow_case
+    task.recovery_context.update(inventory_resolution=True, inventory_assignment=[
+        {"item_id": "subject", "target_id": "target-1"}])
+    result = SimpleNamespace(status="satisfied", evidence_refs=["artifact:published"])
+    doc = {"items": [], "unassessed_gaps": [{"item_id": "subject", "reason": "Missing binding"}]}
+    monkeypatch.setattr(workflow_mod, "_load_inventory_manifest", lambda _: (doc, "digest"))
+    agent = Mock()
+    monkeypatch.setattr(controller, "_run_json_text_agent", agent)
+    decision = controller._evaluate_task(_plan(), _plan().phases[0], task, acceptance_results=[result])
+    assert decision.status == "partial_failure" and decision.repair_kind == "acceptance"
+    assert "subject (target-1)" in decision.unresolved_evidence_gaps[0]
+    assert "retained evidence" in decision.instructions
+    agent.assert_not_called()
+
+
+@pytest.mark.parametrize("profile", ["HTTP", "network", "filesystem"])
+def test_search_contract_survives_assembled_review_paths(worker_flow_case, profile):
+    from modules.agents.prompt_context import fit_task_prompt
+
+    controller, task, *_ = worker_flow_case
+    for options in ({}, {"investigation": True}, {"decision_only": True}):
+        prompt = controller._task_evaluator_prompt(_plan(), _plan().phases[0], task,
+            worker_context=f"Continuation repair: inspect {profile} retained evidence", **options)
+        fitted = fit_task_prompt(prompt, "", [], "test", 100000, 1000, lambda _: None,
+                                 estimate_input=lambda text: len(text) // 4)
+        assert "search_regex=true" in fitted
+        assert "literal" in fitted
+
+
+def test_corrected_discovery_passes_structure_without_target_execution(worker_flow_case, monkeypatch):
+    controller, task, *_ = worker_flow_case
+    task.recovery_context.update(inventory_resolution=True, inventory_assignment=[
+        {"item_id": "subject", "target_id": "target-1"}])
+    result = SimpleNamespace(status="satisfied", evidence_refs=["artifact:published"])
+    doc = {"unassessed_gaps": [{"item_id": "subject", "target_id": "target-1", "reason": "No binding"}]}
+    monkeypatch.setattr(workflow_mod, "_load_inventory_manifest", lambda _: (doc, "corrected-digest"))
+    semantic_boundary = Mock(return_value="Independent semantic concern")
+    monkeypatch.setattr(controller, "_endpoint_evidence_guard", semantic_boundary)
+    decision = controller._evaluate_task(_plan(), _plan().phases[0], task, acceptance_results=[result])
+    semantic_boundary.assert_called_once()
+    assert decision.reason == "Independent semantic concern"
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_discovery_review_binding_is_immutable(worker_flow_case, monkeypatch, changed):
+    controller, task, *_ = worker_flow_case
+    task.recovery_context.update(inventory_resolution=True, inventory_assignment=[
+        {"item_id": "subject", "target_id": "target-1"}])
+    result = SimpleNamespace(status="satisfied", evidence_refs=["artifact:published"])
+    doc = {"unassessed_gaps": [{"item_id": "subject", "target_id": "target-1", "reason": "No binding"}]}
+    monkeypatch.setattr(workflow_mod, "_load_inventory_manifest", lambda _: (doc, "digest"))
+    boundary = Mock(return_value="Semantic review boundary")
+    monkeypatch.setattr(controller, "_endpoint_evidence_guard", boundary)
+    controller._evaluate_task(_plan(), _plan().phases[0], task, acceptance_results=[result])
+    task = next(item for item in controller.state.list_tasks() if item.task_uid == task.task_uid)
+    if changed:
+        monkeypatch.setattr(workflow_mod, "_load_inventory_manifest", lambda _: (doc, "changed"))
+    boundary.reset_mock()
+    decision = controller._evaluate_task(_plan(), _plan().phases[0], task, acceptance_results=[result])
+    assert (decision.repair_kind == "acceptance") is changed
+    assert boundary.call_count == (0 if changed else 1)
+    events = controller.runtime.callback_handler.events
+    assert sum(event["type"] == "accepted_publication_bound" for event in events) == 1
+
+
+def test_discovery_facts_survive_assembled_investigation_and_prompt_fitting(worker_flow_case, monkeypatch):
+    from modules.agents.prompt_context import fit_task_prompt
+
+    controller, task, *_ = worker_flow_case
+    controller.runtime.config.module = "web"
+    task.recovery_context.update(inventory_resolution=True, inventory_assignment=[
+        {"item_id": "subject", "target_id": "target-1"}])
+    result = AcceptanceResult(criterion_id="task-outcome", status="satisfied",
+        evidence_refs=["artifact:published"], summary="Retained source", disposition="observation")
+    doc = {"items": [{"id": "subject", "target_id": "target-1",
+                       "attributes": {"resolution_status": "unresolved_gap"}}],
+           "unassessed_gaps": [{"item_id": "subject", "target_id": "target-1", "reason": "No binding"}]}
+    monkeypatch.setattr(workflow_mod, "_load_inventory_manifest", lambda _: (doc, "frozen-digest"))
+    for investigation in (False, True):
+        prompt = controller._task_evaluator_prompt(_plan(), _plan().phases[0], task,
+            acceptance_results=[result], investigation=investigation)
+        fitted = fit_task_prompt(prompt, "", [], "test", 100000, 1000, lambda _: None,
+                                 estimate_input=lambda text: len(text) // 4)
+        assert "artifact:published,frozen-digest,true" in fitted
+        assert "semantic support remains for review" in fitted
+        assert "resolution_status_present" in fitted
+
+
+@pytest.mark.parametrize("mapping", [False, True])
+def test_publication_repair_prompt_obligations(mapping):
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(), budget=BudgetConfig(max_duration_minutes=60), state_store=FakeState(_plan()),
+    )
+    task = Task(task_uid="repair-contract", title="Repair", objective="Publish", phase=1, status="active",
+                recovery_context={"inventory_resolution": True} if mapping else {})
+    prompt = controller._evaluator_synthesis_recovery_prompt(
+        _plan(), task, [], "Correct the rejected artifact", next_cycle=2,
+    )
+    assert ("submit_publication_repair" in prompt) is mapping
+    assert ("Required terminal tool(s): none" in prompt) is not mapping
+    if mapping:
+        assert "Required terminal tool(s): submit_publication_repair" in prompt
+        assert "Python writes, validates and records" in prompt
+
+
+@pytest.mark.parametrize("module", ["web", "missing_module", "../web", ""])
+def test_closure_policy_is_short_and_module_owned(worker_flow_case, module):
+    controller, task, *_ = worker_flow_case
+    controller.runtime.config.module = module
+    policy = controller._task_policy_guidance(task, closure_only=True)
+    if module == "web":
+        assert '"state":"symbolic"' in policy
+        assert '"location":"header"' in policy
+        assert "explicit unresolved gaps" in policy
+    else:
+        assert "Missing evidence remains an explicit coverage gap" in policy
+    assert "api_manifest_inventory" not in policy
+    assert "advanced_payload_coordinator" not in policy
+
+
+@pytest.mark.parametrize("profile", ["HTTP", "network", "filesystem"])
+@pytest.mark.parametrize("tools", [{"editor", "read_artifact", "record_task_acceptance"}, {"shell"}, set()])
+def test_closure_contract_uses_actual_cycle_tools(profile, tools):
+    task = Task(task_uid="closure-tools", title=profile, objective=f"Review {profile}", phase=1, status="active")
+    prompt = MultiAgentWorkflowController._task_executor_contract(
+        task, tools, closure_only=True, task_policy="Module repair policy",
+    )
+    assert f"Available tools this cycle: {', '.join(sorted(tools))}." in prompt
+    assert "Module repair policy" in prompt
+    assert "Do not assume preceding-cycle tools" in prompt
+    assert "do not perform discovery, authentication, or target testing" in prompt
+    assert "Required procedure capabilities" not in prompt
+
+
+@pytest.mark.parametrize("factory", [False, True])
+@pytest.mark.parametrize("repair", [None, "task_evaluator_synthesis_repair_done", "task_publication_repair_done"])
+def test_recommendations_respect_closure_policy_in_executor_wrappers(factory, repair, monkeypatch):
+    monkeypatch.setattr("modules.techniques.integration.recommendation_prompt",
+                        lambda prompt, tools: prompt + " recommendation")
+    captured = []
+
+    def work(role, prompt, tools, system, policy):
+        captured.append(prompt)
+        return "done"
+
+    @contextmanager
+    def session(role, tools, system):
+        def run(prompt, policy):
+            captured.append(prompt)
+            return "done"
+        yield run
+
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(), budget=BudgetConfig(max_duration_minutes=60),
+        state_store=FakeState(_plan()), work_runner=work,
+        executor_session_factory=session if factory else None,
+    )
+    policy = workflow_mod.AgentRunPolicy(terminal_reason=repair) if repair else None
+    with controller._task_executor_session("task_executor", [], "system") as execute:
+        execute("repair", policy, [])
+    assert captured == ["repair" if repair else "repair recommendation"]
+
+
+def test_mapping_truncation_recovery_preserves_supplied_terminal_tools(worker_flow_case):
+    controller, task, *_ = worker_flow_case
+    task.recovery_context["inventory_resolution"] = True
+    prompt = controller._evaluator_synthesis_recovery_prompt(
+        _plan(), task, [], "Retain evidence", next_cycle=2,
+        source="max_token", required_tools={"store_observation"},
+    )
+    assert "Required terminal tool(s): store_observation" in prompt
+    assert "recon_output_to_inventory_manifest" not in prompt
+
+
+def test_mapping_initial_and_repair_share_canonical_policy(worker_flow_case):
+    controller, task, *_ = worker_flow_case
+    controller.runtime.config.module = "web"
+    task.recovery_context["inventory_resolution"] = True
+    short = controller._task_policy_guidance(task, closure_only=True)
+    initial = controller._task_policy_guidance(task)
+    assert short.partition("## Repair submission only")[0].strip() in initial
+    assert "submit_publication_repair" not in initial
+    assert "submit_publication_repair" in short
+    assert '"state":"symbolic"' in short
+
+
+@pytest.mark.parametrize("repair_success", [True, False])
+@pytest.mark.parametrize("has_editor", [True, False])
+def test_rejected_publication_selects_artifact_repair_tools(monkeypatch, has_editor, repair_success):
+    task = Task("publication", "Publish", "Publish corrected retained evidence", phase=1, status="active")
+    task.recovery_context.update(inventory_resolution=True, inventory_assignment=[
+        {"item_id": "subject", "target_id": "target-1", "kind": "discovery_candidate",
+         "reason": "missing_request_contract"}])
+    state = FakeState(_plan(), tasks=[task], acceptance_complete=False)
+    callback = {}
+    prompts = []
+    names = []
+    runtime = _runtime(env_ints={"CYBER_WORKFLOW_TASK_EXECUTION_CYCLES": 1})
+
+    def builder(*args, **kwargs):
+        callback["validate"] = kwargs["publication_validator"]
+        return _tool("record_task_acceptance")
+
+    def actor(role, prompt, tools, system, policy):
+        prompts.append(prompt)
+        names.append({workflow_mod.get_tool_name(item) for item in tools})
+        if len(prompts) > 1 and repair_success:
+            monkeypatch.setattr(workflow_mod, "_load_inventory_manifest", lambda ref: ({
+                "items": [], "unassessed_gaps": [
+                    {"item_id": "subject", "target_id": "target-1", "reason": "Source binding unavailable"}
+                ],
+            }, "corrected"))
+            # This test isolates capability selection. Real validation, persistence and
+            # repair-local proof are exercised by test_publication_repair's SDK sequence.
+            state.acceptance_results[task.task_uid] = [AcceptanceResult(
+                criterion_id=task.acceptance.criteria[0].id, status="satisfied", disposition="observation",
+                summary="Explicit unresolved gap published", evidence_refs=("artifact:corrected.json",),
+            )]
+            return workflow_mod.TaskExecutorCycleResult(text="Corrected publication accepted", outcomes=[ToolOutcome(
+                sequence=2, tool_use_id="accepted", tool_name="record_task_acceptance", success=True,
+                correctable=False, input_summary="corrected", output_summary='{"complete":true}',
+            )])
+        with pytest.raises(memory_mod.PublicationValidationError):
+            callback["validate"](task, ["artifact:publication.json"])
+        return workflow_mod.TaskExecutorCycleResult(text="Publication requires correction", outcomes=[ToolOutcome(
+            sequence=len(prompts), tool_use_id=f"rejected-{len(prompts)}", tool_name="record_task_acceptance",
+            success=False, correctable=True, input_summary=str(len(prompts)), output_summary="Publication incomplete",
+        )])
+
+    controller = MultiAgentWorkflowController(
+        runtime=runtime, budget=BudgetConfig(max_duration_minutes=60), state_store=state,
+        text_runner=lambda role, *args: ('{"prompt":"publish","tools":[]}' if role == "task_prompt_builder"
+                                       else '{"status":"partial_failure","reason":"Invalid publication"}'),
+        work_runner=actor,
+    )
+    supplied = ["read_artifact", "search_artifact", "get_inventory_item", "recon_output_to_inventory_manifest"]
+    if has_editor:
+        supplied.append("editor")
+    monkeypatch.setattr(controller, "_resolve_task_executor_base_tools", lambda *args: [_tool(n) for n in supplied])
+    monkeypatch.setattr(workflow_mod, "build_record_task_acceptance_tool", builder)
+    monkeypatch.setattr(workflow_mod, "_load_inventory_manifest", lambda ref: ({"items": [], "unassessed_gaps": []}, "hash"))
+    controller._run_task(_plan(), _plan().phases[0], task)
+    events = [event for event in runtime.callback_handler.events if event["type"] == "publication_repair"]
+    assert events
+    assert events[0]["diagnostics"]
+    assert len(prompts) >= 2
+    assert names[1] == {"read_artifact", "search_artifact", "get_inventory_item", "submit_publication_repair"}
+    assert "10 targeted inspection calls, two submissions, 20 model turns" in prompts[1]
+    assert "Assigned repair templates" in prompts[1]
+    assert "Tool Selection Policy" not in prompts[1]
+    assert events[0]["missing_capabilities"] == []
+
+
+def test_filtered_inventory_publication_freezes_a_separate_normalized_copy(worker_flow_case, monkeypatch):
+    controller, *_ = worker_flow_case
+    plan = replace(_plan(), targets=[
+        OperationTarget(target_id="target-1", value="https://target.test", type="network"),
+    ])
+    monkeypatch.setattr(memory_mod, "_get_active_plan", lambda: plan)
+    source = Path(workflow_mod._operation_output_root()) / "inventory.json"
+    source.write_text(json.dumps({"items": [
+        {"id": "inside", "kind": "endpoint", "target_id": "target-1", "value": "https://target.test/login"},
+        {"id": "outside", "kind": "endpoint", "target_id": "target-1", "value": "https://outside.test/login"},
+    ], "unassessed_gaps": []}))
+    original = source.read_bytes()
+    reference = memory_mod.canonical_artifact_reference(str(source))
+    manifest, expected_digest = controller._load_controller_inventory_manifest(plan, reference)
+    published = memory_mod._publish_inventory_snapshot(reference, manifest)
+    assert published != reference
+    assert source.read_bytes() == original
+    normalized, actual_digest = memory_mod._load_inventory_manifest(published)
+    assert actual_digest == expected_digest
+    assert normalized["schema_version"] == 1
+    assert [item["id"] for item in normalized["items"]] == ["inside"]
+    assert controller._load_controller_inventory_manifest(plan, reference)[1] == expected_digest
+    assert source.read_bytes() == original
+
+
+@pytest.mark.parametrize("method,matched", [("OPTIONS", True), ("GET", True), ("POST", False)])
+def test_controller_receipts_follow_safe_baseline_methods(method, matched):
+    from modules.tools.http_request_usages import request_usage
+
+    requirement = SimpleNamespace(id="execute", item_ids=("item",), capabilities=("request",))
+    task = SimpleNamespace(
+        task_uid="task", auth_context={}, recovery_context={},
+        acceptance=SimpleNamespace(criteria=[SimpleNamespace(execution_requirements=[requirement])]),
+    )
+    controller = object.__new__(MultiAgentWorkflowController)
+    controller.state = SimpleNamespace(patch_task=Mock(side_effect=lambda *args, **kwargs: kwargs))
+    manifest = {"items": [{"id": "item", "attributes": {
+        "request_usage": request_usage(method, "https://example.test/resource"),
+    }}]}
+    captures = {"responses": [{"method": method, "url": "https://example.test/resource"}]}
+    result = controller._record_controller_request_receipts(task, manifest, captures, "artifact:capture.json")
+    receipts = result["recovery_context_updates"]["execution_evidence_receipts"]
+    assert ("execute" in receipts) is matched
+
+
+def test_absent_anonymous_capture_is_execution_gap_not_credential_gap(execution_binding_case, monkeypatch):
+    from modules.tools.http_request_usages import request_usage
+
+    controller, plan, task, criterion, _producer, _analysis, _root, _events = execution_binding_case
+    controller.runtime.config.module = "web"
+    manifest = {"items": [{"id": "first", "attributes": {
+        "request_usage": request_usage("GET", "https://target.test:8443/first"),
+    }}]}
+    monkeypatch.setattr(workflow_mod, "_load_inventory_manifest", lambda _: (manifest, "frozen"))
+    criterion = replace(criterion, execution_requirements=[ExecutionRequirement(
+        "first", "Execute frozen request", "target:target-1", capabilities=["request"], item_ids=["first"],
+    )])
+    task = replace(task, auth_context={}, acceptance=AcceptanceContract(
+        mode="coverage", basis=AcceptanceBasis(kind="snapshot", description="Frozen request",
+            source_refs=["artifact:inventory.json"], snapshot_hash="frozen", item_ids=["first"]),
+        criteria=[criterion],
+    ))
+    controller.state.store_task(task)
+    assert controller._resolve_controller_execution_evidence(plan, task, criterion, []) == {}
+    current = next(item for item in controller.state.list_tasks() if item.task_uid == task.task_uid)
+    diagnostics = current.recovery_context["execution_requirement_diagnostics"]
+    assert diagnostics["first"]["reason"] == "missing_request_execution"
+    prompt = controller._execution_prerequisite_recovery_prompt(plan, current, [], next_cycle=2)
+    assert "does not\nrequire obtaining credentials" in prompt
+    assert "gap cannot satisfy this frozen execution requirement" in prompt
+
+
+@pytest.mark.parametrize("profile", ["HTTP response", "TCP response", "Source inspection"])
+def test_missing_acceptance_replay_fingerprint_tracks_content_receipts_and_contract(tmp_path, monkeypatch, profile):
+    artifact = tmp_path / "evidence.txt"
+    artifact.write_text("first")
+    task = Task(task_uid="fingerprint", title=profile, objective=profile, phase=1, status="active")
+    controller = MultiAgentWorkflowController(runtime=_runtime(), budget=BudgetConfig(max_duration_minutes=60),
+                                            state_store=FakeState(_plan(), tasks=[task]))
+    monkeypatch.setattr(controller, "_acceptance_recovery_context", lambda *args: [
+        {"reference": "artifact:evidence.txt", "source": "tool_outcome"},
+    ])
+    monkeypatch.setattr(workflow_mod, "canonical_artifact_reference", lambda ref: ref)
+    monkeypatch.setattr(workflow_mod, "_artifact_path_from_ref", lambda ref: str(artifact))
+    initial = controller._missing_acceptance_replay_fingerprint(task, [])
+    assert initial == controller._missing_acceptance_replay_fingerprint(task, [])
+    artifact.write_text("other")  # Equal-size replacement still invalidates the identity.
+    changed = controller._missing_acceptance_replay_fingerprint(task, [])
+    assert initial != changed
+    task.recovery_context["execution_evidence_receipts"] = {"proof": ["artifact:evidence.txt"]}
+    assert changed != controller._missing_acceptance_replay_fingerprint(task, [])
+    artifact.unlink()
+    assert initial != controller._missing_acceptance_replay_fingerprint(task, [])
+
+
+@pytest.mark.parametrize("exclusion", ["comparison", "multiple", "pending", "submission", "validation"])
+def test_missing_acceptance_replay_preserves_other_acceptance_owners(monkeypatch, exclusion):
+    task = Task(task_uid="owned", title="Owned", objective="Review", phase=1, status="active",
+                acceptance=AcceptanceContract(mode="outcome", basis=AcceptanceBasis(
+                    kind="procedure", description="Inspect task-local evidence", source_refs=["target:target-1"],
+                    procedure={"methods": ["review"], "limits": {"max_items": 1},
+                               "stop_condition": "first_limit_reached", "gap_policy": "record_unassessed",
+                               "output_kind": "artifact"},
+                ), criteria=[AcceptanceCriterion(
+                    id="review", description="Review the evidence",
+                    evidence_requirements=[EvidenceRequirement(kind="artifact")],
+                )]))
+    state = FakeState(_plan(), tasks=[task], acceptance_complete=False)
+    controller = MultiAgentWorkflowController(runtime=_runtime(), budget=BudgetConfig(max_duration_minutes=60),
+                                            state_store=state)
+    outcomes = []
+    if exclusion == "comparison":
+        monkeypatch.setattr(controller, "_requires_comparison_assessment", lambda *args: True)
+    elif exclusion == "multiple":
+        task = replace(task, acceptance=replace(task.acceptance, manifest_hash="", criteria=[
+            *task.acceptance.criteria, replace(task.acceptance.criteria[0], id="other"),
+        ]))
+    elif exclusion == "pending":
+        task.recovery_context["pending_controller_acceptance"] = {"status": "satisfied"}
+    elif exclusion == "submission":
+        outcomes = [ToolOutcome(1, "rejected", "record_task_acceptance", False, False, "{}", "rejected")]
+    else:
+        task = replace(task, kind="finding_validation")
+    assert not controller._replay_missing_observation_acceptance(_plan(), task, outcomes)
+    assert not state.acceptance_results.get(task.task_uid)
+
+
+def test_unchanged_rejected_replay_is_not_repeated(monkeypatch, tmp_path):
+    artifact = tmp_path / "evidence.txt"
+    artifact.write_text("Task-local evidence")
+    task = Task(task_uid="retry-replay", title="Review", objective="Review source", phase=1, status="active",
+                acceptance=AcceptanceContract(mode="outcome", basis=AcceptanceBasis(
+                    kind="procedure", description="Inspect task-local evidence", source_refs=["target:target-1"],
+                    procedure={"methods": ["review"], "limits": {"max_items": 1},
+                               "stop_condition": "first_limit_reached", "gap_policy": "record_unassessed",
+                               "output_kind": "artifact"},
+                ), criteria=[AcceptanceCriterion(
+                    id="review", description="Review evidence",
+                    evidence_requirements=[EvidenceRequirement(kind="artifact")],
+                )]))
+    state = FakeState(_plan(), tasks=[task], acceptance_complete=False)
+    state.record_task_acceptance = Mock(side_effect=ValueError("Missing required proof"))
+    calls = []
+
+    def worker(*args):
+        calls.append(args)
+        return workflow_mod.TaskExecutorCycleResult(text="Retained evidence only", outcomes=[ToolOutcome(
+            len(calls), f"call-{len(calls)}", "read_source", True, False,
+            f"inspect chunk {len(calls)}", "saved artifact:artifacts/evidence.txt",
+        )])
+
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(env_ints={"CYBER_WORKFLOW_TASK_EXECUTION_CYCLES": 3}),
+        budget=BudgetConfig(max_duration_minutes=60), state_store=state,
+        text_runner=lambda role, *args: ('{"prompt":"review","tools":[]}' if role == "task_prompt_builder"
+                                        else '{"status":"blocked","reason":"Proof missing"}'),
+        work_runner=worker,
+    )
+    monkeypatch.setattr(workflow_mod, "canonical_artifact_reference", lambda ref: ref)
+    monkeypatch.setattr(workflow_mod, "_artifact_path_from_ref", lambda ref: str(artifact))
+    controller._run_task(_plan(), _plan().phases[0], task)
+    assert len(calls) > 1
+    state.record_task_acceptance.assert_called_once()
+    assert state.tasks[0].status != "done"
+
+
+@pytest.mark.parametrize("status,expected", [
+    ("done", "OK"), ("partial_failure", "ERROR"), ("blocked", "ERROR"),
+    ("pending", "UNSET"), ("active", "UNSET"), ("superseded", "UNSET"), ("replanned", "UNSET"),
+])
+def test_task_trace_status_uses_durable_outcome(status, expected):
+    from opentelemetry.sdk.trace import TracerProvider
+
+    controller = MultiAgentWorkflowController.__new__(MultiAgentWorkflowController)
+    controller.state = SimpleNamespace(list_tasks=lambda: [SimpleNamespace(
+        task_uid="task", status=status, status_reason="durable reason")])
+    provider = TracerProvider()
+    with provider.get_tracer(__name__).start_as_current_span("task") as span:
+        controller._finish_task_trace(span, "task")
+        assert span.attributes["workflow.task.status"] == status
+        assert span.attributes["workflow.task.status_reason"] == "durable reason"
+        assert span.status.status_code.name == expected
+    provider.shutdown()
+
+
+def test_task_trace_missing_or_unavailable_state_is_best_effort():
+    controller = MultiAgentWorkflowController.__new__(MultiAgentWorkflowController)
+    span = Mock()
+    controller.state = SimpleNamespace(list_tasks=list)
+    controller._finish_task_trace(span, "missing")
+    span.set_status.assert_not_called()
+    controller.state.list_tasks = Mock(side_effect=RuntimeError("unavailable"))
+    controller._finish_task_trace(span, "missing")
+    span.set_attribute.assert_not_called()
+
+
+def test_task_trace_interruption_does_not_mark_span_ok():
+    controller = MultiAgentWorkflowController.__new__(MultiAgentWorkflowController)
+    controller.state = SimpleNamespace(list_tasks=lambda: [SimpleNamespace(
+        task_uid="task", status="done", status_reason=None)])
+    span = Mock()
+    controller._finish_task_trace(span, "task", interrupted=True)
+    span.set_status.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_planning_trace_groups_calls_and_records_outcome(monkeypatch, failure):
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    provider = TracerProvider()
+    exporter = InMemorySpanExporter()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(workflow_mod.otel_trace, "get_tracer", lambda *args: provider.get_tracer("test"))
+    controller = MultiAgentWorkflowController.__new__(MultiAgentWorkflowController)
+    controller.runtime = SimpleNamespace(trace_attributes={"user.id": "user"}, operation_id="operation")
+    controller._create_plan_data_in_trace = Mock(
+        side_effect=ValueError("invalid plan") if failure else None, return_value={"phases": []},
+    )
+    if failure:
+        with pytest.raises(ValueError, match="invalid plan"):
+            controller._create_plan_data()
+    else:
+        assert controller._create_plan_data() == {"phases": []}
+    span = exporter.get_finished_spans()[0]
+    assert span.name == "initial_planning"
+    assert span.attributes["openinference.span.kind"] == "CHAIN"
+    assert span.attributes["user.id"] == "user"
+    assert span.status.status_code.name == ("ERROR" if failure else "OK")
+    provider.shutdown()
+
+
+@pytest.mark.parametrize("reason", ["", "No eligible inventory"])
+def test_planning_update_records_task_creation_outcome(monkeypatch, reason):
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    provider = TracerProvider()
+    exporter = InMemorySpanExporter()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(workflow_mod.otel_trace, "get_tracer", lambda *args: provider.get_tracer("test"))
+    controller = MultiAgentWorkflowController.__new__(MultiAgentWorkflowController)
+    controller.runtime = SimpleNamespace(trace_attributes={}, operation_id="operation")
+    result = workflow_mod.TaskCreationOutcome(created_count=0, attempts=1, failure_reason=reason)
+    controller._create_tasks_in_trace = Mock(return_value=result)
+    assert controller._create_tasks(_plan(), _plan().phases[0]) is result
+    span = exporter.get_finished_spans()[0]
+    assert span.name == "planning_update"
+    assert span.status.status_code.name == ("ERROR" if reason else "OK")
+    assert span.attributes["workflow.planning.created_count"] == 0
+    provider.shutdown()
+
+
+@pytest.mark.parametrize("rejected,expected", [([], "OK"), ([{"reason": "host_mismatch"}], "ERROR")])
+def test_inventory_scope_filter_span_status(monkeypatch, rejected, expected):
+    from opentelemetry.sdk.trace import TracerProvider
+
+    provider = TracerProvider()
+    tracer = provider.get_tracer("test")
+    spans = []
+    original = tracer.start_as_current_span
+
+    @workflow_mod.contextmanager
+    def capture(*args, **kwargs):
+        with original(*args, **kwargs) as span:
+            spans.append(span)
+            yield span
+
+    monkeypatch.setattr(tracer, "start_as_current_span", capture)
+    monkeypatch.setattr(workflow_mod.otel_trace, "get_tracer", lambda *args: tracer)
+    controller = MultiAgentWorkflowController.__new__(MultiAgentWorkflowController)
+    controller._emit_workflow_event = Mock()
+    controller._emit_inventory_scope_filter("artifact:inventory.json", 1, [], rejected)
+    assert spans[0].status.status_code.name == expected
+    provider.shutdown()
+
+
+def test_plan_snapshot_trace_only_for_changed_plan(monkeypatch):
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    provider = TracerProvider()
+    exporter = InMemorySpanExporter()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(workflow_mod.otel_trace, "get_tracer", lambda *args: provider.get_tracer("test"))
+    controller = MultiAgentWorkflowController.__new__(MultiAgentWorkflowController)
+    controller.runtime = SimpleNamespace(trace_attributes={}, operation_id="operation")
+    controller._emit_workflow_event = Mock()
+    plan = _plan()
+    controller._emit_plan_output("updated", plan, controller._plan_signature(plan))
+    assert not exporter.get_finished_spans()
+    controller._emit_plan_output("updated", plan)
+    span = exporter.get_finished_spans()[0]
+    assert span.name == "plan_update"
+    assert span.attributes["workflow.plan.current_phase"] == plan.current_phase
+    assert span.attributes["workflow.plan.action"] == "updated"
+    assert span.status.status_code.name == "OK"
+    provider.shutdown()
+
+
+def test_planning_trace_is_independent_and_parents_model_calls(monkeypatch):
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    provider = TracerProvider()
+    exporter = InMemorySpanExporter()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    tracer = provider.get_tracer("test")
+    monkeypatch.setattr(workflow_mod.otel_trace, "get_tracer", lambda *args: tracer)
+    controller = MultiAgentWorkflowController.__new__(MultiAgentWorkflowController)
+    controller.runtime = SimpleNamespace(trace_attributes={}, operation_id="operation")
+    with tracer.start_as_current_span("operation"):
+        with controller._planning_trace_context("initial_planning") as planning:
+            with tracer.start_as_current_span("model") as model:
+                assert model.parent.span_id == planning.get_span_context().span_id
+    spans = {span.name: span for span in exporter.get_finished_spans()}
+    assert spans["initial_planning"].parent is None
+    assert spans["initial_planning"].context.trace_id != spans["operation"].context.trace_id
+    provider.shutdown()
+
+
+@pytest.mark.parametrize("role,required", [("mapping", False), ("verification", True)])
+def test_mapping_comparison_does_not_require_authorization_conclusion(worker_flow_case, role, required):
+    controller, task, *_ = worker_flow_case
+    task = replace(task, recovery_context={
+        "phase_task_contract": {"task_role": role},
+        "authentication_requirement": {"comparison": "account", "roles": ["user"]},
+    })
+    assert controller._requires_comparison_assessment(_plan().phases[0], task) is required
+
+
+@pytest.fixture
+def mapping_capture_case(worker_flow_case, monkeypatch, tmp_path):
+    from modules.tools.http_request_usages import request_usage
+
+    controller, task, *_ = worker_flow_case
+    task = replace(task, auth_context={"credential_ids": ["first", "second"]}, target_scope="subset",
+                   target_ids=["target-1"], acceptance=AcceptanceContract(
+                       mode="coverage", basis=AcceptanceBasis(
+                           kind="snapshot", source_refs=["artifact:frozen.json"], snapshot_hash="frozen",
+                           item_ids=["request"], description="Frozen request"), criteria=task.acceptance.criteria,
+                   ), recovery_context={"phase_task_contract": {
+                       "module": "web", "task_role": "mapping", "workstream": "authorization_comparison"},
+                       "authentication_requirement": {"comparison": "account", "roles": ["user"]}})
+    controller.state.store_task(task)
+    manifest = {"items": [{"id": "request", "kind": "endpoint", "target_id": "target-1",
+                           "value": "https://target.test/read", "attributes": {
+                               "request_usage": request_usage("GET", "https://target.test/read")}}]}
+    monkeypatch.setattr(workflow_mod, "_load_inventory_manifest", lambda _: (manifest, "frozen"))
+    monkeypatch.setattr(controller, "_load_controller_inventory_manifest", lambda *_: (manifest, "frozen"))
+    captures = []
+    for index, identity in enumerate(["first", "second"]):
+        document = {"task_uid": task.task_uid, "tool_use_id": f"call-{index}",
+                    "authentication_context": {"mode": "authenticated", "credential_id": identity},
+                    "request": {"method": "GET", "url": "https://target.test/read"},
+                    "response": {"status_code": 401, "headers": {}, "body": "denied"}}
+        path = tmp_path / f"response-{index}.json"
+        path.write_text(json.dumps(document))
+        captures.append(ToolOutcome(
+            sequence=index, tool_use_id=f"call-{index}", tool_name="authenticated_http_request",
+            success=True, correctable=False, input_summary="", output_summary=json.dumps({
+                "capture_ref": f"artifact:{path}"}), artifact_refs=(f"artifact:{path}",),
+        ))
+    return controller, task, manifest, captures
+
+
+def test_mapping_assessment_persists_denials_and_hypothesis_handoff(mapping_capture_case):
+    controller, task, _manifest, captures = mapping_capture_case
+    result = controller._retain_mapping_assessment(task, captures)
+    assert result["execution_complete"]
+    assert result["differences"][0]["body_equal"]
+    stored = controller.state.tasks[0]
+    assert stored.recovery_context["mapping_assessment"]["authorization"] == "unassessed"
+    task = replace(task, recovery_context={**task.recovery_context,
+                                          "mapping_sources": controller._mapping_sources_for_task(task)})
+    context = controller._mapping_hypothesis_context(task)
+    assert "mapping_sources[1]" in context
+    assert "authorization remains unassessed" in context
+    partial = controller._retain_mapping_assessment(task, captures[:1])
+    assert not partial["execution_complete"]
+    assert "mapping_sources[1]" in controller._mapping_hypothesis_context(task)
+    unrelated = replace(task, acceptance=replace(task.acceptance, manifest_hash="", basis=replace(
+        task.acceptance.basis, item_ids=["other"])))
+    assert controller._mapping_sources_for_task(unrelated) == []
+
+
+def test_controller_mapping_uses_same_assessment(mapping_capture_case):
+    controller, task, _manifest, _captures = mapping_capture_case
+    responses = [{"credential_id": identity, "method": "GET", "url": "https://target.test/read",
+                  "status": 403, "body": "denied"} for identity in ["first", "second"]]
+    assessment = controller._retain_mapping_assessment(
+        task, [], controller_captures={"responses": responses}, controller_reference="artifact:controller.json",
+    )
+    assert assessment["execution_complete"]
+    assessment = controller._retain_mapping_assessment(
+        task, [], controller_captures={"responses": responses, "coverage_gaps": ["Missing role context"]},
+        controller_reference="artifact:controller.json",
+    )
+    assert not assessment["execution_complete"]
+
+
+@pytest.mark.parametrize("fault", ["missing", "digest", "target", "service", "procedure", "prose"])
+def test_mapping_scope_uses_structured_subjects(mapping_capture_case, fault):
+    controller, task, manifest, _captures = mapping_capture_case
+    plan = replace(_plan(), targets=[OperationTarget("target-1", "https://target.test", "network")])
+    if fault == "missing":
+        manifest["items"] = []
+    elif fault == "digest":
+        task = replace(task, acceptance=replace(task.acceptance, manifest_hash="", basis=replace(
+            task.acceptance.basis, snapshot_hash="changed")))
+    elif fault == "target":
+        task = replace(task, target_ids=["target-2"])
+    elif fault == "service":
+        manifest["items"][0]["value"] = "https://other.test/read"
+    elif fault == "procedure":
+        task = replace(task, acceptance=AcceptanceContract(mode="outcome", basis=AcceptanceBasis(
+            kind="procedure", description="Map service", source_refs=["target:target-1"],
+            procedure=DiscoveryProcedure(methods=["request"], limits={"max_items": 1},
+                                         stop_condition="first_limit_reached", gap_policy="record_unassessed",
+                                         output_kind="inventory_manifest")),
+            criteria=task.acceptance.criteria))
+    else:
+        task = replace(task, objective="Map target https://target.test and inspect retained https://other.test/docs")
+    assert bool(controller._task_inventory_route_feedback(plan, task)) is (fault not in {"procedure", "prose"})
+
+
+def test_mapping_evaluation_accepts_complete_denials_and_rejects_missing_identity(mapping_capture_case, monkeypatch):
+    controller, task, _manifest, captures = mapping_capture_case
+    monkeypatch.setattr(controller, "_endpoint_evidence_guard", lambda *_: None)
+    monkeypatch.setattr(controller, "_controller_execution_gate_status", lambda *_: (True, []))
+    monkeypatch.setattr(controller, "_task_evaluator_prompt", lambda *_a, **_k: "Review mapping observations")
+    monkeypatch.setattr(controller, "_run_json_text_agent", lambda *_a, **_k: {
+        "status": "done", "reason": "Both identities observed; access policy unknown"})
+    monkeypatch.setattr(controller, "_evaluator_reopens_resolved_execution_gate", lambda *_: False)
+    assert controller._evaluate_task(_plan(), _plan().phases[0], task, tool_outcomes=captures).status == "done"
+    decision = controller._evaluate_task(_plan(), _plan().phases[0], task, tool_outcomes=captures[:1])
+    assert decision.status == "partial_failure"
+    assert decision.repair_kind == "execution"
+
+
+def test_mapping_policy_and_repair_preserve_assigned_identities(mapping_capture_case):
+    controller, task, *_ = mapping_capture_case
+    controller.runtime.config.module = "web"
+    policy = controller._task_policy_guidance(task)
+    review = controller._task_evaluator_policy_guidance(task)
+    assert "A successful owner baseline and known policy" in policy
+    assert "Mapping comparison precedence" in review
+    prompt = controller._execution_prerequisite_recovery_prompt(_plan(), task, [], next_cycle=2)
+    assert "omit the body argument entirely" in prompt
+    assert "exercise only missing identities" in prompt
+
+
+def test_mapping_intent_survives_assembled_roles_and_prompt_fitting(mapping_capture_case):
+    from modules.agents.prompt_context import fit_task_prompt
+
+    controller, task, *_ = mapping_capture_case
+    controller.runtime.config.module = "web"
+    plan, phase = _plan(), _plan().phases[0]
+    policy = controller._task_policy_guidance(task)
+    prompts = {
+        "builder": controller._task_prompt_builder_prompt(plan, phase, task),
+        "critic": controller._task_prompt_critic_prompt(plan, phase, task, {"prompt": "Map", "tools": []}),
+        "executor": controller._task_executor_contract(task, {"authenticated_http_request"}, task_policy=policy),
+        "evaluation": controller._task_evaluator_prompt(plan, phase, task),
+        "investigation": controller._task_evaluator_prompt(plan, phase, task, investigation=True),
+        "repair": controller._execution_prerequisite_recovery_prompt(plan, task, [], next_cycle=2) + policy,
+    }
+    for role, prompt in prompts.items():
+        fitted = fit_task_prompt(prompt, "", [], role, 48000, 8192, lambda _: None,
+                                 estimate_input=lambda text: len(text) // 4)
+        assert "successful owner baseline" in fitted.lower(), role
+        assert "execution_gaps" in fitted, role
+        assert "not controller approval" in fitted, role
+        assert "Required comparison assessment" not in fitted, role
+        assert "Mapping comparison precedence" in fitted or "mapping assignment" in fitted, role
+        assert "Missing execution" in fitted or "missing execution" in fitted or "partially failed" in fitted, role
+
+
+def test_inventory_merge_retains_invalid_source_as_gap(monkeypatch, tmp_path):
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(), budget=BudgetConfig(max_duration_minutes=60), state_store=FakeState(_plan()),
+        text_runner=lambda role, prompt, tools, system_prompt: "{}",
+    )
+    def load(plan, reference):
+        if reference == "artifact:invalid.json":
+            raise ValueError("input_binding_evidence must contain reference strings")
+        return {"items": [{"id": "valid", "kind": "endpoint", "target_id": "target-1",
+                           "value": "http://target.test/", "attributes": {}}]}, "digest"
+    monkeypatch.setattr(controller, "_load_controller_inventory_manifest", load)
+    monkeypatch.setattr(workflow_mod, "_operation_output_root", lambda: str(tmp_path))
+    monkeypatch.setattr(workflow_mod, "canonical_artifact_reference",
+                        lambda path: "artifact:" + str(Path(path).relative_to(tmp_path)))
+    monkeypatch.setattr(workflow_mod, "_load_inventory_manifest", lambda ref: ({}, "digest"))
+    reference = controller._merge_phase_inventory_manifests(_plan(), 3, ["artifact:valid.json", "artifact:invalid.json"])
+    payload = json.loads((tmp_path / reference.removeprefix("artifact:")).read_text())
+    assert len(payload["items"]) == 1
+    assert payload["unassessed_gaps"][0]["artifact_ref"] == "artifact:invalid.json"
+    assert "input_binding_evidence" in payload["unassessed_gaps"][0]["diagnostic"]
+
+
+@pytest.mark.parametrize("kind,value", [
+    ("endpoint", "https://target.test/api"), ("service", "tcp://target.test:443"),
+    ("file", "/workspace/source.py"),
+])
+@pytest.mark.parametrize("missing_stream,missing_identity", [(False, False), (True, False), (False, True)])
+def test_creation_accounting_requires_workstreams_and_identities(kind, value, missing_stream, missing_identity):
+    plan = _plan()
+    def task(uid, stream, status="pending"):
+        return TaskModel(uid, "Coverage", "Assess", phase=1, status=status,
+                         acceptance=AcceptanceContract(mode="coverage", criteria=(AcceptanceCriterion(
+                             id="capture", description="Capture evidence",
+                             evidence_requirements=(EvidenceRequirement(kind="artifact"),),
+                         ),), basis=AcceptanceBasis(
+                             kind="snapshot", description="Frozen", snapshot_hash="digest", item_ids=("item",),
+                             source_refs=("artifact:artifacts/source.json",),
+                         )), recovery_context={"stream": stream})
+    tasks = [task("baseline", "baseline"), task("old", "comparison", "replanned")]
+    if not missing_stream:
+        tasks.append(task("comparison", "comparison"))
+    controller = SimpleNamespace(
+        state=SimpleNamespace(get_plan=lambda: plan, list_tasks=lambda **kwargs: tasks),
+        _load_controller_inventory_manifest=lambda *args: ({"items": [{"id": "item", "kind": kind,
+                                                                        "value": value}]}, "digest"),
+        _phase_task_contract=lambda phase: SimpleNamespace(
+            module="generic", min_mapping_tasks=2, mapping_workstreams={"baseline", "comparison"},
+            authentication_comparison_workstreams={"comparison"},
+            authentication_matrix_workstreams={"comparison": ("account",)},
+        ),
+        _task_planning_workstream=lambda task: task.recovery_context["stream"],
+        _expand_authentication_comparisons=lambda *args: [object()] if missing_identity else [],
+    )
+    result = MultiAgentWorkflowController._task_creation_assigned_item_ids(
+        controller, 1, "artifact:artifacts/source.json",
+    )
+    assert result == (set() if missing_stream or missing_identity else {"item"})
+    # Discovery assignments use procedure acceptance and carry their frozen source separately.
+    tasks[:] = [Task("resolution", "Resolve", "Inspect", phase=1, status="pending", recovery_context={
+        "inventory_resolution": True, "inventory_assignment_source": {"sha256": "digest"},
+        "inventory_assignment": [{"item_id": "item"}],
+    })]
+    assert MultiAgentWorkflowController._task_creation_assigned_item_ids(
+        controller, 1, "artifact:artifacts/source.json",
+    ) == {"item"}
+
+
+
+@pytest.mark.parametrize("recover", [True, False])
+def test_partial_creation_retries_remaining_subjects_and_reports_coverage(monkeypatch, recover):
+    plan = _plan()
+    state = FakeState(plan)
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(env_ints={"CYBER_TASK_CREATOR_MAX_CORRECTIONS": 1}),
+        budget=BudgetConfig(max_duration_minutes=60), state_store=state,
+        structured_runner=lambda *args: _structured_task_payload(),
+    )
+    batch = TaskCreationBatch(1, 1, "artifact:artifacts/source.json", (
+        ("target-1", "endpoint", "one", ("one",)),
+        ("target-1", "endpoint", "two", ("two",)),
+    ), 100)
+    assigned = set()
+    submitted = []
+    events = []
+
+    def submitter(phase, current_batch, **kwargs):
+        def submit(proposals):
+            submitted.append(current_batch.item_ids)
+            if not assigned or recover:
+                item = sorted(current_batch.item_ids - assigned)[0]
+                assigned.add(item)
+                state.store_task(Task(item, "Coverage", "Assess", phase=1, status="pending"))
+                return json.dumps({"created_count": 1})
+            return json.dumps({"created_count": 0})
+        return submit
+
+    monkeypatch.setattr(controller, "_task_creation_batches", lambda *args: [batch])
+    monkeypatch.setattr(controller, "_validate_task_creation_feasibility", lambda *args: None)
+    monkeypatch.setattr(controller, "_task_creator_submitter", submitter)
+    monkeypatch.setattr(controller, "_task_creator_prompt", lambda *args: "Create remaining subjects")
+    monkeypatch.setattr(controller, "_task_creation_assigned_item_ids", lambda *args: set(assigned))
+    monkeypatch.setattr(controller, "_emit_workflow_event", events.append)
+    outcome = controller._create_tasks(plan, plan.phases[0])
+    assert submitted == [{"one", "two"}, {"two"}]
+    assert outcome.failed_batch_count == (0 if recover else 1)
+    assert bool(outcome.failure_reason) is not recover
+    coverage = next(event for event in events if event["type"] == "task_creation_coverage")
+    assert coverage["eligible_item_count"] == 2
+    assert coverage["missing_item_ids"] == ([] if recover else ["two"])
+    assert len(state.tasks) == (2 if recover else 1)
+
+
+@pytest.mark.parametrize("write_fails", [False, True])
+def test_phase_review_files_are_optional_and_complete(monkeypatch, tmp_path, write_fails):
+    import modules.agents.multi_agent_workflow as workflow
+
+    plan = _plan()
+    task = Task("review-task", "Review", "Inspect", phase=1, status="done",
+                acceptance=_artifact_acceptance())
+    state = FakeState(plan, tasks=[task])
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(), budget=BudgetConfig(max_duration_minutes=60), state_store=state,
+    )
+    monkeypatch.setattr(workflow, "_operation_output_root", lambda: str(tmp_path))
+    monkeypatch.setattr(controller, "_memory_summary", lambda: "full memory details")
+    if write_fails:
+        def fail(*args, **kwargs):
+            raise OSError("unavailable")
+        monkeypatch.setattr(workflow.Path, "mkdir", fail)
+    prompt = controller._phase_evaluator_prompt(plan, plan.phases[0])
+    assert "Zero reads never prevents done" in prompt
+    assert "full memory details" not in prompt
+    if write_fails:
+        assert "unavailable" in prompt
+        assert controller._phase_evaluator_tools() == []
+    else:
+        refs = controller._phase_review_refs
+        assert len(refs) == 2
+        ledger = tmp_path / refs[0].removeprefix("artifact:")
+        assert json.loads(ledger.read_text())[0]["task"]["task_uid"] == task.task_uid
+        assert (tmp_path / refs[1].removeprefix("artifact:")).read_text() == "full memory details"
+
+
+@pytest.mark.parametrize("retained", [False, True])
+@pytest.mark.parametrize("failure", [None, RuntimeError, asyncio.CancelledError])
+def test_executor_session_owns_material_lifetime(monkeypatch, retained, failure):
+    from modules.tools import mapping_material
+
+    paths = []
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(), budget=BudgetConfig(max_duration_minutes=60), state_store=FakeState(_plan()),
+    )
+    monkeypatch.setattr(mapping_material, "_authorized", lambda *_args: (
+        ("OP", "task-A"), "credential-A", {"target": "https://target.test", "url": "https://target.test",
+                                         "headers": {}, "header_lines": [], "cookie": "", "expires_at": None,
+                                         "cookies": {}, "params": {}},
+    ))
+
+    def run(*_args):
+        handoff = mapping_material.prepare_mapping_authentication("https://target.test", "credential-A")
+        paths.extend(Path(path) for path in handoff["files"].values())
+        return "ready"
+
+    @contextmanager
+    def factory(*_args):
+        yield run
+
+    controller.executor_session_factory = factory if retained else None
+    monkeypatch.setattr(controller, "_run_worker_agent", run)
+    try:
+        with controller._task_executor_session("task_executor", [], "Task policy") as executor:
+            assert executor("Inspect scoped source", None) == "ready"
+            assert all(path.exists() for path in paths)
+            if failure:
+                raise failure()
+    except (RuntimeError, asyncio.CancelledError):
+        assert failure is not None
+    assert paths and not any(path.exists() for path in paths)
+
+
+@pytest.mark.parametrize("module", ["web", "web_recon"])
+def test_assembled_authenticated_mapping_prompts_support_runtime_tools(module):
+    from modules.operation_plugins.web.authenticated_inventory import supplemental_mapping_tasks
+    from modules.tools.mapping_material import invoke_authenticated_tool, prepare_mapping_authentication
+
+    runtime = _runtime()
+    runtime.config.module = module
+    task = supplemental_mapping_tasks(
+        replace(_execution_requirement_task(["crawl"], []), target_ids=["target-1"]),
+        ({"credential_id": "A", "target": "https://target.test", "role": "user"},), ("A",), [], module,
+        targets=(SimpleNamespace(target_id="target-1", value="https://target.test"),),
+    )[0]
+    controller = MultiAgentWorkflowController(
+        runtime=runtime, budget=BudgetConfig(max_duration_minutes=60), state_store=FakeState(_plan(), tasks=[task]),
+    )
+    tools = [prepare_mapping_authentication, invoke_authenticated_tool]
+    names = {"prepare_mapping_authentication", "invoke_authenticated_tool", "authenticated_http_request"}
+    runtime.optional_tools_list = [*tools, _tool("authenticated_http_request")]
+    assert names.issubset(controller._required_optional_tool_names(task))
+    policy = controller._task_policy_guidance(task)
+    closure = controller._task_policy_guidance(task, closure_only=True)
+    assert "Synthetic placeholders are unresolved representations" in closure
+    correction = replace(task, recovery_context={**task.recovery_context, "inventory_source_correction_active": True})
+    assert "Source-backed request resolution" in controller._task_policy_guidance(correction)
+    prompts = [
+        controller._task_prompt_builder_prompt(_plan(), _plan().phases[0], task),
+        controller._task_prompt_critic_prompt(_plan(), _plan().phases[0], task, {"prompt": "Map", "tools": []}),
+        controller._task_executor_contract(task, names, task_policy=policy),
+        controller._task_prompt_bounded_repair_prompt(
+            _plan(), _plan().phases[0], task, {"prompt": "Map", "tools": []}, ["Missing crawl evidence"],
+        ),
+        controller._task_evaluator_prompt(_plan(), _plan().phases[0], task),
+    ]
+    for prompt in prompts[:-1]:
+        assert "prepare_mapping_authentication" in prompt
+        assert "invoke_authenticated_tool" in prompt
+        assert "External tools require a registered" not in prompt
+        assert "temporary directory for automatic cleanup" in prompt
+        assert "An unavailable authentication adapter does not establish" in prompt
+        assert "Shell commands run through shell" in prompt
+    for prompt in (prompts[0], prompts[1], *prompts[3:]):
+        assert "authenticated-crawl" in prompt
+        assert "Anonymous crawling or replay alone" in prompt
+    for prompt in (prompts[0], prompts[1], *prompts[3:]):
+        assert "Crawling without inventory publication does not complete this criterion" in prompt
+        assert "inventory_manifest" in prompt
+    for prompt in prompts:
+        assert "Synthetic placeholders are unresolved representations" in prompt
+        assert "navigation link does not require an additional API transport call" in prompt
+    # Prompt fitting must retain the policy, not replace it with an adapter-only instruction.
+    fitted = controller._fit_task_prompt_input("task_prompt_builder", prompts[0], "Build the assigned prompt", tools)
+    assert "invoke_authenticated_tool" in fitted
+    assert "authenticated-crawl" in fitted
+    assert "Crawling without inventory publication does not complete this criterion" in fitted
+
+
+def test_phase_mapping_review_contract_uses_structured_roles():
+    from types import SimpleNamespace
+
+    from modules.agents.multi_agent_workflow import MultiAgentWorkflowController
+
+    mapping = {"phase_task_contract": {"task_role": "mapping"},
+               "authentication_requirement": {"comparison": "none"}}
+    tasks = [SimpleNamespace(phase=3, status=status, recovery_context=mapping)
+             for status in ("done", "partial_failure", "superseded", "replanned")]
+    tasks.append(SimpleNamespace(phase=4, status="done", recovery_context={}))
+    workflow = SimpleNamespace(state=SimpleNamespace(list_tasks=lambda: tasks))
+    result = MultiAgentWorkflowController._phase_mapping_review_contract(workflow, 3)
+    assert result.count("mapping") == 1
+    assert "comparison" in result and "none" in result
+    assert MultiAgentWorkflowController._phase_mapping_review_contract(workflow, 9) == ""
+
+
+def test_recorded_mapping_gap_skips_execution_on_continuation():
+    from types import SimpleNamespace
+
+    from modules.agents.multi_agent_workflow import MultiAgentWorkflowController
+
+    gap = dict(requirement_id="execute", item_id="item", identity="anonymous", reason="unsafe_to_execute",
+               explanation="Destructive without bounded inputs", evidence_ref="artifact:contract")
+    task = SimpleNamespace(
+        auth_context={}, task_uid="task", recovery_context={
+            "phase_task_contract": {"task_role": "mapping"}, "execution_gaps": [gap],
+        }, acceptance=SimpleNamespace(criteria=[SimpleNamespace(execution_requirements=[
+            SimpleNamespace(id="execute", item_ids=["item"]),
+        ])]),
+    )
+    marked = []
+    workflow = SimpleNamespace(
+        state=SimpleNamespace(mark_task=lambda task, status, reason: marked.append((status, reason))),
+        _emit_task_started=lambda task: None, _emit_task_done=lambda task: None,
+    )
+    MultiAgentWorkflowController._run_task_in_trace(workflow, None, None, task)
+    assert marked[0][0] == "partial_failure"
+    assert "unsafe_to_execute" in marked[0][1]
+
+
+def test_gap_reconciliation_checks_controller_receipts_first():
+    from types import SimpleNamespace
+
+    from modules.agents.multi_agent_workflow import MultiAgentWorkflowController
+
+    gap = dict(requirement_id="execute", item_id="item", identity="anonymous", reason="identity_unavailable",
+               explanation="Assigned context unavailable", evidence_ref="artifact:context")
+    task = SimpleNamespace(
+        auth_context={}, task_uid="task", recovery_context={
+            "phase_task_contract": {"task_role": "mapping"}, "execution_gaps": [gap],
+        }, acceptance=SimpleNamespace(criteria=[SimpleNamespace(execution_requirements=[
+            SimpleNamespace(id="execute", item_ids=["item"]),
+        ])]),
+    )
+    calls = []
+    workflow = SimpleNamespace(
+        state=SimpleNamespace(list_tasks=lambda: [task]),
+        _resolve_controller_execution_evidence=lambda *args: calls.append("resolved"),
+    )
+    decision, ignored = MultiAgentWorkflowController._reconcile_pending_controller_acceptance(
+        workflow, None, task, None, [], [],
+    )
+    assert calls == ["resolved"]
+    assert decision.status == "partial_failure"
+    assert decision.repair_kind == "none"
+    assert ignored == set()
+    task.recovery_context["execution_evidence_receipts"] = {"execute": ["artifact:proof"]}
+    assert MultiAgentWorkflowController._reconcile_pending_controller_acceptance(
+        workflow, None, task, None, [], [],
+    ) == (None, set())
+
+
+def _stale_gap_task():
+    gap = dict(requirement_id="execute", item_id="item", identity="old-credential",
+               reason="identity_unavailable", explanation="Assigned context unavailable",
+               evidence_ref="artifact:context")
+    return SimpleNamespace(
+        auth_context={"credential_ids": ["new-credential"]}, task_uid="task", recovery_context={
+            "phase_task_contract": {"task_role": "mapping"}, "execution_gaps": [gap],
+        }, acceptance=SimpleNamespace(criteria=[SimpleNamespace(execution_requirements=[
+            SimpleNamespace(id="execute", item_ids=["item"]),
+        ])]),
+    ), gap
+
+
+def test_run_task_in_trace_stale_persisted_gap_is_task_partial_failure():
+    task, gap = _stale_gap_task()
+    marked = []
+    workflow = SimpleNamespace(
+        state=SimpleNamespace(mark_task=lambda task, status, reason: marked.append((status, reason))),
+        _emit_task_started=lambda task: None, _emit_task_done=lambda task: None,
+    )
+    MultiAgentWorkflowController._run_task_in_trace(workflow, None, None, task)
+    assert marked[0][0] == "partial_failure"
+    assert "old-credential" in marked[0][1] and "new-credential" in marked[0][1]
+    assert task.recovery_context["execution_gaps"] == [gap]
+
+
+def test_incomplete_execution_gate_decision_stale_persisted_gap_is_partial_failure():
+    task, gap = _stale_gap_task()
+    workflow = SimpleNamespace(state=SimpleNamespace(list_tasks=lambda: [task]))
+    decision = MultiAgentWorkflowController._incomplete_execution_gate_decision(workflow, task)
+    assert decision.status == "partial_failure"
+    assert decision.repair_kind == "none"
+    assert "old-credential" in decision.reason and "new-credential" in decision.reason
+    assert task.recovery_context["execution_gaps"] == [gap]
+
+
+def test_reconcile_pending_controller_acceptance_stale_persisted_gap_is_partial_failure():
+    task, gap = _stale_gap_task()
+    calls = []
+    workflow = SimpleNamespace(
+        state=SimpleNamespace(list_tasks=lambda: [task]),
+        _resolve_controller_execution_evidence=lambda *args: calls.append("resolved"),
+    )
+    decision, ignored = MultiAgentWorkflowController._reconcile_pending_controller_acceptance(
+        workflow, None, task, None, [], [],
+    )
+    assert calls == ["resolved"]
+    assert decision.status == "partial_failure"
+    assert decision.repair_kind == "none"
+    assert "old-credential" in decision.reason and "new-credential" in decision.reason
+    assert ignored == set()
+    assert task.recovery_context["execution_gaps"] == [gap]
+
+
+@pytest.mark.parametrize("criteria", [
+    "Capture anonymous and per-role mapping observations; retain explicit coverage gaps.",
+    "Compare accounts and roles; retain negative controls and tenant-boundary evidence.",
+])
+def test_phase_evaluator_preserves_phase_requirements_without_expanding_mapping_tasks(criteria):
+    from modules.agents.prompt_context import fit_task_prompt
+
+    task = replace(_execution_requirement_task(["GET"], []), recovery_context={
+        "phase_task_contract": {"task_role": "mapping", "workstream": "authenticated_credential_coverage"},
+        "authentication_requirement": {"comparison": "none", "roles": ["user"]},
+    })
+    plan = _plan()
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(), budget=BudgetConfig(max_duration_minutes=60),
+        state_store=FakeState(plan, tasks=[task]),
+    )
+    phase = replace(plan.phases[0], title="Assigned phase guidance", criteria=criteria)
+    prompt = controller._phase_evaluator_prompt(plan, phase)
+    fitted = fit_task_prompt(prompt, "", [], "phase_evaluator", 48000, 8192, lambda _: None,
+                             estimate_input=lambda text: len(text) // 4)
+    assert criteria in fitted
+    assert "Assigned phase guidance" in fitted
+    assert "Phase criteria remain authoritative for phase completion" in fitted
+    assert "report an uncovered phase" in fitted
+    assert "requirement as a planning gap" in fitted
+    assert "transfer it to unrelated" in fitted
+    assert "Phase titles and prose do not add comparison requirements" not in fitted
+    assert "Apply authorization verification requirements to authorization tasks" in fitted
+    assert "unavailable assigned identities remain incomplete coverage" in fitted
+    assert "role_contracts[1]" in fitted
+
+
+def test_web_mapping_phase_prose_survives_all_planning_paths():
+    policy = Path("src/modules/operation_plugins/web/termination_policy.md").read_text()
+    runtime = _runtime()
+    runtime.termination_policy = policy
+    controller = MultiAgentWorkflowController(
+        runtime=runtime, budget=BudgetConfig(max_duration_minutes=60), state_store=FakeState(None),
+    )
+    proposed = {"objective": "assess", "constraints": [], "current_phase": 1, "phases": [
+        {"id": 1, "title": "Authentication Coverage and Authorization Controls", "status": "pending",
+         "criteria": "Compare accounts and roles", "produces_hypotheses": False},
+    ]}
+    for prompt in (controller._plan_creator_prompt(), controller._plan_critic_prompt(proposed),
+                   controller._plan_revision_prompt(proposed, ["Use mapping-only criteria"])):
+        assert "use the title **Unauthenticated and Per-Role Mapping**" in prompt
+        assert "same-role account, different-role, and tenant comparisons for hypothesis" in prompt
+        assert "keep mapping partially failed" in prompt
+        assert "completion criteria must describe mapping coverage" in prompt
+        assert "Identical responses, denials, and application" in prompt
+
+
+@pytest.mark.parametrize("module, requirements, prohibited", [
+    ("web", (
+        "same-role account, different-role, and tenant comparisons where",
+        "Missing execution credentials or sessions do not invalidate a grounded proposal",
+        "Do not execute proposed tests or log in",
+        "lack of an artifact read alone is not failure",
+        "reasoned no_testable_hypotheses disposition",
+        "Do not invent hypotheses or impose a minimum count",
+    ), "Require two accounts for every hypothesis"),
+    ("web_recon", (
+        "Exercise assigned requests anonymously and separately",
+        "never silently fall back to anonymous access",
+        "partially failed",
+        "Discovery does not authorize executing state-changing workflows",
+        "actual GET request/response captures",
+        "Generic errors, invalid inputs, and SPA shells alone do not establish",
+    ), "then compare applicable supplied credentials"),
+])
+def test_web_phase_guidance_reaches_planning_and_fitted_evaluation(module, requirements, prohibited):
+    from modules.agents.prompt_context import fit_task_prompt
+
+    policy = Path(f"src/modules/operation_plugins/{module}/termination_policy.md").read_text()
+    runtime = _runtime()
+    runtime.termination_policy = policy
+    plan = _plan()
+    controller = MultiAgentWorkflowController(
+        runtime=runtime, budget=BudgetConfig(max_duration_minutes=60), state_store=FakeState(plan),
+    )
+    proposed = plan.to_dict()
+    system = controller._phase_evaluator_system_prompt()
+    evaluation = fit_task_prompt(
+        controller._phase_evaluator_prompt(plan, plan.phases[0]), system, [], "phase_evaluator",
+        48000, 8192, lambda _: None, estimate_input=lambda text: len(text) // 4,
+    )
+    for prompt in (
+        controller._plan_creator_prompt(), controller._plan_critic_prompt(proposed),
+        controller._plan_revision_prompt(proposed, ["Preserve module boundaries"]), system + evaluation,
+    ):
+        for requirement in requirements:
+            assert requirement in prompt
+        assert prohibited not in prompt
+        assert "not by phase number" in prompt
+        assert "structured metadata, task IDs, and artifact references remain authoritative" in prompt
+
+
+def test_discovered_role_catalog_does_not_require_credentials(worker_flow_case, monkeypatch):
+    controller, task, *_rest, store, _ref = worker_flow_case
+    plan = replace(_plan(), targets=[OperationTarget("target-1", "https://target.test", "network")])
+    controller.state.store_task(replace(task, status="done", evidence=["artifact:roles.json"],
+        acceptance=AcceptanceContract(mode="outcome", basis=AcceptanceBasis(
+            kind="procedure", description="Discover roles", source_refs=["target:target-1"],
+            procedure=DiscoveryProcedure(methods=["analyze"], limits={"max_items": 10},
+                                         stop_condition="first_limit_reached", gap_policy="record_unassessed",
+                                         output_kind="inventory_manifest"),
+        ), criteria=[AcceptanceCriterion(id="roles", description="Publish discovered roles",
+                                        evidence_requirements=[EvidenceRequirement(kind="inventory_manifest")])])))
+    store.list_credentials = Mock(return_value=[])
+    monkeypatch.setattr(controller, "_credential_registration_flows", lambda *_: [])
+    monkeypatch.setattr(workflow_mod, "_load_inventory_manifest", lambda *_: ({"items": [
+        {"target_id": "target-1", "attributes": {"role_declarations": [
+            {"role": "admin", "evidence_refs": ["artifact:contract.json"]},
+            {"role": "admin", "evidence_refs": ["artifact:contract.json"]},
+        ]}},
+        {"target_id": "other-target", "attributes": {"role_declarations": [
+            {"role": "unrelated", "evidence_refs": ["artifact:other.json"]},
+        ]}},
+    ]}, "digest"))
+    assert controller._authentication_role_catalog(plan) == {
+        "https://target.test": {"admin": ["artifact:contract.json"]},
+    }
+
+
+@pytest.mark.parametrize("target", ["https://target.test", "tcp://target.test:9000", "/workspace/source"])
+def test_inventory_role_publication_drives_mapping_without_available_identity(worker_flow_case, monkeypatch, target):
+    from modules.tools.recon_inventory_manifest import _merge_inventory_manifests
+
+    controller, original, *_rest, store, _ref = worker_flow_case
+    root = Path(workflow_mod._operation_output_root())
+    plan = replace(_plan(), targets=[OperationTarget("target-1", target, "filesystem" if target.startswith("/") else "network")])
+    controller.state.store_plan(plan)
+    monkeypatch.setattr(memory_mod, "_get_active_plan", lambda: plan)
+    store.list_credentials = Mock(return_value=[])
+    monkeypatch.setattr(controller, "_credential_registration_flows", lambda *_: [])
+    (root / "role-contract.txt").write_text("Application contract declares a reviewer role")
+    source = {"items": [{"id": "service", "target_id": "target-1", "kind": "service", "value": target,
+                          "attributes": {"role_declarations": [
+                              {"role": "reviewer", "evidence_refs": ["artifact:role-contract.txt"]},
+                          ]}}], "unassessed_gaps": []}
+    merged = _merge_inventory_manifests([("artifact:role-contract.txt", source)])
+    (root / "role-inventory.json").write_text(json.dumps(merged))
+    producer = replace(original, task_uid="role-producer", status="done", evidence=[],
+                       acceptance=replace(original.acceptance, manifest_hash="", criteria=[AcceptanceCriterion(
+                           id="roles", description="Publish role inventory",
+                           evidence_requirements=[EvidenceRequirement(kind="inventory_manifest")],
+                       )]))
+    controller.state.store_task(producer)
+    controller.state.acceptance_results[producer.task_uid] = [AcceptanceResult(
+        criterion_id="roles", status="satisfied", disposition="observation", summary="Declared role",
+        evidence_refs=["artifact:role-inventory.json", "artifact:form.html"],
+    )]
+    # Incomplete publications and non-inventory deliverables must not declare roles.
+    controller.state.store_task(replace(original, task_uid="not-published", status="active",
+                                        evidence=["artifact:role-inventory.json"]))
+    controller.state.store_task(replace(original, task_uid="not-inventory", status="done",
+                                        evidence=["artifact:role-inventory.json"]))
+    catalog = controller._authentication_role_catalog(plan)
+    canonical_target = workflow_mod.canonicalize_credential_target(target)
+    assert catalog == {canonical_target: {"reviewer": ["artifact:role-contract.txt"]}}
+    assert "reviewer" in controller._hypothesis_identity_context(original)
+
+    contract = SimpleNamespace(module="web", authentication_matrix_workstreams={
+        "authenticated_credential_coverage": ["none"],
+    }, controller_mapping_workstreams=[], authentication_comparison_workstreams=[])
+    monkeypatch.setattr(controller, "_phase_task_contract", lambda _: contract)
+    monkeypatch.setattr(controller, "_web_comparison_execution_metadata", lambda _p, _ph, task: task)
+    template = replace(original, target_scope="subset", target_ids=["target-1"], recovery_context={
+        "phase_task_contract": {"module": "web", "task_role": "mapping",
+                                "workstream": "authenticated_credential_coverage"},
+    })
+    tasks = controller._expand_authentication_comparisons(plan, plan.phases[0], [template], [], catalog)
+    assert len(tasks) == 1
+    assigned = tasks[0]
+    assert assigned.recovery_context["authentication_requirement"] == {"comparison": "none", "roles": ["reviewer"]}
+    assert controller._expand_authentication_comparisons(plan, plan.phases[0], [template], tasks, catalog) == []
+    controller.state.store_task(assigned)
+    monkeypatch.setattr(controller, "_authentication_agent_tool_names", lambda _: ["authenticated_http_request"])
+    monkeypatch.setattr(controller, "_authentication_flow_descriptors", lambda *args, **kwargs: [])
+    monkeypatch.setattr(controller, "_authentication_flow_hints", lambda *args: [])
+    monkeypatch.setattr(controller, "_authentication_discovery_endpoints", lambda *args: [])
+    monkeypatch.setattr(controller, "_run_worker_agent", Mock(side_effect=AssertionError("No identity to execute")))
+    # Match WorkflowStateStore.mark_task's patch behavior; this fixture's older implementation
+    # reconstructs the passed task and would discard the newly persisted authentication diagnostics.
+    monkeypatch.setattr(controller.state, "mark_task", lambda task, status, reason="":
+                        controller.state.patch_task(task.task_uid, status=status, status_reason=reason))
+    assert controller._prepare_task_authentication(plan, assigned) is None
+    stored = next(task for task in controller.state.list_tasks() if task.task_uid == assigned.task_uid)
+    assert stored.status == "partial_failure"
+    assert "required_role_credentials_unavailable" in stored.status_reason
+    assert stored.recovery_context["authentication_coverage_gap"]["roles"] == ["reviewer"]
+    assert not any(task.recovery_context.get("supplemental_inventory") for task in controller.state.list_tasks())
+
+
+def test_future_role_prerequisites_survive_publication_and_correction(worker_flow_case, monkeypatch):
+    from tests.test_hypotheses import hypothesis
+
+    controller, *_ = worker_flow_case
+    task = workflow_mod.hypothesis_contract(_hypothesis_task(status="active"))
+    controller.state.store_task(task)
+    monkeypatch.setattr(workflow_mod, "build_role_tools", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(controller, "_authentication_role_catalog", Mock(side_effect=AssertionError("Advisory only")))
+    tools = controller._resolve_task_executor_base_tools(_plan(), task, {})
+    writer = next(tool for tool in tools if workflow_mod.get_tool_name(tool) == "record_hypotheses")
+    entry = {**hypothesis(), "supporting_refs": ["artifact:form.html"],
+             "authentication_requirement": {"comparison": "none", "roles": ["future-reviewer"]},
+             "preconditions": ["Obtain an authorized reviewer identity before testing"]}
+    binding = json.loads(writer(subjects=[{
+        "item_id": "subject", "disposition": "hypotheses_supplied", "hypotheses": [entry],
+    }]))
+    task = next(value for value in controller.state.list_tasks() if value.task_uid == task.task_uid)
+    published = workflow_mod.load_hypothesis_set(binding["artifact_ref"], task, "OP_TEST")
+    record = published.subjects[0].hypotheses[0]
+    assert record.authentication_requirement.roles == ["future-reviewer"]
+    task = controller.state.patch_task(task.task_uid, recovery_context_updates={"hypothesis_review": {
+        "publication_sha256": binding["sha256"], "subject_reviews": [{
+            "item_id": "subject", "decision": "revise", "reason": "Clarify future prerequisite",
+            "hypotheses": [{"hypothesis_id": record.hypothesis_id, "decision": "revise", "reason": "Clarify"}],
+        }],
+    }})
+    tools = controller._resolve_task_executor_base_tools(_plan(), task, {})
+    revise = next(tool for tool in tools if workflow_mod.get_tool_name(tool) == "revise_hypothesis")
+    entry["authentication_requirement"] = {"comparison": "role", "roles": ["future-reviewer", "future-editor"]}
+    revise(hypothesis_id=record.hypothesis_id, replacement=entry, reason="Both roles are future prerequisites")
+    task = next(value for value in controller.state.list_tasks() if value.task_uid == task.task_uid)
+    latest = workflow_mod.hypothesis_binding(task)
+    published = workflow_mod.load_hypothesis_set(latest["artifact_ref"], task, "OP_TEST")
+    assert published.subjects[0].hypotheses[0].authentication_requirement.roles == ["future-reviewer", "future-editor"]
+    assert "role_declarations" not in task.recovery_context
+
+
+@pytest.mark.parametrize("module", ["web", "web_recon"])
+@pytest.mark.parametrize("case", ["valid", "failed", "anonymous", "wrong_credential", "wrong_task", "wrong_operation", "missing_output", "wrong_target"])
+@pytest.mark.parametrize("producer", ["specialized_recon_orchestrator", "shell", "runtime-mcp-crawler", "browser_goto_url"])
+def test_generated_authenticated_crawl_contract_links_execution_and_publication(
+    monkeypatch, tmp_path, module, case, producer,
+):
+    plan = OperationPlan(
+        objective="assess",
+        current_phase=1,
+        total_phases=1,
+        phases=[PlanPhase(id=1, title="Inventory", status="active")],
+        targets=[OperationTarget("target-1", "http://target.test", "network")],
+    )
+    from modules.operation_plugins.web.authenticated_inventory import supplemental_mapping_tasks
+
+    task = supplemental_mapping_tasks(
+        SimpleNamespace(phase=1, target_ids=["target-1"], recovery_context={}),
+        ({"credential_id": "A", "target": "http://target.test", "role": "user"},),
+        ("A",), [], module, tuple(plan.targets),
+    )[0]
+    if producer == "browser_goto_url":
+        task.recovery_context["interactive_discovery"] = {"url": "http://target.test"}
+        criterion = task.acceptance.criteria[0]
+        task = replace(task, acceptance=replace(
+            task.acceptance, manifest_hash="", frozen_at="",
+            criteria=(replace(criterion, execution_requirements=tuple(
+                replace(requirement, capabilities=("request",)) for requirement in criterion.execution_requirements
+            )),),
+            basis=replace(task.acceptance.basis, procedure=replace(
+                task.acceptance.basis.procedure, methods=("browser", "analyze"),
+            )),
+        ))
+    criterion = task.acceptance.criteria[0]
+    runtime = _runtime()
+    runtime.config.module = module
+    controller = MultiAgentWorkflowController(
+        runtime=runtime,
+        budget=BudgetConfig(max_duration_minutes=60),
+        state_store=FakeState(plan, tasks=[task]),
+    )
+    if producer == "browser_goto_url":
+        from modules.tools.browser import browser_identity_generation
+
+        if case not in {"anonymous", "wrong_credential", "wrong_task", "wrong_operation"}:
+            controller._authentication_setup_results[task.task_uid] = (
+                workflow_mod.AuthenticationSetupResult(
+                    "established", tuple(task.auth_context.get("credential_ids", [])),
+                    browser_identity_generation=browser_identity_generation(),
+                    authentication_context_generations=(("A", 7),),
+                )
+            )
+            monkeypatch.setattr(workflow_mod, "authentication_context_generation", lambda *_: 7)
+            monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: SimpleNamespace(
+                authorize_credential_for_task=Mock(),
+                credential_ids_authorized_by_task=lambda *_: list(task.auth_context.get("credential_ids", [])),
+            ))
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    recon_path = artifacts / "recon.json"
+    manifest_path = artifacts / "inventory.json"
+    recon_path.write_text("{}")
+    manifest_path.write_text("{}")
+    paths = {
+        "artifact:artifacts/recon.json": str(recon_path),
+        f"artifact:{recon_path}": str(recon_path),
+        "artifact:artifacts/inventory.json": str(manifest_path),
+    }
+    monkeypatch.setattr(workflow_mod, "_operation_output_root", lambda: str(tmp_path))
+    monkeypatch.setattr(workflow_mod, "_artifact_path_from_ref", lambda reference: paths[reference])
+    monkeypatch.setattr(workflow_mod, "canonical_artifact_reference", lambda reference:
+                        "artifact:" + str(Path(paths[reference]).relative_to(tmp_path)))
+    def load_inventory_manifest(_plan, reference):
+        if reference != "artifact:artifacts/inventory.json":
+            raise ValueError("not an inventory manifest")
+        return {"schema_version": 1, "items": [{}], "unassessed_gaps": []}, reference
+
+    monkeypatch.setattr(controller, "_load_controller_inventory_manifest", load_inventory_manifest)
+    invocation = ({"command": "katana -u http://target.test -H private-headers", "url": "http://target.test"}
+                  if producer == "shell" else {"target": "http://target.test"})
+    if producer == "browser_goto_url":
+        invocation = {"url": "http://target.test"}
+    identity = {"operation_id": runtime.operation_id, "task_uid": task.task_uid, "credential_id": "A",
+                "target": "http://target.test", "input": invocation}
+    if case == "wrong_target":
+        identity["input"] = {"target": "http://other.test"}
+        if producer == "browser_goto_url":
+            invocation = {"url": "http://other.test"}
+    elif case.startswith("wrong_"):
+        identity[{"wrong_credential": "credential_id", "wrong_task": "task_uid",
+                  "wrong_operation": "operation_id"}[case]] = "other"
+    recon = ToolOutcome(
+        sequence=1,
+        tool_use_id="recon-1",
+        tool_name=producer,
+        success=case != "failed",
+        correctable=False,
+        input_summary=json.dumps(invocation),
+        invocation_context={"authentication": [identity]} if case != "anonymous" else None,
+        output_summary="artifact:artifacts/recon.json" if case != "missing_output" else "completed",
+        artifact_refs=("artifact:artifacts/recon.json",) if case != "missing_output" else (),
+    )
+    converter = ToolOutcome(
+        sequence=2,
+        tool_use_id="converter-1",
+        tool_name="recon_output_to_inventory_manifest",
+        success=True,
+        correctable=False,
+        input_summary='{"source_artifact":"artifact:artifacts/recon.json"}',
+        output_summary="artifact:artifacts/inventory.json",
+        artifact_refs=("artifact:artifacts/inventory.json",),
+        artifact_lineage=(ArtifactLineageLink(
+            input_ref="artifact:artifacts/recon.json",
+            output_ref="artifact:artifacts/inventory.json",
+            producer_role=INVENTORY_CONVERSION,
+        ),),
+    )
+
+    if producer == "browser_goto_url" and case != "missing_output":
+        from modules.handlers.tool_recovery import ToolOutcomeJournal
+
+        recon = ToolOutcomeJournal().append(
+            tool_use_id=recon.tool_use_id, tool_name=producer, success=recon.success, correctable=False,
+            tool_input=invocation, invocation_context=recon.invocation_context,
+            output="Rendered controls " + "x" * 10000 + f"\n[Full HAR saved to {recon_path}]",
+        )
+        # A subsequent actor cycle receives retained outcomes, rather than replaying navigation.
+        assert "recon.json" not in recon.output_summary
+    resolved = controller._resolve_controller_execution_evidence(plan, task, criterion, [recon, converter])
+
+    assert resolved == ({} if case != "valid" else {"authenticated-crawl-execution": ["artifact:artifacts/inventory.json"]})
+
+
+@pytest.mark.parametrize("changed", [False, True])
+@pytest.mark.parametrize("source_available", [True, False])
+def test_republished_inventory_accounts_for_frozen_prior_assignments(changed, source_available):
+    from copy import deepcopy
+
+    plan = _plan()
+    original = {"id": "old", "kind": "endpoint", "target_id": "target-1", "value": "https://site.test/a",
+                "attributes": {"request_usage": {"method": "GET", "url": "/a"}}}
+    updated = deepcopy(original)
+    updated["id"] = "new"
+    if changed:
+        updated["attributes"]["request_usage"]["method"] = "POST"
+    task = TaskModel("prior", "Map", "Inspect", phase=1, status="done", acceptance=AcceptanceContract(
+        mode="coverage", criteria=(AcceptanceCriterion(id="mapped", description="Mapped",
+                                                       evidence_requirements=(EvidenceRequirement(kind="artifact"),)),),
+        basis=AcceptanceBasis(kind="snapshot", description="Frozen", snapshot_hash="old-digest",
+                              item_ids=("old",), source_refs=("artifact:artifacts/old.json",)),
+    ))
+    def load(_plan, reference):
+        if not source_available and reference.endswith("old.json"):
+            raise ValueError("Source unavailable")
+        return ({"items": [original]}, "old-digest") if reference.endswith("old.json") else (
+            {"items": [updated]}, "new-digest",
+        )
+    controller = SimpleNamespace(
+        state=SimpleNamespace(get_plan=lambda: plan, list_tasks=lambda **kwargs: [task]),
+        _load_controller_inventory_manifest=load, _phase_task_contract=lambda _: None,
+    )
+    assert MultiAgentWorkflowController._task_creation_assigned_item_ids(
+        controller, 1, "artifact:artifacts/new.json",
+    ) == (set() if changed or not source_available else {"new"})
+    assert task.acceptance.basis.snapshot_hash == "old-digest"
+    assert task.acceptance.basis.item_ids == ("old",)
+
+
+def test_interactive_setup_reuses_http_context_without_claiming_browser_identity(monkeypatch):
+    controller, plan, task = _refresh_setup_controller(monkeypatch, ("first",))
+    task = replace(task, recovery_context={**task.recovery_context, "interactive_discovery": {
+        "url": "https://target.test/account",
+    }})
+    monkeypatch.setattr(workflow_mod, "authentication_context_is_valid", lambda *_: True)
+    worker = Mock()
+    monkeypatch.setattr(controller, "_run_authentication_credential_worker", worker)
+    result = controller._run_authentication_agent(plan, task)
+    worker.assert_not_called()
+    assert result.status == "reused"
+    assert result.browser_identity_generation is None
+    assert result.authentication_context_generations == ()
+
+
+@pytest.mark.parametrize("verified", [True, False])
+def test_interactive_refresh_reestablishes_browser_even_with_valid_http_context(monkeypatch, verified):
+    controller, plan, task = _refresh_setup_controller(monkeypatch, ("first",))
+    task = replace(task, auth_context={"credential_ids": ["first"]}, recovery_context={
+        **task.recovery_context, "interactive_discovery": {"url": "https://target.test/account"},
+    })
+    store = SimpleNamespace(credential_ids_authorized_by_task=lambda *_: ["first"])
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: store)
+    monkeypatch.setattr(workflow_mod, "authentication_context_is_valid", lambda *_: True)
+    monkeypatch.setattr(workflow_mod, "authentication_context_generation", lambda *_: 7)
+    worker = Mock(return_value=workflow_mod.AuthenticationWorkerResult(True, browser_identity_verified=verified))
+    monkeypatch.setattr(controller, "_run_authentication_credential_worker", worker)
+    record = Mock()
+    monkeypatch.setattr(controller, "_record_authentication_setup", record)
+    result = controller._perform_authenticated_context_refresh(plan, task, "first")
+    worker.assert_called_once()
+    assert result["status"] == ("ready" if verified else "unavailable")
+    assert record.called is verified
+    if verified:
+        recorded = record.call_args.args[1]
+        assert recorded.authentication_context_generations == (("first", 7),)
+        assert recorded.browser_identity_generation is not None
+
+
+@pytest.mark.parametrize("verified", [True, False])
+def test_interactive_refresh_require_browser_identity_skips_reused_for_non_interactive_task(monkeypatch, verified):
+    """Direct: require_browser_identity=True must not take the reused early return.
+
+    A non-interactive task with a valid HTTP context would otherwise return
+    ``reused`` without running the worker. With the flag, the worker must
+    run and browser verification must be required for a ready result.
+    """
+    controller, plan, task = _refresh_setup_controller(monkeypatch, ("first",))
+    task = replace(task, auth_context={"mode": "authenticated", "credential_ids": ["first"]})
+    assert "interactive_discovery" not in task.recovery_context
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: SimpleNamespace(
+        credential_ids_authorized_by_task=lambda *_: ["first"],
+    ))
+    monkeypatch.setattr(workflow_mod, "authentication_context_is_valid", lambda *_: True)
+    monkeypatch.setattr(workflow_mod, "authentication_context_generation", lambda *_: 7)
+    worker = Mock(return_value=workflow_mod.AuthenticationWorkerResult(True, browser_identity_verified=verified))
+    monkeypatch.setattr(controller, "_run_authentication_credential_worker", worker)
+    record = Mock()
+    monkeypatch.setattr(controller, "_record_authentication_setup", record)
+    result = controller._perform_authenticated_context_refresh(
+        plan, task, "first", require_browser_identity=True,
+    )
+    worker.assert_called_once()
+    assert result["reason"] != "reused"
+    assert result["status"] == ("ready" if verified else "unavailable")
+    assert record.called is verified
+    if verified:
+        assert record.call_args.args[1].authentication_context_generations == (("first", 7),)
+
+
+def _browser_identity_task(task):
+    return replace(task, auth_context={"mode": "authenticated", "credential_ids": ["first"]})
+
+
+def _established_browser_setup(*, credential_ids=("first",), authentication_context_generations=None, **overrides):
+    from modules.tools.browser import browser_identity_generation
+
+    values = {
+        "status": "established", "credential_ids": credential_ids,
+        "browser_identity_generation": browser_identity_generation(),
+        # Distinct recorded generations per credential (7, 8, ...), so a
+        # live mock must be per-credential too; a constant live mock would
+        # mask the per-credential defect this helper replaces.
+        "authentication_context_generations": authentication_context_generations
+        if authentication_context_generations is not None
+        else tuple((credential_id, 7 + index) for index, credential_id in enumerate(credential_ids)),
+    }
+    values.update(overrides)
+    return workflow_mod.AuthenticationSetupResult(**values)
+
+
+@pytest.mark.parametrize("case", [
+    "current", "no_target", "http_only_reused", "stale_browser_generation",
+    "stale_context_generation", "unauthorized", "credential_mismatch",
+    "unauthenticated_mode", "no_setup", "missing_generation_entry",
+])
+def test_browser_identity_is_current_requires_generations_and_authorization(monkeypatch, case):
+    controller, _plan, task = _refresh_setup_controller(monkeypatch, ("first",))
+    task = _browser_identity_task(task)
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: SimpleNamespace(
+        authorize_credential_for_task=Mock(),
+        credential_ids_authorized_by_task=lambda *_: [] if case == "unauthorized" else ["first"],
+    ))
+    monkeypatch.setattr(workflow_mod, "authentication_context_generation", lambda *_: 7)
+    if case != "no_setup":
+        controller._authentication_setup_results[task.task_uid] = _established_browser_setup(
+            **({"status": "reused"} if case == "http_only_reused" else {}),
+            **({"browser_identity_generation": 999999} if case == "stale_browser_generation" else {}),
+            **({"credential_ids": ("second",)} if case == "credential_mismatch" else {}),
+            **({"authentication_context_generations": ()} if case == "missing_generation_entry" else {}),
+        )
+    if case == "unauthenticated_mode":
+        task = replace(task, auth_context={"mode": "unauthenticated"})
+    if case == "stale_context_generation":
+        monkeypatch.setattr(workflow_mod, "authentication_context_generation", lambda *_: 8)
+    # The no-target fallback still requires a recorded per-credential entry.
+    target = None if case in {"no_target", "missing_generation_entry"} else "https://target.test"
+    assert controller._browser_identity_is_current(task, "first", target) is (case in {"current", "no_target"})
+
+
+@pytest.mark.asyncio
+async def test_ensure_browser_identity_uses_bounded_refresh_and_rechecks(monkeypatch):
+    controller, plan, task = _refresh_setup_controller(monkeypatch, ("first",))
+    task = _browser_identity_task(task)
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: SimpleNamespace(
+        authorize_credential_for_task=Mock(),
+        credential_ids_authorized_by_task=lambda *_: ["first"],
+    ))
+    monkeypatch.setattr(workflow_mod, "authentication_context_generation", lambda *_: 7)
+    refresh = Mock(return_value={"status": "ready", "reason": "refreshed"})
+    monkeypatch.setattr(controller, "_perform_authenticated_context_refresh", refresh)
+    controller._authentication_setup_results[task.task_uid] = _established_browser_setup()
+    await controller._ensure_browser_identity(plan, task, "https://target.test")
+    refresh.assert_not_called()
+    controller._authentication_setup_results.clear()
+
+    def refresh_then_record(*_args, **_kwargs):
+        controller._authentication_setup_results[task.task_uid] = _established_browser_setup()
+        return {"status": "ready", "reason": "refreshed"}
+
+    monkeypatch.setattr(controller, "_perform_authenticated_context_refresh", refresh_then_record)
+    await controller._ensure_browser_identity(plan, task, "https://target.test")
+    monkeypatch.setattr(controller, "_perform_authenticated_context_refresh",
+                        Mock(return_value={"status": "unavailable", "reason": "context_validation_failed"}))
+    controller._authentication_setup_results.clear()
+    with pytest.raises(ValueError, match="browser_identity_unverified"):
+        await controller._ensure_browser_identity(plan, task, "https://target.test")
+
+
+@pytest.mark.asyncio
+async def test_ensure_browser_identity_rejects_ambiguous_binding(monkeypatch):
+    controller, plan, task = _refresh_setup_controller(monkeypatch, ("first", "second"))
+    task = replace(task, auth_context={"mode": "authenticated", "credential_ids": ["first", "second"]})
+    refresh = Mock()
+    monkeypatch.setattr(controller, "_perform_authenticated_context_refresh", refresh)
+    with pytest.raises(ValueError, match="browser_identity_unavailable"):
+        await controller._ensure_browser_identity(plan, task, "https://target.test")
+    refresh.assert_not_called()
+
+
+@pytest.mark.parametrize("verified", [True, False])
+def test_run_authentication_agent_stamps_browser_identity_only_when_browser_verified(monkeypatch, verified):
+    controller, plan, task = _refresh_setup_controller(monkeypatch, ("first",))
+    task = replace(task, recovery_context={**task.recovery_context, "interactive_discovery": {
+        "url": "https://target.test/account",
+    }})
+    worker = Mock(return_value=workflow_mod.AuthenticationWorkerResult(
+        True, browser_identity_verified=verified,
+    ))
+    monkeypatch.setattr(controller, "_run_authentication_credential_worker", worker)
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: SimpleNamespace(
+        authorize_credential_for_task=Mock(),
+    ))
+    # HTTP context becomes valid only after the worker runs; browser
+    # verification is reported separately by the worker result.
+    monkeypatch.setattr(workflow_mod, "authentication_context_is_valid", lambda *_: worker.call_count > 0)
+    monkeypatch.setattr(workflow_mod, "authentication_context_generation", lambda *_: 7)
+    result = controller._run_authentication_agent(plan, task)
+    worker.assert_called_once()
+    assert result.status == "established"
+    from modules.tools.browser import browser_identity_generation
+
+    assert result.browser_identity_generation == (browser_identity_generation() if verified else None)
+    assert result.authentication_context_generations == ((("first", 7),) if verified else ())
+
+
+def test_run_authentication_agent_stamps_browser_distinct_per_credential_generations(monkeypatch):
+    """Production stamping records each credential's own generation, not the first's."""
+    controller, plan, task = _refresh_setup_controller(monkeypatch, ("first", "second"))
+    task = replace(task, recovery_context={**task.recovery_context, "interactive_discovery": {
+        "url": "https://target.test/account",
+    }})
+    # HTTP validity is per-credential: only a credential whose own worker
+    # has run becomes valid, so both credentials exercise the worker.
+    refreshed_ids = set()
+
+    def worker_side_effect(_task, _setup, credential, *_args):
+        refreshed_ids.add(credential["credential_id"])
+        return workflow_mod.AuthenticationWorkerResult(True, browser_identity_verified=True)
+
+    worker = Mock(side_effect=worker_side_effect)
+    monkeypatch.setattr(controller, "_run_authentication_credential_worker", worker)
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: SimpleNamespace(
+        authorize_credential_for_task=Mock(),
+        credential_ids_authorized_by_task=lambda *_: ["first", "second"],
+    ))
+    monkeypatch.setattr(workflow_mod, "authentication_context_is_valid", lambda *_args: _args[-1] in refreshed_ids)
+    monkeypatch.setattr(workflow_mod, "authentication_context_generation",
+                        lambda *_args: 7 if _args[-1] == "first" else 12)
+    result = controller._run_authentication_agent(plan, task)
+    assert worker.call_count == 2
+    assert result.status == "established"
+    assert result.credential_ids == ("first", "second")
+    assert result.authentication_context_generations == (("first", 7), ("second", 12))
+    # The stamped setup is genuinely current for both credentials...
+    bound_task = replace(task, auth_context={"mode": "authenticated", "credential_ids": ["first", "second"]})
+    assert controller._browser_identity_is_current_for_all_bound(bound_task, "https://target.test")
+    # ...and one credential's stale live generation blocks the whole task.
+    monkeypatch.setattr(workflow_mod, "authentication_context_generation",
+                        lambda *_args: 7 if _args[-1] == "first" else 999)
+    assert not controller._browser_identity_is_current_for_all_bound(bound_task, "https://target.test")
+    assert controller._browser_identity_is_current(bound_task, "first", "https://target.test")
+    assert not controller._browser_identity_is_current(bound_task, "second", "https://target.test")
+
+
+def test_stamps_browser_identity_with_missing_http_generation_fails_closed(monkeypatch):
+    """A verified worker whose HTTP generation lookup returns None stamps no entry."""
+    controller, plan, task = _refresh_setup_controller(monkeypatch, ("first",))
+    task = replace(task, recovery_context={**task.recovery_context, "interactive_discovery": {
+        "url": "https://target.test/account",
+    }})
+    worker = Mock(return_value=workflow_mod.AuthenticationWorkerResult(
+        True, browser_identity_verified=True,
+    ))
+    monkeypatch.setattr(controller, "_run_authentication_credential_worker", worker)
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: SimpleNamespace(
+        authorize_credential_for_task=Mock(),
+        credential_ids_authorized_by_task=lambda *_: ["first"],
+    ))
+    monkeypatch.setattr(workflow_mod, "authentication_context_is_valid", lambda *_: worker.call_count > 0)
+    monkeypatch.setattr(workflow_mod, "authentication_context_generation", lambda *_: None)
+    result = controller._run_authentication_agent(plan, task)
+    assert result.status == "established"
+    assert result.browser_identity_generation is not None
+    assert result.authentication_context_generations == ()
+    bound_task = replace(task, auth_context={"mode": "authenticated", "credential_ids": ["first"]})
+    assert not controller._browser_identity_is_current(bound_task, "first", "https://target.test")
+
+
+def test_interactive_refresh_missing_http_generation_records_no_entry(monkeypatch):
+    controller, plan, task = _refresh_setup_controller(monkeypatch, ("first",))
+    task = replace(task, auth_context={"mode": "authenticated", "credential_ids": ["first"]})
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: SimpleNamespace(
+        credential_ids_authorized_by_task=lambda *_: ["first"],
+    ))
+    monkeypatch.setattr(workflow_mod, "authentication_context_is_valid", lambda *_: True)
+    monkeypatch.setattr(workflow_mod, "authentication_context_generation", lambda *_: None)
+    worker = Mock(return_value=workflow_mod.AuthenticationWorkerResult(True, browser_identity_verified=True))
+    monkeypatch.setattr(controller, "_run_authentication_credential_worker", worker)
+    record = Mock()
+    monkeypatch.setattr(controller, "_record_authentication_setup", record)
+    result = controller._perform_authenticated_context_refresh(
+        plan, task, "first", require_browser_identity=True,
+    )
+    assert result["status"] == "ready"
+    assert record.call_args.args[1].authentication_context_generations == ()
+    controller._authentication_setup_results[task.task_uid] = record.call_args.args[1]
+    assert not controller._browser_identity_is_current(task, "first", "https://target.test")
+
+
+def test_browser_identity_refresh_retains_attempt_when_http_generation_missing(monkeypatch):
+    """A browser-required record stamped with no generation cannot be current.
+
+    The first refresh returns ready, but the attempt marker must be retained
+    so a subsequent refresh returns unavailable instead of re-running the
+    worker unboundedly.
+    """
+    controller, plan, task = _refresh_setup_controller(monkeypatch, ("first",))
+    task = replace(task, auth_context={"mode": "authenticated", "credential_ids": ["first"]})
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: SimpleNamespace(
+        credential_ids_authorized_by_task=lambda *_: ["first"],
+    ))
+    monkeypatch.setattr(workflow_mod, "authentication_context_is_valid", lambda *_: True)
+    monkeypatch.setattr(workflow_mod, "authentication_context_generation", lambda *_: None)
+    worker = Mock(return_value=workflow_mod.AuthenticationWorkerResult(True, browser_identity_verified=True))
+    monkeypatch.setattr(controller, "_run_authentication_credential_worker", worker)
+    result = controller._perform_authenticated_context_refresh(
+        plan, task, "first", require_browser_identity=True,
+    )
+    assert result["status"] == "ready"
+    assert (task.task_uid, "first", True) in controller._authentication_refresh_attempts
+    second = controller._perform_authenticated_context_refresh(
+        plan, task, "first", require_browser_identity=True,
+    )
+    assert second == {
+        "credential_id": "first", "status": "unavailable", "reason": "refresh_already_attempted",
+    }
+    worker.assert_called_once()
+
+
+def test_browser_identity_refresh_discards_attempt_when_record_is_current(monkeypatch):
+    """A usable browser-required record releases the marker and passes recheck."""
+    controller, plan, task = _refresh_setup_controller(monkeypatch, ("first",))
+    task = replace(task, auth_context={"mode": "authenticated", "credential_ids": ["first"]})
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: SimpleNamespace(
+        credential_ids_authorized_by_task=lambda *_: ["first"],
+    ))
+    monkeypatch.setattr(workflow_mod, "authentication_context_is_valid", lambda *_: True)
+    monkeypatch.setattr(workflow_mod, "authentication_context_generation", lambda *_: 7)
+    worker = Mock(return_value=workflow_mod.AuthenticationWorkerResult(True, browser_identity_verified=True))
+    monkeypatch.setattr(controller, "_run_authentication_credential_worker", worker)
+    result = controller._perform_authenticated_context_refresh(
+        plan, task, "first", require_browser_identity=True,
+    )
+    assert result["status"] == "ready"
+    assert (task.task_uid, "first", True) not in controller._authentication_refresh_attempts
+    assert controller._browser_identity_is_current(task, "first", "https://target.test")
+    assert controller._browser_identity_is_current_for_all_bound(task, "https://target.test", plan=plan)
+    worker.assert_called_once()
+
+
+def test_browser_identity_refresh_retains_attempt_when_browser_generation_changes(monkeypatch):
+    """A browser generation change before recheck keeps the attempt marker."""
+    controller, plan, task = _refresh_setup_controller(monkeypatch, ("first",))
+    task = replace(task, auth_context={"mode": "authenticated", "credential_ids": ["first"]})
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: SimpleNamespace(
+        credential_ids_authorized_by_task=lambda *_: ["first"],
+    ))
+    monkeypatch.setattr(workflow_mod, "authentication_context_is_valid", lambda *_: True)
+    monkeypatch.setattr(workflow_mod, "authentication_context_generation", lambda *_: 7)
+    calls = {"count": 0}
+
+    def shifting_generation():
+        calls["count"] += 1
+        return 11 if calls["count"] == 1 else 22
+
+    monkeypatch.setattr("modules.tools.browser.browser_identity_generation", shifting_generation)
+    worker = Mock(return_value=workflow_mod.AuthenticationWorkerResult(True, browser_identity_verified=True))
+    monkeypatch.setattr(controller, "_run_authentication_credential_worker", worker)
+    result = controller._perform_authenticated_context_refresh(
+        plan, task, "first", require_browser_identity=True,
+    )
+    assert result["status"] == "ready"
+    assert (task.task_uid, "first", True) in controller._authentication_refresh_attempts
+    second = controller._perform_authenticated_context_refresh(
+        plan, task, "first", require_browser_identity=True,
+    )
+    assert second["reason"] == "refresh_already_attempted"
+    worker.assert_called_once()
+
+
+@pytest.mark.parametrize("case", ["unverified", "unusable_record"])
+def test_http_only_reused_does_not_clear_browser_attempt(monkeypatch, case):
+    """An HTTP-only `reused` refresh must not reset a retained browser attempt.
+
+    The agent-facing refresh runs without ``require_browser_identity``; if its
+    HTTP-only success discarded the shared attempt marker, the next browser
+    dispatch would re-run the worker indefinitely. Browser attempt state is
+    keyed separately, so the interleaved HTTP refresh leaves it intact.
+    """
+    controller, plan, task = _refresh_setup_controller(monkeypatch, ("first",))
+    task = replace(task, auth_context={"mode": "authenticated", "credential_ids": ["first"]})
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: SimpleNamespace(
+        credential_ids_authorized_by_task=lambda *_: ["first"],
+    ))
+    monkeypatch.setattr(workflow_mod, "authentication_context_is_valid", lambda *_: True)
+    monkeypatch.setattr(
+        workflow_mod, "authentication_context_generation",
+        lambda *_: None if case == "unusable_record" else 7,
+    )
+    worker = Mock(return_value=workflow_mod.AuthenticationWorkerResult(
+        True, browser_identity_verified=case == "unusable_record",
+    ))
+    monkeypatch.setattr(controller, "_run_authentication_credential_worker", worker)
+    first = controller._perform_authenticated_context_refresh(
+        plan, task, "first", require_browser_identity=True,
+    )
+    assert first["status"] == ("ready" if case == "unusable_record" else "unavailable")
+    assert (task.task_uid, "first", True) in controller._authentication_refresh_attempts
+    # HTTP-only refresh (agent-facing path) succeeds on HTTP context alone.
+    http_only = controller._perform_authenticated_context_refresh(plan, task, "first")
+    assert http_only == {"credential_id": "first", "status": "ready", "reason": "reused"}
+    worker.assert_called_once()
+    assert (task.task_uid, "first", True) in controller._authentication_refresh_attempts
+    assert (task.task_uid, "first", False) not in controller._authentication_refresh_attempts
+    second = controller._perform_authenticated_context_refresh(
+        plan, task, "first", require_browser_identity=True,
+    )
+    assert second == {
+        "credential_id": "first", "status": "unavailable", "reason": "refresh_already_attempted",
+    }
+    worker.assert_called_once()
+
+
+def test_http_only_refresh_then_usable_browser_refresh_allows_fresh_attempt(monkeypatch):
+    """HTTP-only reuse plus a usable browser record preserve normal refresh."""
+    controller, plan, task = _refresh_setup_controller(monkeypatch, ("first",))
+    task = replace(task, auth_context={"mode": "authenticated", "credential_ids": ["first"]})
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: SimpleNamespace(
+        credential_ids_authorized_by_task=lambda *_: ["first"],
+    ))
+    monkeypatch.setattr(workflow_mod, "authentication_context_is_valid", lambda *_: True)
+    monkeypatch.setattr(workflow_mod, "authentication_context_generation", lambda *_: 7)
+    worker = Mock(return_value=workflow_mod.AuthenticationWorkerResult(True, browser_identity_verified=True))
+    monkeypatch.setattr(controller, "_run_authentication_credential_worker", worker)
+    assert controller._perform_authenticated_context_refresh(plan, task, "first") == {
+        "credential_id": "first", "status": "ready", "reason": "reused",
+    }
+    worker.assert_not_called()
+    first = controller._perform_authenticated_context_refresh(
+        plan, task, "first", require_browser_identity=True,
+    )
+    assert first["status"] == "ready"
+    assert (task.task_uid, "first", True) not in controller._authentication_refresh_attempts
+    assert controller._browser_identity_is_current(task, "first", "https://target.test")
+    # HTTP-only reuse after a usable browser record does not disturb it.
+    assert controller._perform_authenticated_context_refresh(plan, task, "first")["reason"] == "reused"
+    worker.assert_called_once()
+    second = controller._perform_authenticated_context_refresh(
+        plan, task, "first", require_browser_identity=True,
+    )
+    assert second["status"] == "ready"
+    assert worker.call_count == 2
+
+
+@pytest.mark.parametrize("case", ["current", "stale_first", "stale_second", "missing_second"])
+def test_browser_identity_is_current_uses_distinct_per_credential_generations(monkeypatch, case):
+    controller, _plan, task = _refresh_setup_controller(monkeypatch, ("first", "second"))
+    task = replace(task, auth_context={
+        "mode": "authenticated", "credential_ids": ["first", "second"],
+    })
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: SimpleNamespace(
+        authorize_credential_for_task=Mock(),
+        credential_ids_authorized_by_task=lambda *_: ["first", "second"],
+    ))
+
+    def live_generation(*args):
+        if case == "stale_first" and args[-1] == "first":
+            return 999
+        if case == "stale_second" and args[-1] == "second":
+            return 999
+        return 7 if args[-1] == "first" else 9
+
+    monkeypatch.setattr(workflow_mod, "authentication_context_generation", live_generation)
+    generations = (("first", 7), ("second", 9)) if case != "missing_second" else (("first", 7),)
+    controller._authentication_setup_results[task.task_uid] = _established_browser_setup(
+        credential_ids=("first", "second"), authentication_context_generations=generations,
+    )
+    assert controller._browser_identity_is_current(task, "first", "https://target.test") is (
+        case in {"current", "stale_second", "missing_second"}
+    )
+    assert controller._browser_identity_is_current(task, "second", "https://target.test") is (
+        case in {"current", "stale_first"}
+    )
+    assert controller._browser_identity_is_current_for_all_bound(task, "https://target.test") is (
+        case == "current"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("identity_ready", [True, False])
+async def test_browser_identity_guard_blocks_normal_browser_dispatch(monkeypatch, identity_ready):
+    controller, plan, task = _refresh_setup_controller(monkeypatch, ("first",))
+    task = _browser_identity_task(task)
+    dispatched = []
+    async def stream(use, state, **kwargs):
+        dispatched.append(use)
+        yield {"tool_result": {"status": "success"}}
+    browser = SimpleNamespace(tool_name="browser_goto_url", stream=stream)
+    reader = SimpleNamespace(tool_name="read_artifact")
+    async def ensure(*_args, **_kwargs):
+        if not identity_ready:
+            raise ValueError("browser_identity_unverified")
+    monkeypatch.setattr(controller, "_ensure_browser_identity", ensure)
+    guarded = controller._wrap_browser_identity_guard([browser, reader], plan, task)
+    assert guarded[1] is reader
+    events = [event async for event in guarded[0].stream(
+        {"toolUseId": "visit", "input": {"url": "https://target.test/"}}, {},
+    )]
+    assert bool(dispatched) is identity_ready
+    assert events[0]["tool_result"]["status"] == ("success" if identity_ready else "error")
+    if not identity_ready:
+        assert "browser_identity_unverified" in events[0]["tool_result"]["content"][0]["text"]
+    unauthenticated = replace(task, auth_context={"mode": "unauthenticated"})
+    assert controller._wrap_browser_identity_guard([browser], plan, unauthenticated)[0] is browser
+
+
+@pytest.mark.parametrize("case", ["current", "unauthorized_second", "stale_http_generation", "setup_subset"])
+def test_browser_identity_is_current_requires_full_multi_credential_binding(monkeypatch, case):
+    controller, _plan, task = _refresh_setup_controller(monkeypatch, ("first", "second"))
+    task = replace(task, auth_context={
+        "mode": "authenticated", "credential_ids": ["first", "second"],
+    })
+    authorized = ["first", "second"] if case != "unauthorized_second" else ["first"]
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: SimpleNamespace(
+        authorize_credential_for_task=Mock(),
+        credential_ids_authorized_by_task=lambda *_: authorized,
+    ))
+
+    def live_generation(*args):
+        # Distinct live generations per credential: first=7, second=8.
+        if case == "stale_http_generation" and args[-1] == "second":
+            return 999
+        return 7 if args[-1] == "first" else 8
+
+    monkeypatch.setattr(workflow_mod, "authentication_context_generation", live_generation)
+    controller._authentication_setup_results[task.task_uid] = _established_browser_setup(
+        credential_ids=("first", "second") if case != "setup_subset" else ("first",),
+    )
+    assert controller._browser_identity_is_current(task, "first", "https://target.test") is (
+        case in {"current", "stale_http_generation"}
+    )
+    assert controller._browser_identity_is_current(task, "second", "https://target.test") is (case == "current")
+    assert controller._browser_identity_is_current_for_all_bound(task, "https://target.test") is (
+        case == "current"
+    )
+
+
+@pytest.mark.asyncio
+async def test_ensure_browser_identity_accepts_current_multi_credential_setup(monkeypatch):
+    controller, plan, task = _refresh_setup_controller(monkeypatch, ("first", "second"))
+    task = replace(task, auth_context={
+        "mode": "authenticated", "credential_ids": ["first", "second"],
+    })
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: SimpleNamespace(
+        authorize_credential_for_task=Mock(),
+        credential_ids_authorized_by_task=lambda *_: ["first", "second"],
+    ))
+    monkeypatch.setattr(workflow_mod, "authentication_context_generation",
+                        lambda *_args: 7 if _args[-1] == "first" else 8)
+    refresh = Mock()
+    monkeypatch.setattr(controller, "_perform_authenticated_context_refresh", refresh)
+    controller._authentication_setup_results[task.task_uid] = _established_browser_setup(
+        credential_ids=("first", "second"),
+    )
+    await controller._ensure_browser_identity(plan, task, "https://target.test")
+    refresh.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_ensure_browser_identity_blocks_stale_multi_credential_without_refresh(monkeypatch):
+    controller, plan, task = _refresh_setup_controller(monkeypatch, ("first", "second"))
+    task = replace(task, auth_context={
+        "mode": "authenticated", "credential_ids": ["first", "second"],
+    })
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: SimpleNamespace(
+        authorize_credential_for_task=Mock(),
+        credential_ids_authorized_by_task=lambda *_: ["first", "second"],
+    ))
+    monkeypatch.setattr(workflow_mod, "authentication_context_generation", lambda *_: 8)
+    refresh = Mock()
+    monkeypatch.setattr(controller, "_perform_authenticated_context_refresh", refresh)
+    controller._authentication_setup_results[task.task_uid] = _established_browser_setup(
+        credential_ids=("first", "second"),
+    )
+    with pytest.raises(ValueError, match="browser_identity_unavailable"):
+        await controller._ensure_browser_identity(plan, task, "https://target.test")
+    refresh.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("current", [True, False])
+async def test_browser_identity_guard_dispatches_only_current_multi_credential_setup(monkeypatch, current):
+    controller, plan, task = _refresh_setup_controller(monkeypatch, ("first", "second"))
+    task = replace(task, auth_context={
+        "mode": "authenticated", "credential_ids": ["first", "second"],
+    })
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: SimpleNamespace(
+        authorize_credential_for_task=Mock(),
+        credential_ids_authorized_by_task=lambda *_: ["first", "second"],
+    ))
+    monkeypatch.setattr(workflow_mod, "authentication_context_generation",
+                        lambda *_args: 7 if _args[-1] == "first" else 8)
+    refresh = Mock()
+    monkeypatch.setattr(controller, "_perform_authenticated_context_refresh", refresh)
+    controller._authentication_setup_results[task.task_uid] = _established_browser_setup(
+        credential_ids=("first", "second"),
+        **({"browser_identity_generation": 999999} if not current else {}),
+    )
+    dispatched = []
+    async def stream(use, state, **kwargs):
+        dispatched.append(use)
+        yield {"tool_result": {"status": "success"}}
+    browser = SimpleNamespace(tool_name="browser_goto_url", stream=stream)
+    guarded = controller._wrap_browser_identity_guard([browser], plan, task)
+    assert guarded[0] is not browser
+    events = [event async for event in guarded[0].stream(
+        {"toolUseId": "visit", "input": {"url": "https://target.test/"}}, {},
+    )]
+    assert bool(dispatched) is current
+    assert events[0]["tool_result"]["status"] == ("success" if current else "error")
+    refresh.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("identity_ready", [True, False])
+async def test_resolve_task_executor_base_tools_wraps_multi_credential_browser_tools(monkeypatch, identity_ready):
+    controller, plan, task = _refresh_setup_controller(monkeypatch, ("first", "second"))
+    task = replace(task, auth_context={
+        "mode": "authenticated", "credential_ids": ["first", "second"],
+    })
+    dispatched = []
+    async def stream(use, state, **kwargs):
+        dispatched.append(use)
+        yield {"tool_result": {"status": "success"}}
+    browser = SimpleNamespace(tool_name="browser_goto_url", stream=stream)
+    reader = SimpleNamespace(tool_name="read_artifact")
+    monkeypatch.setattr(workflow_mod, "build_role_tools", lambda *_args, **_kwargs: [browser, reader])
+    ensure_calls = []
+    async def ensure(*_args, **_kwargs):
+        ensure_calls.append(True)
+        if not identity_ready:
+            raise ValueError("browser_identity_unverified")
+    monkeypatch.setattr(controller, "_ensure_browser_identity", ensure)
+    tools = controller._resolve_task_executor_base_tools(plan, task, {"tools": []})
+    assert tools[0] is not browser
+    assert tools[1] is reader
+    events = [event async for event in tools[0].stream(
+        {"toolUseId": "visit", "input": {"url": "https://target.test/"}}, {},
+    )]
+    assert ensure_calls
+    assert bool(dispatched) is identity_ready
+    assert events[0]["tool_result"]["status"] == ("success" if identity_ready else "error")
+
+
+@pytest.mark.parametrize("case,expected", [
+    ("current", True), ("stale_http_generation", False), ("unauthorized", False),
+])
+def test_usage_execution_candidates_requires_current_browser_identity(monkeypatch, case, expected):
+    controller, _plan, task = _refresh_setup_controller(monkeypatch, ("first",))
+    controller.runtime.config.module = "web"
+    recovery_context = {**task.recovery_context, "interactive_discovery": {"url": "https://target.test/account"}}
+    if case == "current":
+        recovery_context["supplemental_inventory"] = {"target": "https://target.test"}
+    task = replace(task, auth_context={"mode": "authenticated", "credential_ids": ["first"]},
+                   recovery_context=recovery_context)
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: SimpleNamespace(
+        authorize_credential_for_task=Mock(),
+        credential_ids_authorized_by_task=lambda *_: [] if case == "unauthorized" else ["first"],
+    ))
+    monkeypatch.setattr(workflow_mod, "authentication_context_generation",
+                        lambda *_: 8 if case == "stale_http_generation" else 7)
+    controller._authentication_setup_results[task.task_uid] = _established_browser_setup()
+    outcome = ToolOutcome(sequence=1, tool_use_id="goto-1", tool_name="browser_goto_url",
+                          success=True, correctable=False, input_summary="", output_summary="")
+    candidates = controller._usage_execution_candidates(task, [(outcome, frozenset({"request"}))])
+    assert [item[0].tool_use_id for item in candidates] == (["goto-1"] if expected else [])
+
+
+@pytest.mark.parametrize("case,expected", [
+    ("current", True), ("stale_second", False), ("stale_first", False), ("missing_second_entry", False),
+])
+def test_usage_execution_candidates_requires_current_multi_credential_browser_identity(monkeypatch, case, expected):
+    """Multi-credential navigation counts only when every credential is current."""
+    controller, _plan, task = _refresh_setup_controller(monkeypatch, ("first", "second"))
+    controller.runtime.config.module = "web"
+    recovery_context = {
+        **task.recovery_context,
+        "interactive_discovery": {"url": "https://target.test/account"},
+        "supplemental_inventory": {"target": "https://target.test"},
+    }
+    task = replace(task, auth_context={"mode": "authenticated", "credential_ids": ["first", "second"]},
+                   recovery_context=recovery_context)
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: SimpleNamespace(
+        authorize_credential_for_task=Mock(),
+        credential_ids_authorized_by_task=lambda *_: ["first", "second"],
+    ))
+
+    def live_generation(*args):
+        if case == "stale_first" and args[-1] == "first":
+            return 999
+        if case == "stale_second" and args[-1] == "second":
+            return 999
+        return 7 if args[-1] == "first" else 9
+
+    monkeypatch.setattr(workflow_mod, "authentication_context_generation", live_generation)
+    generations = (("first", 7), ("second", 9)) if case != "missing_second_entry" else (("first", 7),)
+    controller._authentication_setup_results[task.task_uid] = _established_browser_setup(
+        credential_ids=("first", "second"), authentication_context_generations=generations,
+    )
+    outcome = ToolOutcome(sequence=1, tool_use_id="goto-1", tool_name="browser_goto_url",
+                          success=True, correctable=False, input_summary="", output_summary="")
+    candidates = controller._usage_execution_candidates(task, [(outcome, frozenset({"request"}))])
+    assert [item[0].tool_use_id for item in candidates] == (["goto-1"] if expected else [])
+
+
+def _distinct_target_setup_request(task):
+    return workflow_mod.AuthenticationSetupRequest(
+        task_uid=task.task_uid,
+        workstream="authenticated_credential_coverage",
+        targets=("https://first.test", "https://second.test"),
+        allowed_origins=("https://first.test", "https://second.test"),
+        credentials=(
+            {"credential_id": "first", "credential_type": "username_password",
+             "role": "member", "target": "https://first.test"},
+            {"credential_id": "second", "credential_type": "username_password",
+             "role": "member", "target": "https://second.test"},
+        ),
+    )
+
+
+def _distinct_target_live_generation(*args, stale_second_own=False):
+    """Live HTTP generation keyed by (target, credential_id)."""
+    live = {
+        ("https://first.test", "first"): 7,
+        ("https://second.test", "second"): 999 if stale_second_own else 9,
+        # The shared/first target would match second's recorded generation,
+        # so only a per-credential check blocks a stale own-target second.
+        ("https://first.test", "second"): 9,
+    }
+    return live.get((args[1], args[-1]), 999)
+
+
+@pytest.mark.parametrize("source", ["stored", "request"])
+@pytest.mark.parametrize("stale_second_own", [False, True])
+def test_browser_identity_for_all_bound_uses_each_credentials_own_target(monkeypatch, source, stale_second_own):
+    controller, plan, task = _refresh_setup_controller(monkeypatch, ("first", "second"))
+    task = replace(task, auth_context={
+        "mode": "authenticated", "credential_ids": ["first", "second"],
+    })
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: SimpleNamespace(
+        authorize_credential_for_task=Mock(),
+        credential_ids_authorized_by_task=lambda *_: ["first", "second"],
+    ))
+    monkeypatch.setattr(workflow_mod, "authentication_context_generation",
+                        lambda *args: _distinct_target_live_generation(*args, stale_second_own=stale_second_own))
+    setup_kwargs = {"credential_ids": ("first", "second"),
+                    "authentication_context_generations": (("first", 7), ("second", 9))}
+    if source == "stored":
+        setup_kwargs["credential_targets"] = (("first", "https://first.test"), ("second", "https://second.test"))
+    else:
+        monkeypatch.setattr(
+            controller, "_authentication_setup_request",
+            lambda *_args, **_kwargs: _distinct_target_setup_request(task),
+        )
+    controller._authentication_setup_results[task.task_uid] = _established_browser_setup(**setup_kwargs)
+    # Shared caller target is first's only; the old shared-target check
+    # could never pass second, and would wrongly pass its stale own target.
+    assert controller._browser_identity_is_current_for_all_bound(
+        task, "https://first.test", plan=plan,
+    ) is not stale_second_own
+    assert controller._browser_identity_is_current(task, "second", "https://second.test") is not stale_second_own
+    assert controller._browser_identity_is_current(task, "second", "https://first.test")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stale_second_own", [False, True])
+async def test_ensure_browser_identity_uses_each_credentials_own_target(monkeypatch, stale_second_own):
+    controller, plan, task = _refresh_setup_controller(monkeypatch, ("first", "second"))
+    task = replace(task, auth_context={
+        "mode": "authenticated", "credential_ids": ["first", "second"],
+    })
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: SimpleNamespace(
+        authorize_credential_for_task=Mock(),
+        credential_ids_authorized_by_task=lambda *_: ["first", "second"],
+    ))
+    monkeypatch.setattr(workflow_mod, "authentication_context_generation",
+                        lambda *args: _distinct_target_live_generation(*args, stale_second_own=stale_second_own))
+    controller._authentication_setup_results[task.task_uid] = _established_browser_setup(
+        credential_ids=("first", "second"),
+        authentication_context_generations=(("first", 7), ("second", 9)),
+        credential_targets=(("first", "https://first.test"), ("second", "https://second.test")),
+    )
+    refresh = Mock()
+    monkeypatch.setattr(controller, "_perform_authenticated_context_refresh", refresh)
+    if stale_second_own:
+        with pytest.raises(ValueError, match="browser_identity_unavailable"):
+            await controller._ensure_browser_identity(plan, task, "https://first.test")
+    else:
+        await controller._ensure_browser_identity(plan, task, "https://first.test")
+    refresh.assert_not_called()
+
+
+@pytest.mark.parametrize("source", ["stored", "request"])
+@pytest.mark.parametrize("stale_second_own", [False, True])
+def test_usage_execution_candidates_uses_each_credentials_own_target(monkeypatch, source, stale_second_own):
+    controller, _plan, task = _refresh_setup_controller(monkeypatch, ("first", "second"))
+    controller.runtime.config.module = "web"
+    task = replace(
+        task,
+        auth_context={"mode": "authenticated", "credential_ids": ["first", "second"]},
+        recovery_context={
+            **task.recovery_context,
+            "interactive_discovery": {"url": "https://first.test/account"},
+            "supplemental_inventory": {"target": "https://first.test"},
+        },
+    )
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: SimpleNamespace(
+        authorize_credential_for_task=Mock(),
+        credential_ids_authorized_by_task=lambda *_: ["first", "second"],
+    ))
+    monkeypatch.setattr(workflow_mod, "authentication_context_generation",
+                        lambda *args: _distinct_target_live_generation(*args, stale_second_own=stale_second_own))
+    setup_kwargs = {"credential_ids": ("first", "second"),
+                    "authentication_context_generations": (("first", 7), ("second", 9))}
+    if source == "stored":
+        setup_kwargs["credential_targets"] = (("first", "https://first.test"), ("second", "https://second.test"))
+    else:
+        monkeypatch.setattr(
+            controller, "_authentication_setup_request",
+            lambda *_args, **_kwargs: _distinct_target_setup_request(task),
+        )
+    controller._authentication_setup_results[task.task_uid] = _established_browser_setup(**setup_kwargs)
+    outcome = ToolOutcome(sequence=1, tool_use_id="goto-1", tool_name="browser_goto_url",
+                          success=True, correctable=False, input_summary="", output_summary="")
+    candidates = controller._usage_execution_candidates(task, [(outcome, frozenset({"request"}))])
+    assert [item[0].tool_use_id for item in candidates] == ([] if stale_second_own else ["goto-1"])
+
+
+@pytest.mark.parametrize("module", ["web", "web_recon"])
+def test_interactive_discovery_contract_survives_assembled_prompt_paths(module):
+    from modules.operation_plugins.web.authenticated_inventory import (
+        interactive_mapping_tasks,
+        supplemental_mapping_tasks,
+    )
+
+    runtime = _runtime()
+    runtime.config.module = module
+    crawl = supplemental_mapping_tasks(
+        replace(_execution_requirement_task(["crawl"], []), target_ids=["target-1"]),
+        ({"credential_id": "A", "target": "https://target.test", "role": "user"},), ("A",), [], module,
+        targets=(SimpleNamespace(target_id="target-1", value="https://target.test"),),
+    )[0]
+    task = interactive_mapping_tasks(crawl, {
+        "schema_version": "client_bundle_inventory_v2", "spa_routes": ["/profile"],
+    }, "artifact:artifacts/client-analysis.json", [crawl])[0]
+    controller = MultiAgentWorkflowController(
+        runtime=runtime, budget=BudgetConfig(max_duration_minutes=60), state_store=FakeState(_plan(), tasks=[task]),
+    )
+    plan, phase = _plan(), _plan().phases[0]
+    draft = {"prompt": "Explore assigned authenticated UI", "tools": [], "shell_commands": []}
+    policy = controller._task_policy_guidance(task)
+    prompts = [
+        controller._task_prompt_builder_prompt(plan, phase, task),
+        controller._task_prompt_critic_prompt(plan, phase, task, draft),
+        controller._task_prompt_revision_prompt(plan, phase, task, draft, ["Retain UI identity evidence"]),
+        controller._task_prompt_bounded_repair_prompt(plan, phase, task, draft, ["Retain UI identity evidence"]),
+        controller._task_evaluator_prompt(plan, phase, task),
+        controller._task_evaluator_prompt(plan, phase, task, investigation=True),
+    ]
+    for prompt in prompts:
+        fitted = controller._fit_task_prompt_input("task_prompt_builder", prompt, "Review assigned UI", [])
+        assert "interactive-discovery" in fitted
+        assert "HTTP crawling alone" in fitted
+        assert "https://target.test/profile" in fitted
+        assert "inventory_manifest" in fitted
+    executor = controller._task_executor_contract(task, {"browser_goto_url", "record_task_acceptance"},
+                                                 plan=plan, task_policy=policy)
+    assert "do not repeat an HTTP crawl" in executor
+    assert "Do not submit forms" in task.objective
+
+
+@pytest.mark.parametrize("module", ["web", "web_recon"])
+@pytest.mark.parametrize("producer", ["browser_goto_url", "runtime-browser"])
+def test_discovered_ui_execution_publication_reaches_hypothesis_inputs(monkeypatch, tmp_path, module, producer):
+    from modules.operation_plugins.web.authenticated_inventory import (
+        interactive_mapping_tasks,
+        supplemental_mapping_tasks,
+    )
+    from modules.tools.browser import browser_identity_generation
+
+    plan = OperationPlan(objective="assess", current_phase=1, total_phases=2, phases=[
+        PlanPhase(id=1, title="Mapping", status="active"),
+        PlanPhase(id=2, title="Hypotheses", status="pending", produces_hypotheses=True),
+    ], targets=[OperationTarget("target-1", "http://target.test", "network")])
+    crawl = supplemental_mapping_tasks(
+        SimpleNamespace(phase=1, target_ids=["target-1"], recovery_context={}),
+        ({"credential_id": "A", "target": "http://target.test", "role": "user"},),
+        ("A",), [], module, tuple(plan.targets),
+    )[0]
+    task = interactive_mapping_tasks(crawl, {
+        "schema_version": "client_bundle_inventory_v2", "spa_routes": ["/profile"],
+    }, "artifact:artifacts/client.json", [crawl])[0]
+    runtime = _runtime()
+    runtime.config.module = module
+    controller = MultiAgentWorkflowController(runtime=runtime, budget=BudgetConfig(max_duration_minutes=60),
+                                            state_store=FakeState(plan, tasks=[task]))
+    controller._authentication_setup_results[task.task_uid] = workflow_mod.AuthenticationSetupResult(
+        "established", ("A",), browser_identity_generation=browser_identity_generation(),
+        authentication_context_generations=(("A", 7),),
+    )
+    monkeypatch.setattr(workflow_mod, "authentication_context_generation", lambda *_: 7)
+    monkeypatch.setattr(workflow_mod, "_get_database_store", lambda: SimpleNamespace(
+        authorize_credential_for_task=Mock(),
+        credential_ids_authorized_by_task=lambda *_: ["A"],
+    ))
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    for name in ("rendered.json", "inventory.json"):
+        (artifacts / name).write_text("{}")
+    monkeypatch.setattr(workflow_mod, "_operation_output_root", lambda: str(tmp_path))
+    monkeypatch.setattr(workflow_mod, "_artifact_path_from_ref",
+                        lambda ref: str(tmp_path / ref.removeprefix("artifact:")))
+    manifest = {"schema_version": 1, "items": [{"id": "profile-api", "kind": "endpoint", "target_id": "target-1",
+                 "value": "http://target.test/api/profile", "attributes": {"request_usage": {
+                     "method": "GET", "url": "http://target.test/api/profile", "headers": [], "parameters": [],
+                     "body": {"state": "absent"},
+                 }}}], "unassessed_gaps": []}
+    def load(_plan, reference):
+        if reference != "artifact:artifacts/inventory.json":
+            raise ValueError("not a published inventory")
+        return manifest, "inventory-digest"
+    monkeypatch.setattr(controller, "_load_controller_inventory_manifest", load)
+    monkeypatch.setattr(workflow_mod, "_publish_inventory_snapshot", lambda reference, manifest: reference)
+    navigation = ToolOutcome(sequence=1, tool_use_id="navigate", tool_name=producer, success=True,
+                             invocation_context={"authentication": [{"operation_id": runtime.operation_id,
+                                 "task_uid": task.task_uid, "credential_id": "A", "target": "http://target.test",
+                                 "input": {"url": "http://target.test/profile"}}]}
+                             if producer == "runtime-browser" else None,
+                             correctable=False, input_summary='{"url":"http://target.test/profile"}',
+                             output_summary="artifact:artifacts/rendered.json",
+                             artifact_refs=("artifact:artifacts/rendered.json",))
+    publication = ToolOutcome(sequence=2, tool_use_id="publish", tool_name="recon_output_to_inventory_manifest",
+                              success=True, correctable=False,
+                              input_summary='{"source_artifact":"artifact:artifacts/rendered.json"}',
+                              output_summary="artifact:artifacts/inventory.json",
+                              artifact_refs=("artifact:artifacts/inventory.json",),
+                              artifact_lineage=(ArtifactLineageLink(
+                                  input_ref="artifact:artifacts/rendered.json",
+                                  output_ref="artifact:artifacts/inventory.json",
+                                  producer_role=INVENTORY_CONVERSION,
+                              ),))
+    criterion = task.acceptance.criteria[0]
+    resolved = controller._resolve_controller_execution_evidence(plan, task, criterion, [navigation, publication])
+    assert resolved == {"interactive-discovery-execution": ["artifact:artifacts/inventory.json"]}
+    task = controller.state.patch_task(
+        task.task_uid, evidence_additions=["artifact:artifacts/inventory.json"],
+        recovery_context_updates={"execution_evidence_receipts": resolved},
+    )
+    controller.state.record_task_acceptance(task, {"status": "satisfied", "disposition": "observation",
+        "summary": "Assigned authenticated UI exercised; request inventory published",
+        "evidence_refs": ["artifact:artifacts/inventory.json"]})
+    controller.state.mark_task(task, "done")
+    batches = controller._task_creation_batches(plan, plan.phases[1], runtime.system_prompt)
+    assert any("profile-api" in batch.item_ids for batch in batches)
+
+
+def test_interactive_worker_cannot_promote_old_http_context_to_browser_identity(monkeypatch):
+    controller, _plan_value, task = _refresh_setup_controller(monkeypatch, ("first",))
+    task = replace(task, recovery_context={**task.recovery_context, "interactive_discovery": {
+        "url": "https://target.test/profile",
+    }})
+    target = "https://target.test"
+    credential = {"credential_id": "first", "credential_type": "username_password", "role": "member", "target": target}
+    flow = {"flow_id": "flow", "kind": "browser_form", "login_url": f"{target}/login", "request_format": ""}
+    setup = workflow_mod.AuthenticationSetupRequest(
+        task_uid=task.task_uid, workstream="authenticated_credential_coverage", targets=(target,),
+        allowed_origins=(target,), credentials=(credential,), authentication_flows=(flow,),
+    )
+    monkeypatch.setattr(workflow_mod, "reset_authentication_browser_session", AsyncMock())
+    monkeypatch.setattr(workflow_mod, "authentication_context_is_valid", lambda *_: True)
+    runner = Mock(return_value=SimpleNamespace(
+        reason="stalled", details={"tool_call_counts": {"checkout_credential": 1}},
+    ))
+    monkeypatch.setattr(controller, "_run_worker_agent", runner)
+    result = controller._run_authentication_credential_worker(task, setup, credential, (flow,), [])
+    assert result.browser_identity_verified is False
+    policy = runner.call_args.args[4]
+    assert policy.terminal_check() is None
+
+
+@pytest.mark.parametrize("receipted", [True, False])
+def test_controller_retains_interactive_limit_without_rewriting_contract(tmp_path, monkeypatch, receipted):
+    from modules.tools.memory import ExecutionRequirement
+
+    task = Task(
+        "interactive-limit", "Explore client", "Explore client", phase=1, status="active",
+        acceptance=_acceptance(),
+        recovery_context={"phase_task_contract": {"task_role": "mapping"}},
+    )
+    criterion = replace(task.acceptance.criteria[0], execution_requirements=(
+        ExecutionRequirement("navigate", "Navigate assigned subject", "https://target.test/ui"),
+    ))
+    task = replace(task, acceptance=replace(task.acceptance, criteria=(criterion,), manifest_hash=""))
+    if receipted:
+        task = replace(task, recovery_context={
+            **task.recovery_context, "execution_evidence_receipts": {"navigate": ["artifact:proof"]},
+        })
+    state = FakeState(_plan(), tasks=[task])
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(), budget=BudgetConfig(max_duration_minutes=60), state_store=state,
+    )
+    monkeypatch.setattr(workflow_mod, "_operation_output_root", lambda: str(tmp_path))
+    frozen = task.acceptance
+    controller._retain_interactive_limit(task)
+    updated = state.list_tasks()[0]
+    assert updated.acceptance == frozen
+    assert len(list((tmp_path / "artifacts").glob("interactive-limit-*.json"))) == 1
+    gaps = updated.recovery_context["execution_gaps"]
+    assert updated.recovery_context["frozen_execution_gap_identities"] == ["anonymous"]
+    if receipted:
+        assert gaps == []
+    else:
+        assert gaps[0]["item_id"] == "https://target.test/ui"
+        assert gaps[0]["reason"] == "limit_exhausted"
+    controller._retain_interactive_limit(updated)
+    assert state.list_tasks()[0].recovery_context == updated.recovery_context
+
+
+def test_retained_interactive_limit_still_withholds_after_auth_narrowing(tmp_path, monkeypatch):
+    from modules.tools.execution_gaps import withheld_execution_reason
+    from modules.tools.memory import ExecutionRequirement
+
+    task = Task(
+        "interactive-limit-narrowing", "Explore client", "Explore client", phase=1, status="active",
+        auth_context={"credential_ids": ["user"]},
+        acceptance=_acceptance(),
+        recovery_context={"phase_task_contract": {"task_role": "mapping"}},
+    )
+    criterion = replace(task.acceptance.criteria[0], execution_requirements=(
+        ExecutionRequirement("navigate", "Navigate assigned subject", "https://target.test/ui"),
+    ))
+    task = replace(task, acceptance=replace(task.acceptance, criteria=(criterion,), manifest_hash=""))
+    state = FakeState(_plan(), tasks=[task])
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(), budget=BudgetConfig(max_duration_minutes=60), state_store=state,
+    )
+    monkeypatch.setattr(workflow_mod, "_operation_output_root", lambda: str(tmp_path))
+    controller._retain_interactive_limit(task)
+    updated = state.list_tasks()[0]
+    assert updated.recovery_context["frozen_execution_gap_identities"] == ["user"]
+    assert updated.recovery_context["execution_gaps"][0]["identity"] == "user"
+    assert updated.recovery_context["execution_gaps"][0]["reason"] == "limit_exhausted"
+    # Assignment narrows after the controller recorded the gap; the frozen
+    # snapshot must keep the retained gap valid for withholding.
+    state.store_task(replace(updated, auth_context={"credential_ids": ["other"]}))
+    narrowed = state.list_tasks()[0]
+    reason = withheld_execution_reason(narrowed)
+    assert "limit_exhausted" in reason
+    assert "(user)" in reason
+    assert "could not be re-validated" not in reason
+    assert "'other'" not in reason
+
+
+def test_executor_cycle_delegates_adapter_policy():
+    from modules.agents.multi_agent_workflow import _prepare_executor_cycle
+
+    plain = _tool("read_artifact")
+    assert _prepare_executor_cycle([plain], "task") == ([plain], "task")
+    adapter = SimpleNamespace(_cyber_prepare_executor_cycle=lambda tools, prompt: ([plain], prompt + " bounded"))
+    assert _prepare_executor_cycle([plain, adapter], "task") == ([plain], "task bounded")
+
+
+def _exhausted_interactive_tools():
+    from modules.operation_plugins.web.interactive_limits import bound_interactive_tools
+
+    async def stream(use, state, **kwargs):
+        yield {"tool_result": {"status": "success"}}
+
+    tools = bound_interactive_tools(
+        [
+            SimpleNamespace(tool_name="browser_goto_url", stream=stream),
+            _tool("shell"),
+            _tool("http_request"),
+            SimpleNamespace(tool_name="invoke_authenticated_tool", stream=stream),
+            _tool("read_artifact"),
+            _tool("store_finding"),
+        ],
+        "https://site.test", "https://site.test/", {"max_duration_minutes": 2},
+    )
+    tools[0]._interactive_timing_hook.budget.exhausted = True
+    return tools
+
+
+def test_exhausted_interactive_cycle_preserves_cycle_tools_and_policy():
+    captured = []
+
+    @contextmanager
+    def session(_role, tools, _system_prompt):
+        captured.append([workflow_mod.get_tool_name(tool) for tool in tools])
+        yield lambda prompt, policy: SimpleNamespace(prompt=prompt, policy=policy)
+
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(),
+        budget=BudgetConfig(max_duration_minutes=60),
+        state_store=FakeState(_plan()),
+        executor_session_factory=session,
+    )
+    tools = _exhausted_interactive_tools()
+    task_policy = workflow_mod.AgentRunPolicy(
+        max_agent_calls=8, max_model_turns=32, terminal_reason="task_executor_done",
+    )
+    recovery_policy = workflow_mod.AgentRunPolicy(
+        max_agent_calls=4, max_model_turns=8, max_tool_calls=5,
+        terminal_reason="task_output_prerequisite_recovery_done",
+    )
+    with controller._task_executor_session("task_executor", tools, "system") as run_executor:
+        # Full normal-executor cycle: every non-browser tool survives, and the
+        # task policy is passed through unchanged.
+        result = run_executor("normal cycle", task_policy)
+        assert captured[-1] == ["shell", "http_request", "read_artifact", "store_finding"]
+        assert result.policy is task_policy
+        assert "Interactive exploration is exhausted" in result.prompt
+        # Narrower recovery cycle: its own tool selection is preserved (minus
+        # the bound browser tool) and its policy is not tightened further.
+        recovery_tools = [tools[0], tools[2], tools[4], tools[5]]
+        result = run_executor("recovery cycle", recovery_policy, recovery_tools)
+        assert captured[-1] == ["http_request", "read_artifact", "store_finding"]
+        assert result.policy is recovery_policy
+        assert result.policy.max_tool_calls == 5
+        assert result.policy.max_agent_calls == 4
+        assert result.policy.max_model_turns == 8
+
+
+def test_exhausted_interactive_cycle_without_session_factory_preserves_cycle_tools(monkeypatch):
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(),
+        budget=BudgetConfig(max_duration_minutes=60),
+        state_store=FakeState(_plan()),
+    )
+    captured = []
+
+    def fake_run_worker_agent(role, prompt, tools, system_prompt, policy):
+        captured.append(([workflow_mod.get_tool_name(tool) for tool in tools], prompt, policy))
+        return SimpleNamespace(prompt=prompt)
+
+    monkeypatch.setattr(controller, "_run_worker_agent", fake_run_worker_agent)
+    tools = _exhausted_interactive_tools()
+    policy = workflow_mod.AgentRunPolicy(
+        max_agent_calls=4, max_model_turns=8, max_tool_calls=5,
+        terminal_reason="task_output_prerequisite_recovery_done",
+    )
+    with controller._task_executor_session("task_executor", tools, "system") as run_executor:
+        run_executor("recovery cycle", policy, [tools[0], tools[1], tools[4]])
+    assert captured[0][0] == ["shell", "read_artifact"]
+    assert captured[0][2] is policy
+    assert "Interactive exploration is exhausted" in captured[0][1]
+
+
+@pytest.mark.parametrize("repair_required", [False, True])
+def test_resumed_publication_repair_reviews_existing_acceptance(worker_flow_case, monkeypatch, repair_required):
+    controller, task, *_ = worker_flow_case
+    task.recovery_context.update(inventory_resolution=True, publication_repair={"attempt": 1})
+    accepted = [SimpleNamespace(status="satisfied", evidence_refs=["artifact:published"])]
+    monkeypatch.setattr(controller.state, "list_task_acceptance_results", lambda _: accepted)
+    decision = SimpleNamespace(status="partial_failure" if repair_required else "done", reason="Reviewed",
+                               repair_kind="acceptance" if repair_required else None)
+    monkeypatch.setattr(controller, "_evaluate_task", lambda *a, **k: decision)
+    replacement = Mock()
+    queued = Mock()
+    monkeypatch.setattr(controller, "_create_publication_replacement_task", replacement)
+    monkeypatch.setattr(controller, "_queue_replacement_task", queued)
+    monkeypatch.setattr(controller, "_inventory_discovery_completion", lambda *a: None)
+    monkeypatch.setattr(controller, "_complete_request_contract_repair", lambda *a: None)
+    monkeypatch.setattr(controller, "_reconcile_completed_contract_prerequisite", lambda *a: None)
+    controller._run_task_in_trace(_plan(), _plan().phases[0], task)
+    assert replacement.call_count == int(repair_required)
+    assert queued.call_count == int(repair_required)
+    if not repair_required:
+        assert controller.state.list_tasks()[0].status == "done"
+
+
+@pytest.mark.parametrize("accepted_repair", [False, True])
+def test_publication_successor_has_fresh_bindings(worker_flow_case, monkeypatch, accepted_repair):
+    controller, task, *_ = worker_flow_case
+    task.recovery_context.update(
+        inventory_resolution=True, accepted_publication={"artifact_ref": "artifact:old"},
+        execution_evidence_receipts={"old": ["artifact:old"]},
+    )
+    if accepted_repair:
+        task.recovery_context["publication_repair"] = {"attempt": 1}
+    monkeypatch.setattr("modules.operation_plugins.web.review_facts.discovery_reviews", lambda *a: [])
+    decision = SimpleNamespace(instructions="Correct the publication", reason="Missing binding")
+    results = [SimpleNamespace(evidence_refs=["artifact:old"])]
+    first = controller._create_publication_replacement_task(task, decision, results)
+    second = controller._create_publication_replacement_task(task, decision, results)
+    assert first.task_uid == second.task_uid
+    assert first.replacement_of == task.task_uid
+    assert "accepted_publication" not in first.recovery_context
+    assert "execution_evidence_receipts" not in first.recovery_context
+    assert first.auth_context == {}
+    assert first.acceptance == task.acceptance
+
+
+def test_prompt_review_catalog_and_checklist_context():
+    from modules.handlers.utils import get_tool_name
+
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(), budget=BudgetConfig(max_duration_minutes=60),
+        state_store=FakeState(_plan()), text_runner=lambda *args: "{}",
+    )
+    task = Task(task_uid="review", title="Review", objective="Inspect", phase=1, status="active")
+    spec = {"prompt": "Inspect the assigned target", "tools": []}
+    checks = {name: {"status": "pass", "issue": None} for name in (
+        "task_coverage", "scope", "execution_policy", "evidence", "capability_fit",
+    )}
+    checks["repairable"] = False
+    controller._task_prompt_checklist_validator(task, spec)(checks)
+    assert spec["_review_checklist"] == checks
+    checks["scope"]["status"] = "fail"
+    assert spec["_review_checklist"]["scope"]["status"] == "pass"
+    spec["_previous_review"] = {"checklist": spec["_review_checklist"], "draft": "Previous draft"}
+    prompt = controller._task_prompt_critic_prompt(_plan(), _plan().phases[0], task, spec)
+    assert "Previous draft" in prompt
+    assert "Browser navigation satisfies" in prompt
+    inventory = controller._task_tool_inventory(_plan(), task)
+    assert not {"browser_evaluate_js", "browser_get_cookies"} & {
+        get_tool_name(tool) for tool in inventory["optional_tools"]
+    }
+
+@pytest.mark.parametrize("complete", [True, False])
+def test_complete_provenance_ignores_clipped_display_reference(monkeypatch, complete):
+    monkeypatch.setattr(workflow_mod, "canonical_artifact_reference", lambda ref: ref)
+    monkeypatch.setattr(
+        MultiAgentWorkflowController, "_operation_local_artifact_refs_in_text", lambda text: [],
+    )
+    outcome = workflow_mod.ToolOutcome(
+        sequence=1, tool_use_id="capture", tool_name="browser_goto_url", success=True,
+        correctable=False, input_summary="", output_summary="artifact:/a",
+        artifact_refs=("artifact:artifacts/page.html",), artifact_refs_complete=complete,
+    )
+    refs = MultiAgentWorkflowController._artifact_refs_from_tool_outcomes([outcome])
+    assert "artifact:artifacts/page.html" in refs
+    assert ("artifact:/a" in refs) is (not complete)
+
+
+def test_execution_proof_uses_structured_refs_and_recorded_digest(monkeypatch, tmp_path):
+    operation_root = tmp_path / "operation"
+    artifact_dir = operation_root / "artifacts"
+    artifact_dir.mkdir(parents=True)
+    artifact = artifact_dir / "capture.json"
+    artifact.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(workflow_mod, "_operation_output_root", lambda: str(operation_root))
+    monkeypatch.setattr(memory_mod, "_operation_output_root", lambda: str(operation_root))
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(), budget=BudgetConfig(max_duration_minutes=60),
+        state_store=FakeState(_plan()),
+    )
+    reference = "artifact:artifacts/capture.json"
+    outcome = ToolOutcome(
+        1, "capture", "browser_goto_url", True, False, "", "model prose artifact:/api/auth",
+        artifact_refs=(reference,), artifact_refs_complete=True,
+        artifact_digest=(reference, "0" * 64),
+    )
+    assert controller._execution_output_refs(outcome) == set()
+    outcome = replace(outcome, artifact_digest=(reference, hashlib.sha256(b"{}").hexdigest()))
+    assert controller._execution_output_refs(outcome) == {reference}
+
+
+@pytest.mark.parametrize("status", ["failed", "unavailable"])
+def test_required_authentication_failure_survives_context_clearing(monkeypatch, status):
+    task = Task(task_uid="auth-stop", title="Explore", objective="Explore", phase=1, status="active",
+                auth_context={"mode": "authenticated", "credential_ids": ["identity"]})
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(), budget=BudgetConfig(max_duration_minutes=60),
+        state_store=FakeState(_plan(), tasks=[task]),
+    )
+    monkeypatch.setattr(controller, "_run_authentication_agent", lambda *args:
+                        workflow_mod.AuthenticationSetupResult(status, reason="worker_error"))
+    monkeypatch.setattr(controller, "_emit_task_done", lambda task: None)
+    assert controller._prepare_task_authentication(_plan(), task) is None
+    assert controller.state.tasks[0].status == "partial_failure"
+    assert controller.state.tasks[0].auth_context == {}

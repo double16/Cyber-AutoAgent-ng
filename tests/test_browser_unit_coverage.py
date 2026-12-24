@@ -12,6 +12,11 @@ from pydantic import BaseModel
 
 from modules.tools import browser as mod
 
+# Zero timing keeps fake-browser tests off real 1s settles / 0.25s polls;
+# production defaults (1.0s settle, 0.25s poll, 10s page-change timeout) are
+# asserted separately below.
+_FAST_TIMING = {"settle_delay_seconds": 0, "page_change_poll_interval_seconds": 0}
+
 
 class ForeignActResult:
     def __init__(self, success: bool, message: str, action: str):
@@ -138,7 +143,7 @@ async def test_browser_action_waits_for_page_change_and_reports_result(monkeypat
     fake_browser = FakeBrowser()
     monkeypatch.setattr(mod, "get_browser", lambda: fake_browser)
 
-    result = await mod.browser_perform_action("Click register", wait_for_page_change=True)
+    result = await mod.browser_perform_action("Click register", wait_for_page_change=True, **_FAST_TIMING)
 
     assert fake_browser.page.wait_timeout == 10_000
     assert '"changed": true' in result
@@ -258,7 +263,7 @@ async def test_browser_action_retries_once_when_failed_attempt_has_no_side_effec
     monkeypatch.setattr(mod, "get_browser", lambda: fake_browser)
 
     with caplog.at_level(logging.INFO, logger=mod.__name__):
-        result = await mod.browser_perform_action("Enter alice@example.test into the Email field")
+        result = await mod.browser_perform_action("Enter alice@example.test into the Email field", **_FAST_TIMING)
 
     assert len(fake_browser.page.actions) == 2
     assert "Visible control identifiers: email" in fake_browser.page.actions[1]
@@ -323,7 +328,7 @@ async def test_browser_action_does_not_retry_after_form_event(monkeypatch):
     monkeypatch.setattr(mod, "get_browser", lambda: fake_browser)
 
     with pytest.raises(RuntimeError, match="no_actionable_element"):
-        await mod.browser_perform_action("Enter alice@example.test into the Email field")
+        await mod.browser_perform_action("Enter alice@example.test into the Email field", **_FAST_TIMING)
 
     assert fake_browser.page.action_count == 1
 
@@ -397,7 +402,7 @@ async def test_browser_action_logs_secret_safe_form_state_change(monkeypatch, ca
     monkeypatch.setattr(mod, "get_browser", lambda: FakeBrowser())
 
     with caplog.at_level(logging.INFO, logger=mod.__name__):
-        await mod.browser_perform_action("Enter VerySensitiveValue into the Password field")
+        await mod.browser_perform_action("Enter VerySensitiveValue into the Password field", **_FAST_TIMING)
 
     assert '"changed_control_count": 1' in caplog.text
     assert '"value_changed_control_count": 1' in caplog.text
@@ -470,7 +475,7 @@ async def test_browser_action_warns_when_input_does_not_change_form_state(monkey
     monkeypatch.setattr(mod, "get_browser", lambda: FakeBrowser())
 
     with caplog.at_level(logging.WARNING, logger=mod.__name__):
-        result = await mod.browser_perform_action("Enter user@example.test into the Email field")
+        result = await mod.browser_perform_action("Enter user@example.test into the Email field", **_FAST_TIMING)
 
     assert "completed without a form-value change or input/change event" in caplog.text
     assert "user@example.test" not in caplog.text
@@ -546,7 +551,7 @@ async def test_browser_action_raises_when_stagehand_reports_failure(monkeypatch,
     with caplog.at_level(logging.INFO, logger=mod.__name__), pytest.raises(
             RuntimeError, match="Stagehand browser action failed: no_actionable_element"
     ):
-        await mod.browser_perform_action("Enter SecretValue into the Password field")
+        await mod.browser_perform_action("Enter SecretValue into the Password field", **_FAST_TIMING)
 
     assert '"stagehand_success": false' in caplog.text
     assert '"stagehand_failure_reason": "no_actionable_element"' in caplog.text
@@ -612,7 +617,7 @@ async def test_browser_action_diagnostics_failure_does_not_fail_action(monkeypat
     monkeypatch.setattr(mod, "get_browser", lambda: FakeBrowser())
 
     with caplog.at_level(logging.WARNING, logger=mod.__name__):
-        result = await mod.browser_perform_action("Click register")
+        result = await mod.browser_perform_action("Click register", **_FAST_TIMING)
 
     assert "form snapshot failed: RuntimeError" in caplog.text
     assert "event capture failed to start: RuntimeError" in caplog.text
@@ -1343,6 +1348,22 @@ async def test_interaction_context_capture_filters_and_unhooks(monkeypatch):
     assert len(removed) == 7
 
 
+@pytest.fixture
+def isolated_proxy_env(monkeypatch):
+    """Remove ambient proxy variables so proxy resolution uses only test-controlled env."""
+    for name in (
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+
 def test_resolve_browser_proxy_from_env_vars():
     # Test HTTP_PROXY
     proxy = mod.resolve_browser_proxy(environ={"HTTP_PROXY": "http://192.168.1.100:8080"})
@@ -1376,7 +1397,7 @@ def test_resolve_browser_proxy_from_env_vars():
     }
 
 
-def test_resolve_browser_proxy_auth_and_schemes():
+def test_resolve_browser_proxy_auth_and_schemes(isolated_proxy_env):
     # Proxy with credentials
     proxy = mod.resolve_browser_proxy("http://admin:secret123@127.0.0.1:8080")
     assert proxy == {
@@ -1402,7 +1423,7 @@ def test_resolve_browser_proxy_auth_and_schemes():
     assert proxy == {"server": "http://[::1]:8080"}
 
 
-def test_resolve_browser_proxy_dict_and_empty():
+def test_resolve_browser_proxy_dict_and_empty(isolated_proxy_env):
     # Explicit dict
     proxy_dict = {"server": "http://burp:8080", "username": "u", "password": "p"}
     res = mod.resolve_browser_proxy(proxy_dict)
@@ -1422,7 +1443,7 @@ def test_resolve_browser_proxy_dict_and_empty():
     assert mod.resolve_browser_proxy("   ", environ={}) is None
 
 
-def test_browser_service_configures_proxy_launch_options(monkeypatch):
+def test_browser_service_configures_proxy_launch_options(monkeypatch, isolated_proxy_env):
     monkeypatch.setenv("http_proxy", "http://127.0.0.1:8080")
 
     # Mock Stagehand to avoid actual browser/network initialization
@@ -1444,7 +1465,7 @@ def test_browser_service_configures_proxy_launch_options(monkeypatch):
             service._loop.call_soon_threadsafe(service._loop.stop)
 
 
-def test_browser_service_explicit_proxy_override(monkeypatch):
+def test_browser_service_explicit_proxy_override(monkeypatch, isolated_proxy_env):
     monkeypatch.setenv("HTTP_PROXY", "http://env-proxy:8080")
     monkeypatch.setattr(mod, "Stagehand", lambda config: SimpleNamespace(llm=None))
 
@@ -1569,7 +1590,7 @@ async def test_action_timeout_recovers_without_replay(monkeypatch, recovery_fail
     monkeypatch.setattr(mod, "_safe_form_control_snapshot", AsyncMock(return_value=[]))
     monkeypatch.setattr(mod, "_start_form_action_event_capture", AsyncMock(return_value=False))
     with pytest.raises(RuntimeError, match="outcome uncertain"):
-        await mod.browser_perform_action("Submit form")
+        await mod.browser_perform_action("Submit form", **_FAST_TIMING)
     page.act.assert_awaited_once()
     browser.reset.assert_awaited_once_with(strict=True)
     if valid_url:
@@ -1632,9 +1653,9 @@ async def test_action_tab_policy_never_replays_completed_action(monkeypatch, tab
     monkeypatch.setattr(mod, "_start_form_action_event_capture", AsyncMock(return_value=False))
     if tabs == 2 or (tabs == 1 and selection_fails):
         with pytest.raises(RuntimeError, match="Multiple new tabs|target match failed"):
-            await mod.browser_perform_action("Click link")
+            await mod.browser_perform_action("Click link", **_FAST_TIMING)
     else:
-        await mod.browser_perform_action("Click link")
+        await mod.browser_perform_action("Click link", **_FAST_TIMING)
     page.act.assert_awaited_once()
     assert browser.page is (new_pages[0] if tabs == 1 and not selection_fails else page)
     assert browser._bind_page.call_count == (1 if tabs == 1 and not selection_fails else 0)
@@ -1691,8 +1712,66 @@ async def test_tab_discovery_ignores_closed_popup_and_observes_delayed_target():
         context.pages.append(delayed)
 
     task = asyncio.create_task(publish())
-    assert await mod._new_action_pages(context, {original}) == [delayed]
+    # A small (not zero) settle is required here: the delayed page is only
+    # published by a concurrent task, which needs a real yield to run first.
+    assert await mod._new_action_pages(context, {original}, settle_delay_seconds=0.01) == [delayed]
     await task
+
+
+def test_browser_timing_defaults_are_production_values():
+    import inspect
+
+    assert inspect.signature(mod._new_action_pages).parameters["settle_delay_seconds"].default == 1.0
+    assert inspect.signature(mod._wait_for_page_change).parameters["timeout_seconds"].default == 10
+    assert inspect.signature(mod._wait_for_page_change).parameters["poll_interval_seconds"].default == 0.25
+    action = inspect.signature(mod.browser_perform_action)
+    assert action.parameters["page_change_timeout_seconds"].default == 10
+    assert action.parameters["settle_delay_seconds"].default == 1.0
+    assert action.parameters["page_change_poll_interval_seconds"].default == 0.25
+
+
+@pytest.mark.asyncio
+async def test_wait_for_page_change_polls_until_content_changes():
+    class FakePage:
+        def __init__(self):
+            self.calls = 0
+
+        async def content(self):
+            self.calls += 1
+            return "<main>Before</main>" if self.calls == 1 else "<main>After</main>"
+
+    summary = await mod._wait_for_page_change(
+        FakePage(), "<main>Before</main>", timeout_seconds=1, poll_interval_seconds=0
+    )
+    assert summary["changed"] is True
+    assert summary["timed_out"] is False
+
+
+@pytest.mark.asyncio
+async def test_wait_for_page_change_times_out_with_zero_poll_interval():
+    class FakePage:
+        async def content(self):
+            return "<main>Before</main>"
+
+    summary = await mod._wait_for_page_change(
+        FakePage(), "<main>Before</main>", timeout_seconds=0.01, poll_interval_seconds=0
+    )
+    assert summary["changed"] is False
+    assert summary["timed_out"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"settle_delay_seconds": -1}, "must be >= 0"),
+        ({"page_change_poll_interval_seconds": -0.1}, "must be >= 0"),
+        ({"page_change_timeout_seconds": 0}, "between 1 and"),
+    ],
+)
+async def test_browser_perform_action_rejects_invalid_timing(kwargs, match):
+    with pytest.raises(ValueError, match=match):
+        await mod.browser_perform_action("Click register", **kwargs)
 
 
 def test_runtime_action_contract_explains_uncertain_recovery_and_tab_policy():
@@ -1703,3 +1782,26 @@ def test_runtime_action_contract_explains_uncertain_recovery_and_tab_policy():
     schema = spec["inputSchema"]["json"]
     assert schema["properties"]["action"]["type"] == "string"
     assert schema["properties"]["wait_for_page_change"]["type"] == "boolean"
+
+
+@pytest.mark.asyncio
+async def test_interactive_navigation_snapshot_uses_structured_page_state(monkeypatch):
+    class Browser:
+        page = SimpleNamespace(url="https://target.test/ui", evaluate=AsyncMock(return_value=[
+            "https://target.test/account",
+        ]))
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return False
+
+        async def run_in_browser_loop(self, callback):
+            return await callback()
+
+    browser = Browser()
+    monkeypatch.setattr(mod, "get_browser", lambda: browser)
+    assert await mod.interactive_navigation_state() == {
+        "url": "https://target.test/ui", "links": ["https://target.test/account"],
+    }

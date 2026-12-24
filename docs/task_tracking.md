@@ -590,6 +590,19 @@ created by that task. Multiple source-task findings require an unambiguous canon
 `existing_finding` remains explicit. `create_tasks` remains
 limited to new follow-up work and never completes or records acceptance for the assigned task.
 
+Inventory-resolution acceptance may also supply `publication_ref`, selecting one of `evidence_refs` as
+the publication. Without it, review selects the single structurally valid publication digest; equivalent
+copies are allowed, while different valid digests require an explicit selection. Frozen investigation
+inputs are not replacement publications. Review records the selected reference, digest, and per-subject
+outcomes in task metadata and an `accepted_publication_bound` event. An exact justified unresolved gap
+can complete resolution without claiming request execution or authorization coverage.
+
+Acceptance evidence is immutable. Repeating the same submission is idempotent; a changed publication
+requires a fresh publication-repair replacement task and acceptance ledger. Continuations review an
+existing resolution publication before starting another worker. Generated artifacts from older code
+may require an explicitly requested phase reset when they no longer satisfy the current schema;
+historical evidence is not rewritten to satisfy newer validation.
+
 ### Acceptance disposition selection
 
 Use the canonical acceptance dispositions as follows. Common semantic synonyms are normalized before strict runtime
@@ -770,6 +783,18 @@ even when acceptance is missing. Acceptance repair uses retained evidence; execu
 requirements against frozen subjects. Artifacts alone do not resolve execution proof. Recovery sections require an
 explicit controller recovery trigger rather than unrelated planning metadata.
 
+Controller-reported execution diagnostics carry distinct reasons, and prompts route on the reason rather
+than collapsing them: `missing_output` and `unresolved_lineage` mean execution matched and only
+publication remains (publication-only, tool-restricted to retained-evidence inspection and publication
+actions); `missing_execution` (resolver reasons `missing_request_execution`,
+`subject_or_request_mismatch`, `missing_capability`, `request_mismatch`) means execute only the frozen
+method and subject; `missing_identity` means exercise only the named missing identities, reusing verified
+acquisitions. `contract_inconsistent` and `source_error` are blocked and must not be repaired by guessing.
+Lineage is producer-recorded structured data on task-local tool outcomes, re-validated by the controller
+for subject, identity, schema, and digests; agents never reconstruct lineage, call a receipt tool, or
+infer browser identity from HTTP authentication. Browser identity is verified per bound credential from
+structured task authorization.
+
 
 ### Worker authentication and registration completion
 
@@ -794,3 +819,188 @@ Authentication workers retain exhausted attempts in task recovery metadata by ta
 The operation and task scope come from the durable task record. Re-entry and continuation cannot restart
 an exhausted identical attempt, but may try another eligible credential. The default remains three
 actor/critic cycles. Valid contexts can still be refreshed when required.
+
+Mapping tasks may submit optional `execution_gaps` through `record_task_acceptance`, using
+`disposition: observation` and `status: inaccessible`. Entries contain `requirement_id`, `item_id`,
+`identity`, `reason` (`unsafe_to_execute` or `identity_unavailable`), `explanation`, and an artifact
+`evidence_ref` also present in `evidence_refs`. The artifact is preserved as task-owned evidence.
+This records incomplete coverage without creating acceptance receipts. Mapping remains partially failed.
+When all outstanding item/identity pairs have gaps, automatic execution repair is suppressed, including
+on continuation. Other coverage still requires execution; later controller execution proof takes precedence.
+Historical failures are not backfilled or reset automatically.
+
+Gap identities use controller-bound credential IDs, `anonymous` for an anonymous assignment, or
+`role:<name>` when the assigned role has no bound credential. A missing authenticated identity must
+not be reported as missing anonymous coverage.
+
+The web planning policy names the dedicated mapping phase **Unauthenticated and Per-Role Mapping**.
+Its criteria cover anonymous execution and one account per role, including authenticated path discovery.
+Authorization comparisons and enforcement conclusions belong to hypothesis-driven testing. This guidance
+applies to newly authored or explicitly revised plans; historical phase titles and criteria are not rewritten.
+
+Web and web_recon planning prose refers to prerequisite work by logical purpose, such as the
+hypothesis-generation phase or evidence from safe security verification. Numeric phase IDs remain in
+structured workflow records; dependencies and evidence use structured metadata, task IDs, and artifact
+references. Logical prose references remain meaningful when the controller inserts a provisioning phase.
+Web hypothesis generation uses the `hypothesis_generation` technique context. Web_recon access-context
+mapping uses `reconnaissance`; its safe security verification phase uses `vulnerability_verification`.
+
+After a role context is validated, web and web_recon schedule supplemental discovery once per target
+and role. Its frozen procedure requires bounded authenticated crawling plus request and client/API
+analysis. One acceptance criterion requires both crawl execution evidence and a supplemental inventory
+publication. Retain identity-use evidence, seeds, limits, visited URLs and discovered paths. Known-request
+replay or anonymous crawling alone cannot complete authenticated discovery; unavailable authenticated
+crawling leaves coverage incomplete. Subsequent tasks consume the new inventory while existing snapshots
+remain frozen. Newly created tasks receive this contract; historical tasks are not rewritten.
+
+Phase evaluation preserves the full phase title and criteria. Explicit phase requirements govern phase
+completion; structured assignments govern individual task obligations. A phase requirement absent from
+the assigned tasks or their evidence is an unresolved planning gap, not grounds to ignore the requirement
+or impose it on unrelated mapping tasks. A title alone does not create additional requirements.
+
+Role discovery is independent of credential availability. Inventory items may include
+`attributes.role_declarations: [{"role": "admin", "evidence_refs": ["artifact:artifacts/contract.json"]}]`.
+Declarations are scoped by the item's target_id. Completed inventory publications contribute role
+provenance to mapping fan-out; unavailable identities remain incomplete coverage. Hypothesis identity
+prerequisites need not exist in the catalog and do not add role declarations or authorize registration.
+
+Role declarations are optional and additive to the inventory schema. Repeated declarations of the same
+role merge their artifact provenance without changing the source publication. Evidence references must
+resolve inside the current operation; available evidence does not independently prove a role or policy.
+Producers and reviewers must ground declarations in contracts, client logic, responses, or supplied
+specifications. A path name alone is a discovery lead. Credential metadata counts include unavailable
+lifecycle states; session readiness is checked at execution. Missing credentials never authorize another
+role, anonymous fallback, account creation, or privilege changes.
+
+For example, a declared `reviewer` role with no credentials still receives one mapping assignment.
+Authentication failure leaves that task partially failed with its role and reason retained. A hypothesis
+may separately require a future `editor` identity; publishing it neither adds `editor` to mapping nor
+requires logging in during generation. Full discovery behavior requires newly produced inventory data;
+no historical artifact rewrite or automatic operation reset is performed.
+
+Source resolution distinguishes isolated URL candidates from evidence-backed navigation declarations.
+Rendered links and caller-derived bindings can establish declared requests without execution proof.
+Synthetic placeholders require supported source expressions and explicit gaps when inputs remain unresolved.
+
+Authenticated discovery can invoke Katana through `authenticated_mapping_tool` with `depth`,
+`max_items`, `duration`, and `output_file` options. Alternatively, prepare mapping authentication
+and pass its `material_ref` to `specialized_recon_orchestrator`. Authenticated calls bypass anonymous
+recon caching and use scoped Katana crawling. Query-based authentication remains unsupported by this
+crawler and must use another authentication-capable runtime tool.
+
+Feroxbuster and Gospider are also built-in `authenticated_mapping_tool` adapters. Both accept
+`depth`, `duration`, `output_file`, and `seed`; Feroxbuster additionally requires `wordlist`, a local
+file path. For example, invoke `authenticated_mapping_tool` with `tool_name="feroxbuster"`,
+`url="https://app.example/"`, the selected `credential_id`, and
+`inputs={"wordlist": "/usr/share/wordlists/common.txt", "depth": 2, "duration": 60}`.
+Use `tool_name="gospider"` with `inputs={"depth": 2, "duration": 60}` for linked navigation.
+These adapters reject `max_items` because their CLIs do not provide an equivalent item limit.
+They require origin-wide credentials: path-scoped credentials remain a coverage gap. Private raw
+request files carry authentication; a local origin gate prevents cross-origin requests and redirects,
+including HTTPS CONNECT tunnels. The gate requires permission to listen on loopback. Configured
+HTTP/HTTPS proxies are forwarded through the gate; authenticated or non-HTTP upstream proxies are
+currently unsupported and leave a coverage gap. Neither adapter supports query-based authentication.
+Output formats are `feroxbuster` and `gospider_text`, respectively, for inventory conversion.
+
+The authenticated orchestrator uses Katana without anonymous fallback or cached anonymous results.
+Its result retains `recon_result_v1`; the original JSONL is stored beside the requested result file
+with a `.katana.jsonl` suffix so inventory provenance is not overwritten by result serialization.
+
+Supplemental authenticated mapping binds crawl requirements to registered target IDs.
+Unresolved or ambiguous credential targets leave a planning coverage gap. Existing frozen tasks
+retain their contracts across code updates; use a fresh operation or explicitly reset mapping
+to exercise corrected task generation.
+
+Supplemental authenticated crawl acceptance requires controller-recorded dispatch of the selected
+credential's validated material in the same operation and task. Built-in authenticated crawling and
+runtime MCP injection record this internally. Shell commands can pass the prepared headers or
+request JSON file directly as an option; the controller checks the live context, file contents,
+command boundary, and target before dispatch. Header-file handoffs must include all authentication headers; a cookie-only context can use the
+cookie file. Query authentication requires the request JSON material for shell handoffs. MCP
+bindings must cover every authentication-bearing header and query field; partial bindings cannot
+satisfy identity proof. Preparation, filenames in output, anonymous
+crawls, and identity use in an unrelated command do not satisfy the requirement. Opaque scripts or
+derived configuration without correlatable dispatch remain unproven; no agent receipt tool is needed.
+Dispatch proves execution configuration, not that a server enforced authentication or that a finding
+is supported. Durable crawl output and validated inventory publication remain required.
+
+Authenticated crawl receipts retain producer artifact references independently of identity-bound
+invocation inputs. Native crawl results expose raw crawl and inventory publication references;
+continuation recovery uses the same task-local provenance checks as normal execution.
+
+On controller session startup, active tasks in the resumed operation return to pending in one
+transaction before task selection or authentication setup. Task contracts, evidence, acceptance
+records, and recovery state remain intact. The controller emits `interrupted_tasks_reset` with
+task IDs and phase IDs, and rejects activation while a different task remains active.
+
+Authenticated discovery commands must expose the crawler process outcome. A shell pipeline or trailing
+successful command can hide failure, so these commands do not establish authenticated crawl receipts.
+Run the crawler separately and inspect its durable output afterward. Structured request/response
+output is preferred (for Katana, `-jsonl`); distinguish discovered URLs from executed requests and
+retain available methods, response status, capture references, limits, and termination outcome.
+
+Before a web mapping phase completes, the controller checks completed supplemental publications for
+unassigned inventory subjects and invokes task creation for uncovered groups. If task creation cannot
+cover those groups, the phase remains partially failed. Assignment checks can recognize unchanged
+request declarations in earlier frozen snapshots; they do not rewrite those snapshots or task records.
+
+Concrete SPA routes in published client-bundle analysis create separate interactive exploration tasks
+in the same mapping phase. Validated inventory items can also declare login-dependent UI through
+`attributes.interactive_discovery = {"required": true, "evidence_refs": ["artifact:..."]}`.
+Assignments deduplicate by target, role and URL, preserving completed HTTP crawl tasks. Interactive
+attempts request depth 2, at most 500 surfaces and two minutes; missing identity or unexercised
+coverage remains incomplete. The built-in browser path establishes a fresh verified login for the
+assigned username/password identity; an HTTP-only context cannot satisfy its execution requirement.
+
+The controller bounds built-in browser exploration before tool dispatch. Navigation and action attempts
+share one surface counter; new navigations advance depth from the current surface, while returning to a
+known surface restores its recorded depth. Opaque actions conservatively advance depth. The exploration
+clock starts at the first admitted browser call. Fixed-duration contracts include subsequent thinking
+and tool execution. New contracts credit measured tool/model waits against the base allowance while
+enforcing their hard elapsed ceiling; in-flight tools are cancelled at that ceiling.
+These are task discovery limits, not reporting/evaluation budget
+reserves. Artifact readers, inventory publication and acceptance remain available after the limit.
+Limit and identity rejections return typed Strands error results, so the next model call can
+process the coverage gap and continue publishing evidence without terminating the operation.
+Duration-limit results describe the frozen timing policy and instruct the agent to stop exploration,
+read existing evidence, and publish verified discoveries with remaining coverage marked incomplete.
+The limit does not establish that a surface is absent, inaccessible, or unsupported.
+
+Runtime MCP interactive tools use `prepare_mapping_authentication` and `invoke_authenticated_tool`
+with the actual tool schema's URL and authentication bindings. Direct MCP dispatch is rejected in an
+interactive discovery task. The wrapper charges the invocation before forwarding it and bounds its
+elapsed execution; configure tool-internal crawl fan-out through that tool's runtime options. The
+controller correlates the resulting native tool outcome with task-owned material dispatch and durable
+publications. This establishes execution availability, not a semantic UI conclusion: the evaluator
+must inspect rendered-page, UI-state or browser-network evidence. No provider-specific adapter is
+required. Built-in browser tools establish or refresh their session identity immediately before use;
+HTTP context readiness alone does not establish that browser-session proof.
+
+Subject-only mapping execution requirements use their exact frozen subject reference as the
+execution-gap item identifier. Inventory requirements retain their frozen item identifiers.
+Use reason `limit_exhausted` for a controller limit, rather than claiming unavailable identity.
+
+
+New interactive tasks freeze max_duration_minutes=2 and max_elapsed_duration_minutes=10.
+The latter opts into latency credit: elapsed time minus the union of measured executor model
+and tool waits consumes the base allowance. The elapsed ceiling always applies, including to
+in-flight tools. Authentication setup precedes the initial clock. Contracts without an elapsed
+ceiling retain fixed timing. Actor repair cycles share timing state and become publication-only
+after exhaustion; retained controller limit artifacts document incomplete execution.
+Native browser navigation depth uses structured current URLs and observed links; sibling routes
+do not accumulate depth merely because they are visited sequentially. Unknown destinations remain
+conservatively bounded. Trace attributes under interactive record timing and exhaustion.
+
+### Accepted publication repair on continuation
+
+A resumed inventory-resolution task with existing acceptance is reviewed before an executor runs,
+including when the task is itself a publication repair. Accepted artifacts remain immutable. If the
+review requires a changed publication, the controller queues an idempotent successor with a fresh
+acceptance ledger and explicit replacement lineage. Parent evidence remains context; parent acceptance
+bindings and execution receipts do not become the successor's proof.
+
+The outcome journal retains absolute output-path candidates before truncating display text. The
+controller normalizes those paths, checks current-operation ownership, and requires subject-bound
+execution plus a validated linked inventory output. A readable artifact or successful page load alone
+cannot establish complete coverage. Cancellation without an already recorded reason is reported as
+`cancelled`; its source remains unknown, and cancellation still propagates after final cleanup.

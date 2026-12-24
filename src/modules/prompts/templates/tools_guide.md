@@ -10,9 +10,9 @@ tool transcript as a substitute for taking that action.
 Use only tools applicable to the assigned task. Save durable output to the operation artifacts directory.
 {{ seclists_context }}
 
-- Large tool output will be truncated as indicated by
-  `[Tool output: 10,000 chars | Inline: 2,000 chars | Full: <filename>]`. Use **shell** to analyze full content of "<filename>".
-- Documents and images will be saved to files as indicated by `[Tool output: 10,000 bytes | File: <filename>]`. Use **shell** to analyze full content of "<filename>".
+- Large tool output is saved to a file when truncated; the output identifies its full file path.
+- Documents and images may also be saved to files identified in tool output.
+- Inspect saved content with an available artifact reader. Use shell only when it is registered.
 
 **Non-interactive rule**: All tools must run non-interactively (use explicit flags, idempotent commands, avoid TTY/prompts)
 

@@ -3,6 +3,9 @@ import socket
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import httpx
+import pytest
+
 import cyberautoagent
 from modules.tools.memory import OperationTarget
 from modules.utils.target_validation import TargetValidator, validate_operation_targets
@@ -121,7 +124,7 @@ def test_explicit_tcp_service_connects_after_resolution():
     factory = SocketFactory()
     validator = TargetValidator(resolver=resolver, socket_factory=factory)
 
-    result = validator.validate(OperationTarget("target-1", "https://service.test:8443/login", "network"))
+    result = validator.validate(OperationTarget("target-1", "service.test:8443", "network"))
 
     assert result.status == "pass"
     assert result.checks == ("resolve", "tcp_connect")
@@ -168,12 +171,12 @@ def test_invalid_explicit_port_is_reported_without_connecting():
     assert factory.calls == []
 
 
-def test_url_without_explicit_port_does_not_guess_tcp_service():
+def test_hostname_without_explicit_port_does_not_guess_tcp_service():
     resolver = Mock(return_value=address_info())
     factory = SocketFactory()
     validator = TargetValidator(resolver=resolver, socket_factory=factory)
 
-    result = validator.validate(OperationTarget("target-1", "https://service.test/login", "network"))
+    result = validator.validate(OperationTarget("target-1", "service.test", "network"))
 
     assert result.status == "pass"
     assert result.checks == ("resolve",)
@@ -250,3 +253,28 @@ def test_run_target_preflight_emits_and_logs_each_target(tmp_path):
     assert emitted["target"] == str(target)
     logger.info.assert_called_once()
     logger.error.assert_not_called()
+
+
+@pytest.mark.parametrize("status", [200, 204, 302, 401, 404, 500])
+def test_http_headers_establish_availability(status):
+    transport = httpx.MockTransport(lambda request: httpx.Response(status))
+    factory = Mock(side_effect=lambda **kwargs: httpx.Client(transport=transport, **kwargs))
+    result = TargetValidator(resolver=Mock(side_effect=OSError("proxy DNS")),
+                             http_client_factory=factory).validate(
+        OperationTarget("http", "https://service.test:8443/login?q=1", "network"))
+    assert result.status == "pass"
+    assert result.checks == ("http_get",)
+    assert factory.call_args.kwargs == dict(timeout=3.0, verify=False, trust_env=True, follow_redirects=False)
+
+
+@pytest.mark.parametrize("error", [httpx.RemoteProtocolError("closed before headers"),
+                                 httpx.ReadTimeout("timeout"), httpx.ConnectError("refused")])
+def test_http_transport_failure_is_unavailable(error):
+    def fail(request):
+        raise error
+    result = TargetValidator(resolver=Mock(return_value=address_info()),
+                             http_client_factory=lambda **kw: httpx.Client(
+                                 transport=httpx.MockTransport(fail), **kw)).validate(
+        OperationTarget("http", "http://service.test/", "network"))
+    assert result.status == "fail"
+    assert str(error) in result.reason

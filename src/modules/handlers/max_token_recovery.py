@@ -189,6 +189,38 @@ def capture_and_discard_max_token_output(
     )
 
 
+
+def attach_native_output_failure(error: BaseException, message: dict, usage: dict) -> None:
+    """Classify the actual failed provider response without trusting its incomplete claims."""
+    combined, reasoning, _ = _message_parts(message)
+    output = combined[: -len(reasoning)].rstrip() if reasoning else combined
+    classification = classify_max_token_output(output)
+    # Truncated JSON often ends inside a single-line string array; prose line splitting
+    # cannot detect its repeated entries. Count exact complete strings in that open tail.
+    tail = output[output.rfind("[") + 1:] if "[" in output else ""
+    entries = re.findall(r'"(?:[^"\\]|\\.)*"', tail) if "]" not in tail else []
+    ratio = 1 - len(set(entries)) / len(entries) if len(entries) >= MIN_LOOP_UNITS else 0.0
+    if ratio >= LOOP_REPETITION_THRESHOLD:
+        classification = MaxTokenClassification(
+            "output_repetition", ratio, hashlib.sha256(tail.encode()).hexdigest()[:16],
+            max(0, (len(output) + 3) // 4), False,
+        )
+    if classification.kind == "reasoning_loop":
+        classification = MaxTokenClassification(
+            "output_repetition", classification.repetition_ratio, classification.pattern_hash,
+            classification.discarded_tokens, False,
+        )
+    if not output and reasoning:
+        classification = classify_max_token_output(reasoning, has_reasoning=True)
+    # Native transports can fail before the SDK appends any assistant tail.
+    error.max_token_classification = classification
+    error.max_token_failure_snapshot = MaxTokenFailureSnapshot(
+        recorded_reasoning=_bounded_text(reasoning), partial_output=_bounded_text(output),
+        usage={key: int(value) for key, value in usage.items() if isinstance(value, int)},
+    )
+    error.native_failure_stage = "finalization"
+
+
 def reset_agent_conversation_for_recovery(agent: Any) -> bool:
     """Discard poisoned local conversation state before a bounded salvage retry."""
 
