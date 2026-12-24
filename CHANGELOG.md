@@ -2,6 +2,7 @@
 
 ### Features
 
+- Add `inventory_from_browser_observations` to convert session-bound HAR and rendered-HTML artifacts into a validated inventory manifest, with bound discovery context, provenance-aware merging, secret masking, and per-source conversion lineage.
 - Align assembled prompts with controller-owned lineage, identity verification, and deterministic evidence-repair routing, removing agent-managed bookkeeping.
 - Detect rejected credentials, invalidate them, and schedule same-role replacement instead of retrying rejected logins.
 - Treat verified-identity access denial as a satisfied interactive-discovery observation when identity and cited evidence are re-verified.
@@ -29,6 +30,9 @@
 
 ### Fixes
 
+- Accept lineage-bound inventory manifests produced from retained browser captures during interactive-discovery recovery, and offer the browser-observation converter in publication-only recovery.
+- Reject execution gaps that invent requirement or item IDs, with errors naming the frozen requirement and item options and the required gap fields.
+- Keep the full non-browser tool set and the cycle's normal run policy after the interactive discovery ceiling, while browser and authenticated tools remain bounded.
 - Spool continuous HAR entries to disk, publish atomically, and bound queued captures and retained response bodies.
 - Bound shell stdout/stderr previews and saved capture sizes; pretty-print continuous browser HAR output.
 - Include Chromium process logs in the forensics skill's browser failure investigation playbook.

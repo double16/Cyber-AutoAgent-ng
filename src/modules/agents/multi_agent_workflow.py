@@ -572,6 +572,7 @@ _PUBLICATION_ONLY_RECOVERY_TOOL_NAMES = frozenset(
         "recon_output_to_inventory_manifest",
         "client_bundle_inventory",
         "api_manifest_inventory",
+        "inventory_from_browser_observations",
         "store_observation",
         "store_knowledge",
     }
@@ -623,6 +624,7 @@ _TOOL_EXECUTION_CAPABILITIES = {
     "editor": frozenset({"analyze"}),
     "http_request": frozenset({"request"}),
     "idor_specialist": frozenset({"analyze", "request", "execute"}),
+    "inventory_from_browser_observations": frozenset({"analyze"}),
     "python_repl": frozenset({"analyze", "execute"}),
     "recon_output_to_inventory_manifest": frozenset({"analyze"}),
     "specialized_recon_orchestrator": frozenset({"crawl", "request"}),
@@ -5927,7 +5929,8 @@ class MultiAgentWorkflowController:
         selected = prompt_spec.get("tools", [])
         if task.recovery_context.get("interactive_discovery"):
             selected = list(dict.fromkeys([*(selected if isinstance(selected, list) else []),
-                                           "browser_goto_url", "browser_observe_page", "browser_perform_action"]))
+                                           "browser_goto_url", "browser_observe_page", "browser_perform_action",
+                                           "inventory_from_browser_observations"]))
 
         selected = list(selected) if isinstance(selected, list) else []
         selected = list(dict.fromkeys([*self._required_optional_tool_names(task), *selected]))
@@ -7378,10 +7381,7 @@ class MultiAgentWorkflowController:
                         if get_tool_name(tool) in current_policy.recovery_allowed_tool_names
                     ]
                 if publication_only_recovery_active:
-                    closure_tools = [
-                        tool for tool in tools
-                        if get_tool_name(tool) in _PUBLICATION_ONLY_RECOVERY_TOOL_NAMES
-                    ]
+                    closure_tools = self._publication_only_recovery_tools(tools)
                 elif execution_prerequisite_recovery_active or output_prerequisite_recovery_active:
                     closure_tools = self._execution_recovery_tools(plan, task, tools)
                 if max_token_synthesis_recovery_active:
@@ -9025,9 +9025,7 @@ class MultiAgentWorkflowController:
                                 failed_acceptance_calls[-1]
                             )
                             recovery_tools = [
-                                get_tool_name(tool)
-                                for tool in tools
-                                if get_tool_name(tool) in _PUBLICATION_ONLY_RECOVERY_TOOL_NAMES
+                                get_tool_name(tool) for tool in self._publication_only_recovery_tools(tools)
                             ]
                             self._emit_output_prerequisite_recovery(
                                 task,
@@ -9890,6 +9888,15 @@ Do not add criteria, broaden scope, or pursue unrelated discoveries.
             or "- None"
         )
         requirements_text = "\n".join(requirement_lines) or "- none"
+        browser_guidance = ""
+        if task.recovery_context.get("interactive_discovery"):
+            browser_guidance = (
+                "\nWhen inventory_from_browser_observations is available and the retained references include "
+                "browser HAR (.har) or rendered HTML (.html) captures, publish the inventory manifest with "
+                "that tool (har_artifacts/html_artifacts plus output_file); its subject, target, and "
+                "credentials are bound by the controller from the frozen assignment, so do not supply "
+                "subject_ref, target, target_id, or credential_ids."
+            )
         return f"""## Publication-Only Evidence Repair
 Start fresh actor cycle {next_cycle} for the existing task. Execution for the requirements below already
 matched and is complete; this turn publishes missing output only. Do not replay prior reasoning.
@@ -9903,7 +9910,7 @@ Relevant retained artifact references:
 
 Permitted actions: inspect only the retained references above with read_artifact, search_artifact, or
 get_inventory_item, then publish a new current-operation artifact with a publication or converter tool, or
-record a coverage gap with store_observation or store_knowledge. The controller retained the prior acceptance
+record a coverage gap with store_observation or store_knowledge.{browser_guidance} The controller retained the prior acceptance
 submission and will validate the producer chain and replay it itself after this turn.
 
 Do not call record_task_acceptance. Do not navigate, browse, run shell or HTTP tools, repeat completed
@@ -19097,9 +19104,11 @@ evidence, or restate the plan. Return only the structured payload.{finding_conte
 
                 nonlocal active_live_outcomes_reader
                 selected_tools = tools if cycle_tools is None else cycle_tools
-                bounded_tools, prompt = _prepare_executor_cycle(tools, prompt)
-                if len(bounded_tools) != len(tools):
-                    selected_tools = bounded_tools
+                # Apply adapter cycle policy to the cycle's own tool list, not the
+                # session base list, so recovery/prerequisite cycle tools and the
+                # caller's run_policy are preserved when the window is exhausted.
+                bounded_tools, prompt = _prepare_executor_cycle(selected_tools, prompt)
+                selected_tools = bounded_tools
                 from modules.techniques.integration import recommendation_prompt
 
                 if run_policy is None or run_policy.terminal_reason not in {
@@ -19135,9 +19144,10 @@ evidence, or restate the plan. Return only the structured payload.{finding_conte
             cycle_tools: list[Any] | None = None,
         ) -> Any:
             selected_tools = tools if cycle_tools is None else cycle_tools
-            bounded_tools, prompt = _prepare_executor_cycle(tools, prompt)
-            if len(bounded_tools) != len(tools):
-                selected_tools = bounded_tools
+            # As in the factory branch, prepare the cycle's own tool list so a
+            # caller-supplied cycle_tools selection is not discarded.
+            bounded_tools, prompt = _prepare_executor_cycle(selected_tools, prompt)
+            selected_tools = bounded_tools
             return self._run_worker_agent(role, prompt, selected_tools, system_prompt, run_policy)
 
         yield run_executor
@@ -24828,12 +24838,27 @@ tools and durable evidence before relying on it."""
 
     @staticmethod
     def _lineage_digest_matches(reference: str, expected: str | None) -> bool:
-        """Return whether a recorded lineage digest matches the current file."""
+        """Return whether a recorded lineage digest matches the current file.
+
+        Producers record either the raw file SHA-256 or, for inventory
+        manifests written through ``write_inventory_manifest``, the canonical
+        inventory digest returned by that writer (computed by
+        ``_load_inventory_manifest`` over the normalized manifest). Both are
+        digests of the current artifact, recomputed here from the file on
+        disk, so a changed file matches neither.
+        """
 
         if not expected:
             return True
+        expected = str(expected).lower()
         actual = MultiAgentWorkflowController._artifact_file_digest(reference)
-        return actual is not None and actual.lower() == str(expected).lower()
+        if actual is not None and actual.lower() == expected:
+            return True
+        try:
+            _manifest, canonical_digest = _load_inventory_manifest(reference)
+        except (OSError, TypeError, ValueError, KeyError, RuntimeError):
+            return False
+        return str(canonical_digest).lower() == expected
 
     def _lineage_subject_is_compatible(
         self, plan: OperationPlan, task: Task, subject_ref: str, link_subject: str,
@@ -25018,6 +25043,22 @@ tools and durable evidence before relying on it."""
                 break
         return valid
 
+    def _matched_execution_pairs(
+        self,
+        plan: OperationPlan,
+        task: Task,
+        requirement: ExecutionRequirement,
+        tool_outcomes: list[ToolOutcome],
+    ) -> list[tuple[ToolOutcome, frozenset[str]]]:
+        """Return subject-matched execution outcomes for one frozen requirement."""
+
+        candidates = [(outcome, self._outcome_execution_capabilities(outcome)) for outcome in tool_outcomes
+                      if outcome.success and outcome.tool_name not in _NON_EXECUTION_RECEIPT_TOOLS]
+        matched, _linked = self._execution_subject_matches(
+            plan, task, requirement.subject_ref, candidates, item_ids=requirement.item_ids,
+        )
+        return matched
+
     def _valid_required_output_artifact_refs(
         self,
         plan: OperationPlan,
@@ -25037,12 +25078,11 @@ tools and durable evidence before relying on it."""
         references = []
         matching_outcomes = []
         if requirement is not None and matched_outcomes is None:
-            candidates = [(outcome, self._outcome_execution_capabilities(outcome)) for outcome in tool_outcomes
-                          if outcome.success and outcome.tool_name not in _NON_EXECUTION_RECEIPT_TOOLS]
-            matched, _linked = self._execution_subject_matches(
-                plan, task, requirement.subject_ref, candidates, item_ids=requirement.item_ids,
-            )
-            matched_outcomes = [outcome for outcome, _caps in matched]
+            matched_outcomes = [
+                outcome for outcome, _caps in self._matched_execution_pairs(
+                    plan, task, requirement, tool_outcomes,
+                )
+            ]
         for outcome in tool_outcomes:
             if not outcome.success or outcome.tool_name in _NON_EXECUTION_RECEIPT_TOOLS:
                 continue
@@ -25192,6 +25232,18 @@ tools and durable evidence before relying on it."""
             return self.state.store_task(successor)
         return None
 
+    @staticmethod
+    def _publication_only_recovery_tools(tools: list[Any]) -> list[Any]:
+        """Return retained-evidence publication tools, including inventory converters.
+
+        This includes analyze-only converters such as
+        ``inventory_from_browser_observations`` so a publication-only turn can
+        convert retained browser HAR/HTML captures, while browser, shell, and
+        acceptance-recording tools stay excluded.
+        """
+
+        return [tool for tool in tools if get_tool_name(tool) in _PUBLICATION_ONLY_RECOVERY_TOOL_NAMES]
+
     def _execution_recovery_tools(
         self,
         plan: OperationPlan,
@@ -25263,10 +25315,26 @@ tools and durable evidence before relying on it."""
             for criterion in task.acceptance.criteria
             for requirement in criterion.execution_requirements
         ]
-        return bool(requirements) and all(
-            self._valid_required_output_artifact_refs(plan, task, tool_outcomes, requirement)
-            for requirement in requirements
-        )
+        if not requirements:
+            return False
+        procedure = task.acceptance.basis.procedure
+        for requirement in requirements:
+            if self._valid_required_output_artifact_refs(plan, task, tool_outcomes, requirement):
+                continue
+            # Inventory conversions are analyze-only and may not appear as
+            # subject-matched outcomes (for example, interactive candidate
+            # filtering retains only browser navigation); a lineage-bound
+            # conversion from a matched producer still satisfies the output.
+            if procedure is not None and procedure.output_kind == "inventory_manifest" and (
+                self._valid_inventory_output_refs_linked_to_execution(
+                    plan, task, tool_outcomes,
+                    self._matched_execution_pairs(plan, task, requirement, tool_outcomes),
+                    subject_ref=requirement.subject_ref,
+                )
+            ):
+                continue
+            return False
+        return True
 
     def _emit_output_prerequisite_recovery(
         self,

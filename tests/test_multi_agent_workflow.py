@@ -33,9 +33,16 @@ from modules.handlers.tool_recovery import (
     ToolOutcome,
     ToolOutcomeJournal,
 )
+from modules.tools import artifact as artifact_mod
+from modules.tools import browser as browser_mod
+from modules.tools import browser_inventory as browser_inventory_tool
 from modules.tools import memory as memory_mod
 from modules.tools import optional_tool_selection as credential_selection
-from modules.tools.artifact_lineage import INVENTORY_CONVERSION, ArtifactLineageLink
+from modules.tools.artifact_lineage import (
+    INVENTORY_CONVERSION,
+    ArtifactLineageLink,
+    extract_artifact_lineage,
+)
 from modules.tools.memory import (
     AcceptanceBasis,
     AcceptanceContract,
@@ -5741,6 +5748,305 @@ def test_inventory_chain_browser_downstream_uses_current_identity_helper(monkeyp
     assert context.controller._valid_inventory_output_refs_linked_to_execution(
         context.plan, task, [capture, fetch, bundle, converter], matched, subject_ref="/",
     ) == [inventory_ref]
+
+
+def _browser_observation_chain(context):
+    page_ref = context.write("browser_page.html", "<html>private</html>")
+    har_ref = context.write("navigation.har", '{"log": {"entries": []}}')
+    inventory_ref = context.write(
+        "inventory.json", '{"schema_version": 1, "items": [], "unassessed_gaps": []}')
+    subject = "http://target.test/"
+    goto = _chain_outcome(1, "goto-1", "browser_goto_url", [
+        ArtifactLineageLink(output_ref=har_ref, producer_role="browser_capture",
+                            output_digest=context.digest('{"log": {"entries": []}}'), subject=subject),
+        ArtifactLineageLink(output_ref=page_ref, producer_role="browser_capture",
+                            output_digest=context.digest("<html>private</html>"), subject=subject),
+    ], artifact_refs=(page_ref, har_ref))
+    converter = _chain_outcome(2, "observation-1", "inventory_from_browser_observations", [
+            ArtifactLineageLink(input_ref=page_ref, output_ref=inventory_ref,
+                                producer_role=INVENTORY_CONVERSION,
+                                input_digest=context.digest("<html>private</html>"),
+                                output_digest=context.digest(
+                                    '{"schema_version": 1, "items": [], "unassessed_gaps": []}'),
+                                subject=subject),
+            ArtifactLineageLink(input_ref=har_ref, output_ref=inventory_ref,
+                                producer_role=INVENTORY_CONVERSION,
+                                input_digest=context.digest('{"log": {"entries": []}}'),
+                                output_digest=context.digest(
+                                    '{"schema_version": 1, "items": [], "unassessed_gaps": []}'),
+                                subject=subject),
+        ], artifact_refs=(inventory_ref,))
+    return [goto, converter], [(goto, frozenset({"request"}))], inventory_ref
+
+
+def test_browser_observation_lineage_accepted_from_subject_matched_goto(monkeypatch, tmp_path):
+    context = _inventory_chain_context(monkeypatch, tmp_path)
+    outcomes, matched, inventory_ref = _browser_observation_chain(context)
+    assert context.controller._valid_inventory_output_refs_linked_to_execution(
+        context.plan, context.task, outcomes, matched, subject_ref="/",
+    ) == [inventory_ref]
+
+
+def test_browser_observation_lineage_rejected_without_matched_goto(monkeypatch, tmp_path):
+    context = _inventory_chain_context(monkeypatch, tmp_path)
+    outcomes, _matched, _inventory_ref = _browser_observation_chain(context)
+    converter = outcomes[-1]
+    # The conversion alone (analyze only) is not a trusted seed.
+    assert context.controller._valid_inventory_output_refs_linked_to_execution(
+        context.plan, context.task, outcomes, [], subject_ref="/",
+    ) == []
+    assert context.controller._valid_inventory_output_refs_linked_to_execution(
+        context.plan, context.task, outcomes, [(converter, frozenset({"analyze"}))], subject_ref="/",
+    ) == []
+
+
+def test_browser_observation_lineage_rejected_with_stale_identity_generation(monkeypatch, tmp_path):
+    context = _inventory_chain_context(monkeypatch, tmp_path)
+    task = replace(context.task, auth_context={"mode": "authenticated", "credential_ids": ["A"]})
+    page_ref = context.write("browser_page.html", "<html>private</html>")
+    har_ref = context.write("navigation.har", '{"log": {"entries": []}}')
+    inventory_ref = context.write(
+        "inventory.json", '{"schema_version": 1, "items": [], "unassessed_gaps": []}')
+    subject = "http://target.test/"
+    goto = _chain_outcome(1, "goto-1", "browser_goto_url", [
+        ArtifactLineageLink(output_ref=har_ref, producer_role="browser_capture",
+                            output_digest=context.digest('{"log": {"entries": []}}'), subject=subject),
+    ], artifact_refs=(har_ref,))
+    page_hop = _chain_outcome(2, "page-1", "browser_get_page_html", [
+        ArtifactLineageLink(input_ref=har_ref, output_ref=page_ref, producer_role="browser_capture",
+                            input_digest=context.digest('{"log": {"entries": []}}'),
+                            output_digest=context.digest("<html>private</html>"), subject=subject),
+    ], artifact_refs=(page_ref,))
+    # The conversion consumes only the browser-hop page, so a stale identity
+    # for that hop leaves its input untrusted.
+    converter = _chain_outcome(3, "observation-1", "inventory_from_browser_observations", [
+        ArtifactLineageLink(input_ref=page_ref, output_ref=inventory_ref,
+                            producer_role=INVENTORY_CONVERSION,
+                            input_digest=context.digest("<html>private</html>"),
+                            output_digest=context.digest(
+                                '{"schema_version": 1, "items": [], "unassessed_gaps": []}'),
+                            subject=subject),
+    ], artifact_refs=(inventory_ref,))
+    outcomes = [goto, page_hop, converter]
+    matched = [(goto, frozenset({"request"}))]
+    monkeypatch.setattr(context.controller, "_browser_identity_is_current_for_all_bound",
+                        Mock(return_value=False))
+    assert context.controller._valid_inventory_output_refs_linked_to_execution(
+        context.plan, task, outcomes, matched, subject_ref="/",
+    ) == []
+    monkeypatch.setattr(context.controller, "_browser_identity_is_current_for_all_bound",
+                        Mock(return_value=True))
+    assert context.controller._valid_inventory_output_refs_linked_to_execution(
+        context.plan, task, outcomes, matched, subject_ref="/",
+    ) == [inventory_ref]
+
+
+def test_browser_observation_tool_has_analyze_capability_only():
+    from modules.agents.multi_agent_workflow import _TOOL_EXECUTION_CAPABILITIES
+
+    assert _TOOL_EXECUTION_CAPABILITIES["inventory_from_browser_observations"] == {"analyze"}
+    assert "inventory_from_browser_observations" in workflow_mod._PUBLICATION_ONLY_RECOVERY_TOOL_NAMES
+    outcome = _chain_outcome(1, "obs-1", "inventory_from_browser_observations")
+    capabilities = MultiAgentWorkflowController._outcome_execution_capabilities(outcome)
+    assert capabilities == {"analyze"}
+    assert "request" not in capabilities
+
+
+def test_publication_only_recovery_tools_offer_browser_inventory_converter():
+    tools = [
+        _tool(name)
+        for name in (
+            "browser_goto_url", "shell", "record_task_acceptance", "read_artifact",
+            "inventory_from_browser_observations", "recon_output_to_inventory_manifest", "editor",
+        )
+    ]
+
+    selected = MultiAgentWorkflowController._publication_only_recovery_tools(tools)
+
+    assert [tool.__name__ for tool in selected] == [
+        "read_artifact", "inventory_from_browser_observations",
+        "recon_output_to_inventory_manifest", "editor",
+    ]
+
+
+def test_execution_recovery_tools_offer_browser_inventory_converter_for_interactive_procedure():
+    plan = OperationPlan(
+        objective="assess", current_phase=1, total_phases=1,
+        phases=[PlanPhase(id=1, title="Inventory", status="active")],
+        targets=[OperationTarget("target-1", "http://target.test", "network")],
+    )
+    task = TaskModel(
+        task_uid="interactive-recovery-tools", title="Explore", objective="Explore",
+        phase=1, status="active", target_ids=["target-1"],
+        acceptance=AcceptanceContract(
+            mode="outcome",
+            basis=AcceptanceBasis(
+                kind="procedure", description="Interactive discovery",
+                source_refs=("target:target-1",),
+                procedure=DiscoveryProcedure(
+                    methods=("browser", "analyze"),
+                    limits={"max_depth": 2, "max_items": 500, "max_duration_minutes": 2,
+                            "max_elapsed_duration_minutes": 10},
+                    stop_condition="first_limit_reached", gap_policy="record_unassessed",
+                    output_kind="inventory_manifest",
+                ),
+            ),
+            criteria=[AcceptanceCriterion(
+                id="interactive-discovery", description="Exercise assigned client surface",
+                evidence_requirements=[EvidenceRequirement(kind="inventory_manifest")],
+            )],
+        ),
+    )
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(), budget=BudgetConfig(max_duration_minutes=60),
+        state_store=FakeState(plan, tasks=[task]),
+    )
+
+    tools = controller._execution_recovery_tools(
+        plan, task, [_tool("browser_goto_url"), _tool("inventory_from_browser_observations"), _tool("shell")],
+    )
+
+    # Browser navigation is analyze/request execution, not publication; the
+    # converter is analyze-only and remains available for retained captures.
+    assert [tool.__name__ for tool in tools] == [
+        "inventory_from_browser_observations", "shell",
+    ]
+
+
+def test_real_browser_inventory_output_resolves_interactive_requirement(monkeypatch, tmp_path):
+    """A manifest produced by the real tool from goto captures must validate.
+
+    Regression for OP_20261216_221815: the converter recorded the canonical
+    inventory digest from ``write_inventory_manifest`` while the lineage
+    check compared only the raw file hash, so a valid lineage-bound manifest
+    was reported as ``missing_or_invalid``.
+    """
+
+    subject = "http://target.test/private"
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    page_path = artifacts / "browser_page.html"
+    page_path.write_text('<a href="/private">Private</a>', encoding="utf-8")
+    har_path = artifacts / "navigation.har"
+    har_path.write_text(json.dumps({"log": {"entries": [
+        {"request": {"method": "GET", "url": subject}, "response": {"status": 200}},
+    ]}}), encoding="utf-8")
+    for module_obj in (artifact_mod, memory_mod, workflow_mod):
+        monkeypatch.setattr(module_obj, "_operation_output_root", lambda: str(tmp_path))
+    monkeypatch.setattr(
+        workflow_mod, "_artifact_path_from_ref",
+        lambda reference: str(tmp_path / reference.removeprefix("artifact:")),
+    )
+    monkeypatch.setattr(
+        browser_inventory_tool, "resolve_inventory_target",
+        lambda target, target_id="target-1": ("http://target.test", target_id),
+    )
+    monkeypatch.setattr(browser_inventory_tool, "_active_interactive_task", lambda: SimpleNamespace(
+        recovery_context={"interactive_discovery": {"url": subject}},
+        auth_context={"mode": "authenticated", "credential_ids": ["cred-1"]},
+        target_ids=["target-1"],
+    ))
+    monkeypatch.setattr("modules.tools.browser.browser_identity_generation", lambda: 1, raising=False)
+
+    result = json.loads(browser_inventory_tool.inventory_from_browser_observations(
+        har_artifacts=["artifact:artifacts/navigation.har"],
+        html_artifacts=["artifact:artifacts/browser_page.html"],
+        output_file="artifacts/inventory.json",
+    ))
+    converter_lineage = extract_artifact_lineage(json.dumps(result))
+    assert converter_lineage
+    goto_lineage = tuple(
+        link
+        for marker in (
+            browser_mod._browser_capture_marker(str(har_path), subject),
+            browser_mod._browser_capture_marker(str(page_path), subject),
+        )
+        for link in extract_artifact_lineage(marker)
+    )
+    assert goto_lineage
+
+    plan = OperationPlan(
+        objective="assess", current_phase=1, total_phases=1,
+        phases=[PlanPhase(id=1, title="Inventory", status="active")],
+        targets=[OperationTarget("target-1", "http://target.test", "network")],
+    )
+    requirement = ExecutionRequirement(
+        id="interactive-discovery-execution", description="Navigate the assigned authenticated UI",
+        subject_ref=subject, capabilities=("request",),
+    )
+    criterion = AcceptanceCriterion(
+        id="interactive-discovery", description="Exercise assigned client surface",
+        evidence_requirements=(EvidenceRequirement(kind="durable_evidence"),
+                               EvidenceRequirement(kind="inventory_manifest")),
+        execution_requirements=(requirement,),
+    )
+    task = TaskModel(
+        task_uid="interactive-adaptive:repro", title="Explore", objective="Explore",
+        phase=1, status="active", target_ids=["target-1"],
+        auth_context={"mode": "authenticated", "credential_ids": ["cred-1"]},
+        acceptance=AcceptanceContract(
+            mode="outcome",
+            basis=AcceptanceBasis(
+                kind="procedure", description="Interactive discovery",
+                source_refs=("target:target-1",),
+                procedure=DiscoveryProcedure(
+                    methods=("browser", "analyze"),
+                    limits={"max_depth": 2, "max_items": 500, "max_duration_minutes": 2,
+                            "max_elapsed_duration_minutes": 10},
+                    stop_condition="first_limit_reached", gap_policy="record_unassessed",
+                    output_kind="inventory_manifest",
+                ),
+            ), criteria=(criterion,),
+        ),
+        recovery_context={
+            "interactive_discovery": {"url": subject, "source_ref": "artifact:artifacts/source.json"},
+            "supplemental_inventory": {"target": "http://target.test", "role": "user"},
+            "phase_task_contract": {"module": "web", "task_role": "mapping"},
+        },
+    )
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(), budget=BudgetConfig(max_duration_minutes=60),
+        state_store=FakeState(plan, tasks=[task]),
+    )
+    monkeypatch.setattr(controller, "_browser_identity_is_current_for_all_bound", Mock(return_value=True))
+    monkeypatch.setattr(controller, "_emit_workflow_event", Mock())
+    monkeypatch.setattr(controller, "_retain_mapping_assessment", Mock(return_value=None))
+
+    goto = ToolOutcome(
+        sequence=1, tool_use_id="goto-1", tool_name="browser_goto_url", success=True, correctable=False,
+        input_summary=json.dumps({"url": subject}), output_summary="HTML content saved",
+        artifact_refs=("artifact:artifacts/browser_page.html", "artifact:artifacts/navigation.har"),
+        artifact_lineage=goto_lineage,
+    )
+    converter = ToolOutcome(
+        sequence=2, tool_use_id="converter-1", tool_name="inventory_from_browser_observations",
+        success=True, correctable=False,
+        input_summary=json.dumps({
+            "har_artifacts": ["artifact:artifacts/navigation.har"],
+            "html_artifacts": ["artifact:artifacts/browser_page.html"],
+            "output_file": "artifacts/inventory.json",
+        }),
+        output_summary=json.dumps(result),
+        artifact_refs=("artifact:artifacts/inventory.json",),
+        artifact_lineage=converter_lineage,
+        structured_input={
+            "har_artifacts": ["artifact:artifacts/navigation.har"],
+            "html_artifacts": ["artifact:artifacts/browser_page.html"],
+            "output_file": "artifacts/inventory.json",
+        },
+    )
+
+    assert controller._resolve_controller_execution_evidence(
+        plan, task, criterion, [goto, converter],
+    ) == {"interactive-discovery-execution": ["artifact:artifacts/inventory.json"]}
+    assert controller._has_valid_required_output(plan, task, [goto, converter]) is True
+
+    # Tampering with the published manifest invalidates both digest forms.
+    manifest_path = artifacts / "inventory.json"
+    manifest_path.write_text(manifest_path.read_text().replace(subject, "http://target.test/tampered"), encoding="utf-8")
+    assert controller._valid_inventory_output_refs_linked_to_execution(
+        plan, task, [goto, converter], [(goto, frozenset({"request"}))], subject_ref=subject,
+    ) == []
 
 
 def test_inventory_chain_rejects_malformed_and_mis_scoped_identity_context(monkeypatch, tmp_path):
@@ -27494,6 +27800,25 @@ def test_publication_only_repair_prompt_is_scoped_to_missing_requirement(reason)
         assert "do not repeat the request" in prompt
 
 
+def test_publication_only_prompt_guides_interactive_browser_inventory_converter():
+    controller, plan, task = _evidence_repair_task({"pub": {"reason": "unresolved_lineage"}})
+    task = replace(task, recovery_context={
+        **task.recovery_context,
+        "interactive_discovery": {"url": "http://target.test/private"},
+    })
+    prompt = controller._publication_only_repair_prompt(
+        plan, task, [{"reference": "artifact:artifacts/navigation.har", "source": "tool_outcome"}], next_cycle=2,
+    )
+    assert "inventory_from_browser_observations" in prompt
+    assert "har_artifacts/html_artifacts" in prompt
+    assert "do not supply" in prompt and "subject_ref" in prompt
+
+    plain, plan, task = _evidence_repair_task({"pub": {"reason": "unresolved_lineage"}})
+    assert "inventory_from_browser_observations" not in plain._publication_only_repair_prompt(
+        plan, task, [], next_cycle=2,
+    )
+
+
 def test_publication_only_prompt_and_routes_do_not_mutate_persisted_state():
     controller, plan, task = _evidence_repair_task({
         "pub": {"reason": "unresolved_lineage"},
@@ -30723,6 +31048,92 @@ def test_executor_cycle_delegates_adapter_policy():
     assert _prepare_executor_cycle([plain], "task") == ([plain], "task")
     adapter = SimpleNamespace(_cyber_prepare_executor_cycle=lambda tools, prompt: ([plain], prompt + " bounded"))
     assert _prepare_executor_cycle([plain, adapter], "task") == ([plain], "task bounded")
+
+
+def _exhausted_interactive_tools():
+    from modules.operation_plugins.web.interactive_limits import bound_interactive_tools
+
+    async def stream(use, state, **kwargs):
+        yield {"tool_result": {"status": "success"}}
+
+    tools = bound_interactive_tools(
+        [
+            SimpleNamespace(tool_name="browser_goto_url", stream=stream),
+            _tool("shell"),
+            _tool("http_request"),
+            SimpleNamespace(tool_name="invoke_authenticated_tool", stream=stream),
+            _tool("read_artifact"),
+            _tool("store_finding"),
+        ],
+        "https://site.test", "https://site.test/", {"max_duration_minutes": 2},
+    )
+    tools[0]._interactive_timing_hook.budget.exhausted = True
+    return tools
+
+
+def test_exhausted_interactive_cycle_preserves_cycle_tools_and_policy():
+    captured = []
+
+    @contextmanager
+    def session(_role, tools, _system_prompt):
+        captured.append([workflow_mod.get_tool_name(tool) for tool in tools])
+        yield lambda prompt, policy: SimpleNamespace(prompt=prompt, policy=policy)
+
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(),
+        budget=BudgetConfig(max_duration_minutes=60),
+        state_store=FakeState(_plan()),
+        executor_session_factory=session,
+    )
+    tools = _exhausted_interactive_tools()
+    task_policy = workflow_mod.AgentRunPolicy(
+        max_agent_calls=8, max_model_turns=32, terminal_reason="task_executor_done",
+    )
+    recovery_policy = workflow_mod.AgentRunPolicy(
+        max_agent_calls=4, max_model_turns=8, max_tool_calls=5,
+        terminal_reason="task_output_prerequisite_recovery_done",
+    )
+    with controller._task_executor_session("task_executor", tools, "system") as run_executor:
+        # Full normal-executor cycle: every non-browser tool survives, and the
+        # task policy is passed through unchanged.
+        result = run_executor("normal cycle", task_policy)
+        assert captured[-1] == ["shell", "http_request", "read_artifact", "store_finding"]
+        assert result.policy is task_policy
+        assert "Interactive exploration is exhausted" in result.prompt
+        # Narrower recovery cycle: its own tool selection is preserved (minus
+        # the bound browser tool) and its policy is not tightened further.
+        recovery_tools = [tools[0], tools[2], tools[4], tools[5]]
+        result = run_executor("recovery cycle", recovery_policy, recovery_tools)
+        assert captured[-1] == ["http_request", "read_artifact", "store_finding"]
+        assert result.policy is recovery_policy
+        assert result.policy.max_tool_calls == 5
+        assert result.policy.max_agent_calls == 4
+        assert result.policy.max_model_turns == 8
+
+
+def test_exhausted_interactive_cycle_without_session_factory_preserves_cycle_tools(monkeypatch):
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(),
+        budget=BudgetConfig(max_duration_minutes=60),
+        state_store=FakeState(_plan()),
+    )
+    captured = []
+
+    def fake_run_worker_agent(role, prompt, tools, system_prompt, policy):
+        captured.append(([workflow_mod.get_tool_name(tool) for tool in tools], prompt, policy))
+        return SimpleNamespace(prompt=prompt)
+
+    monkeypatch.setattr(controller, "_run_worker_agent", fake_run_worker_agent)
+    tools = _exhausted_interactive_tools()
+    policy = workflow_mod.AgentRunPolicy(
+        max_agent_calls=4, max_model_turns=8, max_tool_calls=5,
+        terminal_reason="task_output_prerequisite_recovery_done",
+    )
+    with controller._task_executor_session("task_executor", tools, "system") as run_executor:
+        run_executor("recovery cycle", policy, [tools[0], tools[1], tools[4]])
+    assert captured[0][0] == ["shell", "read_artifact"]
+    assert captured[0][2] is policy
+    assert "Interactive exploration is exhausted" in captured[0][1]
 
 
 @pytest.mark.parametrize("repair_required", [False, True])

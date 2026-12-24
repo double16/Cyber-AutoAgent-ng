@@ -251,28 +251,45 @@ def bound_interactive_tools(
         from modules.operation_plugins.web.interactive_timing import InteractiveTimingHook
 
         wrapped._interactive_timing_hook = InteractiveTimingHook(budget)
-        wrapped._cyber_prepare_executor_cycle = publication_only_cycle
+        wrapped._cyber_prepare_executor_cycle = exhausted_interactive_cycle
         result.append(wrapped)
     return result
 
 
-def publication_only_cycle(tools, prompt):
-    """Restrict exhausted interactive cycles to local evidence and publication."""
+def exhausted_interactive_cycle(tools, prompt):
+    """Remove only interactive-bound tools once the exploration window is exhausted.
+
+    Every other tool in the cycle's own tool list is preserved, so a post-ceiling
+    cycle keeps the tool set and run policy of its cycle type (normal task,
+    recovery, or prerequisite cycle). Bound tools -- ``browser_*``,
+    ``invoke_authenticated_tool``, and remote tools wrapped by
+    ``bound_interactive_tools`` -- are removed from availability; their wrapped
+    streams still reject direct calls through ``InteractiveLimits.admit``.
+    """
     budgets = [
         hook.budget for candidate in tools
         if (hook := getattr(candidate, "_interactive_timing_hook", None)) is not None
     ]
     if not any(budget.exhausted for budget in budgets):
         return tools, prompt
-    allowed = {
-        "read_artifact", "search_artifact", "get_inventory_item", "editor",
-        "store_observation", "store_knowledge", "record_task_acceptance",
-        "recon_output_to_inventory_manifest", "client_bundle_inventory", "api_manifest_inventory",
-    }
-    return [candidate for candidate in tools if get_tool_name(candidate) in allowed], (
-        prompt + "\n\nExploration is exhausted. This is publication-only repair. "
-        "Read retained evidence and publish the inventory and acceptance record. "
-        "Earlier exploration instructions and tool lists are historical. Use only the tools "
-        "available in this cycle. The controller retained limit gaps; do not claim unexercised "
-        "coverage complete."
+
+    def bound(candidate) -> bool:
+        if getattr(candidate, "_interactive_timing_hook", None) is not None:
+            return True
+        name = get_tool_name(candidate)
+        return name.startswith("browser_") or name == "invoke_authenticated_tool"
+
+    return [candidate for candidate in tools if not bound(candidate)], (
+        prompt + "\n\nInteractive exploration is exhausted. Stop browser and "
+        "interactive exploration; do not retry or switch tools to bypass the limit. "
+        "Continue with the non-browser tools available in this cycle to collect "
+        "remaining data, read retained evidence, and publish the inventory and "
+        "acceptance record. Earlier exploration instructions and tool lists are "
+        "historical. Use only the tools available in this cycle. The controller "
+        "retained limit gaps; explicitly record unvisited or unverified surfaces "
+        "and do not claim unexercised coverage complete."
     )
+
+
+# Backwards-compatible alias for the former allowlist-based helper.
+publication_only_cycle = exhausted_interactive_cycle

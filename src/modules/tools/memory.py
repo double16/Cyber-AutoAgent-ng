@@ -11145,10 +11145,13 @@ Current task-created finding candidates: {finding_refs_text}. For finding_candid
 references that the acceptance represents.
 
     Task identity, its single criterion, and frozen coverage item IDs are supplied by the workflow controller.
-    Mapping exception: use execution_gaps with disposition observation and status inaccessible to record
-    deliberately unexecuted assigned coverage. This is a normal incomplete submission, not terminal acceptance.
-    Each gap requires requirement_id, item_id, identity, reason (unsafe_to_execute, identity_unavailable, or limit_exhausted),
-    explanation, and evidence_ref included in evidence_refs. Identity is a bound credential ID,
+    Mapping and interactive-discovery exception: use execution_gaps with disposition observation and
+    status inaccessible to record deliberately unexecuted assigned coverage. This is a normal
+    incomplete submission, not terminal acceptance.
+    Each gap requires exactly requirement_id, item_id, identity, reason (unsafe_to_execute, identity_unavailable, or limit_exhausted),
+    explanation, and evidence_ref included in evidence_refs. requirement_id must be a frozen execution
+    requirement and item_id must be one of its frozen item IDs, or its exact subject_ref when it has none;
+    invented item IDs are rejected. Identity is a bound credential ID,
     anonymous for baseline mapping, or role:<name> if an assigned role has no bound credential.
     Never claim execution for a recorded gap.
     Successfully recorded results are immutable. Their concrete summaries and evidence references are automatically
@@ -11194,15 +11197,24 @@ references that the acceptance represents.
         "execution_gaps": {
             "type": "array", "items": {
                 "type": "object", "additionalProperties": False,
-                "properties": {key: {"type": "string"} for key in (
-                    "requirement_id", "item_id", "identity", "reason", "explanation", "evidence_ref"
-                )},
+                "properties": {
+                    **{key: {"type": "string"} for key in (
+                        "requirement_id", "item_id", "identity", "explanation", "evidence_ref"
+                    )},
+                    "reason": {
+                        "type": "string",
+                        "enum": ["unsafe_to_execute", "identity_unavailable", "limit_exhausted"],
+                    },
+                },
                 "required": ["requirement_id", "item_id", "identity", "reason", "explanation", "evidence_ref"],
             },
             "description": (
-                "Mapping only: record unsafe_to_execute, identity_unavailable, or limit_exhausted "
-                "with evidence; use disposition observation. For a requirement without item_ids, "
-                "use its exact subject_ref as item_id. This leaves execution incomplete."
+                "Mapping and interactive-discovery only: each gap requires exactly requirement_id, "
+                "item_id, identity, reason, explanation, and evidence_ref, with a frozen "
+                "requirement_id and a frozen item_id (its exact subject_ref when the requirement "
+                "has no item_ids); invented item IDs are rejected. Record unsafe_to_execute, "
+                "identity_unavailable, or limit_exhausted with evidence; use disposition "
+                "observation. This leaves execution incomplete."
             ),
         },
         "evidence_refs": {

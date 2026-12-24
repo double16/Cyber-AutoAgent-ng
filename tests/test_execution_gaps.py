@@ -73,6 +73,50 @@ def test_unavailable_role_is_not_anonymous_coverage():
     assert validate_execution_gaps(task, [gap]) == [gap]
 
 
+def test_gap_error_names_frozen_requirement_and_allowed_item_ids():
+    task, gap = task_and_gap()
+    gap["item_id"] = "invented"
+    with pytest.raises(ValueError) as caught:
+        validate_execution_gaps(task, [gap])
+    message = str(caught.value)
+    assert "requirement_id" in message and "item_id" in message
+    assert "'execute'" in message and "'item'" in message
+    assert "invented" in message
+    assert "evidence_ref" in message
+
+
+def test_gap_error_names_unknown_requirement_ids():
+    task, gap = task_and_gap()
+    gap["requirement_id"] = "other"
+    with pytest.raises(ValueError, match=r"requirement_id.*'execute'"):
+        validate_execution_gaps(task, [gap])
+
+
+def test_non_dict_gap_error_names_required_fields():
+    task, _gap = task_and_gap()
+    with pytest.raises(ValueError, match="requirement_id.*item_id.*evidence_ref"):
+        validate_execution_gaps(task, ["not-a-dict"])
+
+
+def test_gap_error_names_missing_and_extra_fields():
+    task, gap = task_and_gap()
+    del gap["evidence_ref"]
+    gap["extra"] = "x"
+    with pytest.raises(ValueError) as caught:
+        validate_execution_gaps(task, [gap])
+    assert "missing: evidence_ref" in str(caught.value)
+    assert "extra: extra" in str(caught.value)
+
+
+def test_interactive_discovery_task_may_record_gaps_without_mapping_contract():
+    task, gap = task_and_gap()
+    task.recovery_context = {"interactive_discovery": {"url": "https://site.test/ui"}}
+    task.acceptance.criteria[0].execution_requirements[0].item_ids = []
+    task.acceptance.criteria[0].execution_requirements[0].subject_ref = "https://site.test/ui"
+    gap.update(item_id="https://site.test/ui", reason="limit_exhausted")
+    assert validate_execution_gaps(task, [gap]) == [gap]
+
+
 @pytest.mark.parametrize("subject", ["https://site.test/ui", "tcp://site.test:443", "/workspace/source"])
 def test_subject_only_limit_gap(subject):
     task, gap = task_and_gap()

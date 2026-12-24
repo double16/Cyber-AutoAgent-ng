@@ -10,21 +10,62 @@ def assigned_identities(task) -> set[str]:
     return identities or {f"role:{role}" for role in roles} or {"anonymous"}
 
 
+def _is_gap_assignment(task) -> bool:
+    """Return whether a task is a mapping or interactive-discovery assignment."""
+
+    context = task.recovery_context or {}
+    return (
+        context.get("phase_task_contract", {}).get("task_role") == "mapping"
+        or isinstance(context.get("interactive_discovery"), dict)
+    )
+
+
 def validate_execution_gaps(task, gaps: list[dict[str, str]]) -> list[dict[str, str]]:
-    """Reject declarations outside the frozen mapping assignment."""
-    if task.recovery_context.get("phase_task_contract", {}).get("task_role") != "mapping":
-        raise ValueError("Execution gaps are only supported for mapping assignments")
+    """Reject declarations outside the frozen mapping assignment.
+
+    Error messages name the required gap fields and the frozen requirement
+    and item IDs so a rejected submission can be corrected without guessing:
+    ``item_id`` must be one of the requirement's frozen ``item_ids``, or its
+    exact ``subject_ref`` when no item IDs were frozen.
+    """
+
+    if not _is_gap_assignment(task):
+        raise ValueError(
+            "Execution gaps are only supported for mapping assignments and "
+            "interactive-discovery tasks; each gap requires exactly the fields "
+            "requirement_id, item_id, identity, reason, explanation, and evidence_ref"
+        )
     requirements = {req.id: req for criterion in task.acceptance.criteria for req in criterion.execution_requirements}
     fields = {"requirement_id", "item_id", "identity", "reason", "explanation", "evidence_ref"}
     result = []
     for gap in gaps:
-        if not isinstance(gap, dict) or set(gap) != fields:
-            raise ValueError("Execution gap requires exactly the advertised fields")
+        if not isinstance(gap, dict):
+            raise ValueError(
+                "Execution gap must be an object with exactly the fields "
+                "requirement_id, item_id, identity, reason, explanation, and evidence_ref"
+            )
+        if set(gap) != fields:
+            missing = sorted(fields - set(gap))
+            extra = sorted(set(gap) - fields)
+            raise ValueError(
+                "Execution gap requires exactly the fields requirement_id, item_id, identity, "
+                f"reason, explanation, and evidence_ref; missing: {', '.join(missing) or 'none'}; "
+                f"extra: {', '.join(extra) or 'none'}"
+            )
         if any(not isinstance(value, str) or not value.strip() for value in gap.values()):
             raise ValueError("Execution gap fields must be nonempty strings")
         requirement = requirements.get(gap["requirement_id"])
-        if requirement is None or gap["item_id"] not in (requirement.item_ids or (requirement.subject_ref,)):
-            raise ValueError("Execution gap must identify a frozen requirement and item")
+        allowed_items = tuple(requirement.item_ids or (requirement.subject_ref,)) if requirement else ()
+        if requirement is None or gap["item_id"] not in allowed_items:
+            raise ValueError(
+                "Execution gap must identify a frozen requirement and item: requirement_id must be one of "
+                f"{sorted(requirements)} and item_id must be one of the frozen item IDs for that "
+                f"requirement (its subject_ref when no item IDs are frozen); supplied "
+                f"requirement_id={gap['requirement_id']!r}, item_id={gap['item_id']!r}; frozen items for "
+                f"requirement_id={gap['requirement_id']!r} are {list(allowed_items)}; each gap "
+                "requires exactly the fields requirement_id, item_id, identity, reason, "
+                "explanation, and evidence_ref"
+            )
         if gap["identity"] not in assigned_identities(task):
             raise ValueError("Execution gap identity is not assigned")
         if gap["reason"] not in {"unsafe_to_execute", "identity_unavailable", "limit_exhausted"}:

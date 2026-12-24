@@ -153,12 +153,15 @@ Inventory resolution acceptance selects one publication. Supply publication_ref 
 when multiple publication copies exist. Existing acceptance is immutable: corrected evidence must
 be submitted by a publication-repair replacement task, not replayed over the parent ledger.
 
-## Explicit unexecuted mapping coverage
+## Explicit unexecuted mapping and interactive-discovery coverage
 
-For controller-declared mapping assignments, report deliberately unexecuted requests or unavailable
-assigned identities with record_task_acceptance execution_gaps and disposition observation. Each gap
+For controller-declared mapping and interactive-discovery assignments, report deliberately unexecuted
+requests, unexercised assigned surfaces, or unavailable assigned identities with
+record_task_acceptance execution_gaps and disposition observation. Each gap
 names requirement_id, item_id, identity, reason (unsafe_to_execute, identity_unavailable, or limit_exhausted), explanation,
-and evidence_ref included in evidence_refs. Use status inaccessible for this incomplete submission;
+and evidence_ref included in evidence_refs. requirement_id must be a frozen execution requirement and
+item_id must be one of its frozen item IDs, or its exact subject_ref when it has no item IDs; invented
+item IDs are rejected. Use status inaccessible for this incomplete submission;
 the controller records a gap, not terminal acceptance. Do not claim execution or authorization.
 A gap is an agent declaration, not controller approval or proof that credentials are invalid.
 Do not execute recorded gap item/identity pairs during repair. Other assigned coverage remains required.

@@ -17,6 +17,7 @@ supported_targets:
 tools:
   - client_bundle_inventory
   - api_manifest_inventory
+  - inventory_from_browser_observations
   - mapping_fetch_artifact
   - authenticated_mapping_tool
   - prepare_mapping_authentication

@@ -2084,7 +2084,12 @@ async def browser_get_page_html() -> str:
     """
     logger.info("browser_get_page_html")
     async with get_browser() as browser:
-        return await browser.run_in_browser_loop(lambda: _save_rendered_page(browser))
+        try:
+            page_url = str(getattr(browser.page, "url", "") or "")
+        except Exception:
+            page_url = ""
+        subject = page_url if page_url.startswith(("http://", "https://")) else ""
+        return await browser.run_in_browser_loop(lambda: _save_rendered_page(browser, subject=subject))
 
 
 @tool

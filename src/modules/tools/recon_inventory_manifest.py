@@ -1090,15 +1090,25 @@ def _read_inventory_source(
     if normalized_format == "http_capture":
         from modules.tools.http_capture_inventory import http_capture_inventory
 
-        return source_ref, normalized_format, http_capture_inventory(
+        manifest = http_capture_inventory(
             text, target=bound_target, target_id=resolved_target_id, source_ref=source_ref,
         )
+        if not manifest.get("items"):
+            raise ValueError(
+                f"http_capture source produced no in-scope inventory items: {source_artifact} ({source_ref})"
+            )
+        return source_ref, normalized_format, manifest
     if normalized_format == "html":
         from modules.tools.html_request_inventory import html_inventory
 
-        return source_ref, normalized_format, html_inventory(
+        manifest = html_inventory(
             text, page_url=bound_target, target=bound_target, target_id=resolved_target_id, source_ref=source_ref,
         )
+        if not manifest.get("items"):
+            raise ValueError(
+                f"html source produced no in-scope inventory items: {source_artifact} ({source_ref})"
+            )
+        return source_ref, normalized_format, manifest
     if normalized_format == "openapi":
         try:
             return source_ref, normalized_format, contract_inventory(
@@ -1337,6 +1347,8 @@ def consolidate_recon_artifacts(
     if not processed:
         raise InventorySynthesisError(skipped)
     manifest = _merge_inventory_manifests(processed)
+    if not manifest.get("items"):
+        raise InventorySynthesisError(skipped)
     manifest["unassessed_gaps"].extend(
         dict(entry) for entry in skipped if entry["code"] == "rejected_inventory_source"
     )
@@ -1428,6 +1440,10 @@ def recon_output_to_inventory_manifest(
         target_id=target_id,
         target=target,
     )
+    if not manifest.get("items"):
+        raise ValueError(
+            f"{normalized_format} source produced no in-scope inventory items: {source_artifact} ({source_ref})"
+        )
     if normalized_format == "inventory_manifest":
         output_path = _inventory_manifest_output_path(output_file)
         from modules.tools.artifact import resolve_operation_artifact_path

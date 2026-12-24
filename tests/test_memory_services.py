@@ -7263,6 +7263,46 @@ def test_mapping_execution_gap_runtime_submission(fake_memory_client):
     assert store.get_acceptance_results("op1", task.task_uid) == []
 
 
+def test_mapping_execution_gap_schema_enforces_reason_enum_and_required_fields(fake_memory_client):
+    _client, store = fake_memory_client
+    artifact = _write_inventory_manifest()
+    task = mod.Task(
+        task_uid="mapping-gap-schema", title="Map", objective="Map",
+        acceptance=mod.AcceptanceContract(
+            mode="coverage",
+            basis=mod.AcceptanceBasis(kind="snapshot", description="frozen", source_refs=["target:target-1"], item_ids=["item"]),
+            criteria=[mod.AcceptanceCriterion(
+                id="criterion", description="Map",
+                evidence_requirements=[mod.EvidenceRequirement(kind="artifact", min_count=1)], execution_requirements=[mod.ExecutionRequirement(
+                    id="execute", description="Execute", subject_ref="target:target-1", item_ids=["item"],
+                )],
+            )],
+        ), phase=3, status="active",
+        recovery_context={"phase_task_contract": {"task_role": "mapping"}},
+    )
+    store.store_task("op1", task)
+    tool = mod.build_record_task_acceptance_tool(task.task_uid)
+    schema = get_tool_spec(tool)["inputSchema"]["json"]["properties"]["execution_gaps"]
+    assert schema["items"]["required"] == ["requirement_id", "item_id", "identity", "reason", "explanation", "evidence_ref"]
+    assert schema["items"]["additionalProperties"] is False
+    assert schema["items"]["properties"]["reason"]["enum"] == [
+        "unsafe_to_execute", "identity_unavailable", "limit_exhausted"]
+    gap = dict(requirement_id="execute", item_id="item", identity="anonymous", reason="unsafe_to_execute",
+               explanation="Cannot bound execution", evidence_ref=f"artifact:{artifact}")
+    arguments = dict(status="inaccessible", disposition="observation", summary="Withheld",
+                     evidence_refs=[f"artifact:{artifact}"], execution_gaps=[gap])
+    assert tool._metadata.validate_input(arguments)["execution_gaps"] == [gap]
+    # Nested gap shape is enforced by validate_execution_gaps at the tool
+    # boundary, not by the Strands metadata validator.
+    with pytest.raises(ValueError, match="Unknown execution gap reason"):
+        tool(**{**arguments, "execution_gaps": [{**gap, "reason": "other"}]})
+    with pytest.raises(ValueError, match="missing: item_id"):
+        tool(**{**arguments, "execution_gaps": [
+            {key: value for key, value in gap.items() if key != "item_id"}]})
+    with pytest.raises(ValueError, match="frozen requirement and item"):
+        tool(**{**arguments, "execution_gaps": [{**gap, "item_id": "invented"}]})
+
+
 @pytest.mark.parametrize("target", ["https://target.test", "tcp://target.test:9000", "/workspace/source"])
 def test_inventory_role_declarations_preserve_evidence_without_credentials(fake_memory_client, target):
     _client, store = fake_memory_client

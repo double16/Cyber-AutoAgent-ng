@@ -99,6 +99,7 @@ from modules.tools.browser import (
     browser_take_screenshot,
     initialize_browser,
 )
+from modules.tools.browser_inventory import inventory_from_browser_observations
 from modules.tools.channels import (
     channel_close,
     channel_create_forward,
@@ -564,6 +565,7 @@ For all tools that make HTTP requests, include these bug bounty traffic HTTP hea
         browser_take_screenshot,
         browser_perform_action,
         browser_observe_page,
+        inventory_from_browser_observations,
         browser_evaluate_js,
         browser_get_cookies,
         channel_create_forward,

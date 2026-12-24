@@ -12,14 +12,17 @@ from modules.operation_plugins.web.interactive_limits import InteractiveLimits, 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("scenario,reason", [
-    ("success", "page"),
-    ("count", "surface_limit"),
-    ("depth", "depth_limit"),
-    ("duration", "duration_exhausted"),
-    ("timeout", "duration_exhausted"),
-    ("identity", "identity_unverified"),
-])
+@pytest.mark.parametrize(
+    "scenario,reason",
+    [
+        ("success", "page"),
+        ("count", "surface_limit"),
+        ("depth", "depth_limit"),
+        ("duration", "duration_exhausted"),
+        ("timeout", "duration_exhausted"),
+        ("identity", "identity_unverified"),
+    ],
+)
 async def test_sdk_limit_result_formats_for_next_model_call_and_allows_publication(monkeypatch, scenario, reason):
     """Exercise the SDK boundary that previously nested and corrupted the error result."""
     import asyncio
@@ -44,12 +47,16 @@ async def test_sdk_limit_result_formats_for_next_model_call_and_allows_publicati
         if scenario == "identity":
             raise ValueError("interactive_browser_identity_unverified")
 
-    limits = {"count": {"max_items": 0}, "depth": {"max_depth": 0},
-              "duration": {"max_duration_minutes": 0}}.get(scenario, {})
+    limits = {"count": {"max_items": 0}, "depth": {"max_depth": 0}, "duration": {"max_duration_minutes": 0}}.get(
+        scenario, {}
+    )
     if scenario == "timeout":
         monkeypatch.setattr(InteractiveLimits, "admit", lambda *args: 0.001)
     tools = bound_interactive_tools(
-        [browser_goto_url, publish_inventory], "https://site.test", "https://site.test/", limits,
+        [browser_goto_url, publish_inventory],
+        "https://site.test",
+        "https://site.test/",
+        limits,
         before_browser=identity,
     )
     agent = Agent(model=Mock(), tools=tools, callback_handler=None)
@@ -87,9 +94,13 @@ async def test_sdk_limit_result_formats_for_next_model_call_and_allows_publicati
     assert reason in str(result_messages[0]["content"])
 
 
-@pytest.mark.parametrize("limit,expected", [
-    ({"max_items": 1}, "surface_limit"), ({"max_depth": 1}, "depth_limit"),
-])
+@pytest.mark.parametrize(
+    "limit,expected",
+    [
+        ({"max_items": 1}, "surface_limit"),
+        ({"max_depth": 1}, "depth_limit"),
+    ],
+)
 def test_navigation_limits(limit, expected):
     budget = InteractiveLimits("https://site.test", "https://site.test/", limit)
     budget.admit("browser_goto_url", {"url": "https://site.test/a"})
@@ -121,13 +132,18 @@ def test_return_to_seed_and_action_depth():
 @pytest.mark.asyncio
 async def test_stream_preserves_schema_and_blocks_dispatch_after_limit():
     calls = []
+
     async def stream(use, state, **kwargs):
         calls.append(use)
         yield {"tool_result": {"status": "success", "content": [{"text": "page"}]}}
+
     original = SimpleNamespace(tool_name="browser_goto_url", stream=stream)
     publication = SimpleNamespace(tool_name="record_task_acceptance")
     wrapped, unchanged = bound_interactive_tools(
-        [original, publication], "https://site.test", "https://site.test/", {"max_items": 1},
+        [original, publication],
+        "https://site.test",
+        "https://site.test/",
+        {"max_items": 1},
     )
     assert unchanged is publication
     use = {"toolUseId": "visit", "input": {"url": "https://site.test/"}}
@@ -143,12 +159,14 @@ async def test_browser_execution_is_cancelled_at_deadline(monkeypatch):
     import asyncio
 
     cancelled = []
+
     async def stream(use, state, **kwargs):
         try:
             await asyncio.Future()
         finally:
             cancelled.append(True)
         yield {}
+
     original = SimpleNamespace(tool_name="browser_observe_page", stream=stream)
     monkeypatch.setattr(InteractiveLimits, "admit", lambda *args: 0.001)
     wrapped = bound_interactive_tools([original], "https://site.test", "https://site.test/", {})[0]
@@ -161,16 +179,23 @@ async def test_browser_execution_is_cancelled_at_deadline(monkeypatch):
 @pytest.mark.asyncio
 async def test_runtime_invocation_is_charged_before_dispatch(monkeypatch):
     calls = []
+
     async def stream(use, state, **kwargs):
         calls.append(True)
         yield {"tool_result": {"status": "success"}}
-    monkeypatch.setattr("modules.tools.mapping_material._resolve", lambda _: SimpleNamespace(
-        values={"url": "https://site.test/profile"},
-    ))
+
+    monkeypatch.setattr(
+        "modules.tools.mapping_material._resolve",
+        lambda _: SimpleNamespace(
+            values={"url": "https://site.test/profile"},
+        ),
+    )
     original = SimpleNamespace(tool_name="invoke_authenticated_tool", stream=stream)
     wrapped = bound_interactive_tools([original], "https://site.test", "https://site.test/profile", {"max_items": 1})[0]
-    use = {"toolUseId": "remote", "input": {"material_ref": "private", "tool_name": "custom-renderer",
-                                              "bindings": {"/navigation/url": "/url"}}}
+    use = {
+        "toolUseId": "remote",
+        "input": {"material_ref": "private", "tool_name": "custom-renderer", "bindings": {"/navigation/url": "/url"}},
+    }
     first = [event async for event in wrapped.stream(use, {})]
     second = [event async for event in wrapped.stream(use, {})]
     assert first[0]["tool_result"]["status"] == "success"
@@ -187,9 +212,11 @@ async def test_runtime_mcp_browser_requires_authenticated_dispatch():
 
     calls = []
     original = MCPAgentTool(Tool(name="custom-renderer", inputSchema={"type": "object"}), SimpleNamespace())
+
     async def stream(use, state, **kwargs):
         calls.append(True)
         yield {"tool_result": {"status": "success"}}
+
     original.stream = stream
     wrapped = bound_interactive_tools([original], "https://site.test", "https://site.test/", {})[0]
     use = {"toolUseId": "remote", "input": {}}
@@ -209,19 +236,30 @@ async def test_runtime_mcp_browser_requires_authenticated_dispatch():
 @pytest.mark.parametrize("identity_ready", [True, False])
 async def test_browser_identity_is_checked_before_dispatch(identity_ready):
     calls = []
+
     async def require_identity():
         calls.append("identity")
         if not identity_ready:
             raise ValueError("interactive_browser_identity_unverified")
+
     async def stream(use, state, **kwargs):
         calls.append("dispatch")
         yield {"tool_result": {"status": "success"}}
+
     original = SimpleNamespace(tool_name="browser_goto_url", stream=stream)
-    wrapped = bound_interactive_tools([original], "https://site.test", "https://site.test/", {},
-                                      before_browser=require_identity)[0]
-    events = [event async for event in wrapped.stream({
-        "toolUseId": "visit", "input": {"url": "https://site.test/"},
-    }, {})]
+    wrapped = bound_interactive_tools(
+        [original], "https://site.test", "https://site.test/", {}, before_browser=require_identity
+    )[0]
+    events = [
+        event
+        async for event in wrapped.stream(
+            {
+                "toolUseId": "visit",
+                "input": {"url": "https://site.test/"},
+            },
+            {},
+        )
+    ]
     assert calls == (["identity", "dispatch"] if identity_ready else ["identity"])
     assert events[0]["tool_result"]["status"] == ("success" if identity_ready else "error")
 
@@ -230,23 +268,36 @@ async def test_browser_identity_is_checked_before_dispatch(identity_ready):
 @pytest.mark.parametrize("identity_ready", [True, False])
 async def test_browser_identity_is_checked_before_runtime_dispatch(monkeypatch, identity_ready):
     calls = []
+
     async def require_identity():
         calls.append("identity")
         if not identity_ready:
             raise ValueError("browser_identity_unverified")
+
     async def stream(use, state, **kwargs):
         calls.append("dispatch")
         yield {"tool_result": {"status": "success"}}
-    monkeypatch.setattr("modules.tools.mapping_material._resolve", lambda _: SimpleNamespace(
-        values={"url": "https://site.test/profile"},
-    ))
+
+    monkeypatch.setattr(
+        "modules.tools.mapping_material._resolve",
+        lambda _: SimpleNamespace(
+            values={"url": "https://site.test/profile"},
+        ),
+    )
     original = SimpleNamespace(tool_name="invoke_authenticated_tool", stream=stream)
-    wrapped = bound_interactive_tools([original], "https://site.test", "https://site.test/profile", {},
-                                       before_browser=require_identity)[0]
-    events = [event async for event in wrapped.stream({
-        "toolUseId": "remote", "input": {"material_ref": "private",
-                                         "bindings": {"/navigation/url": "/url"}},
-    }, {})]
+    wrapped = bound_interactive_tools(
+        [original], "https://site.test", "https://site.test/profile", {}, before_browser=require_identity
+    )[0]
+    events = [
+        event
+        async for event in wrapped.stream(
+            {
+                "toolUseId": "remote",
+                "input": {"material_ref": "private", "bindings": {"/navigation/url": "/url"}},
+            },
+            {},
+        )
+    ]
     assert calls == (["identity", "dispatch"] if identity_ready else ["identity"])
     assert events[0]["tool_result"]["status"] == ("success" if identity_ready else "error")
 
@@ -259,16 +310,21 @@ async def test_browser_identity_is_checked_before_remote_dispatch():
     from modules.tools.mapping_material import _invoking
 
     calls = []
+
     async def require_identity():
         calls.append("identity")
         raise ValueError("browser_identity_unverified")
+
     original = MCPAgentTool(Tool(name="custom-renderer", inputSchema={"type": "object"}), SimpleNamespace())
+
     async def stream(use, state, **kwargs):
         calls.append("dispatch")
         yield {"tool_result": {"status": "success"}}
+
     original.stream = stream
-    wrapped = bound_interactive_tools([original], "https://site.test", "https://site.test/", {},
-                                       before_browser=require_identity)[0]
+    wrapped = bound_interactive_tools(
+        [original], "https://site.test", "https://site.test/", {}, before_browser=require_identity
+    )[0]
     token = _invoking.set(True)
     try:
         events = [event async for event in wrapped.stream({"toolUseId": "remote", "input": {}}, {})]
@@ -281,9 +337,11 @@ async def test_browser_identity_is_checked_before_remote_dispatch():
 @pytest.mark.asyncio
 async def test_runtime_navigation_requires_controller_bound_url():
     calls = []
+
     async def stream(use, state, **kwargs):
         calls.append(True)
         yield {"tool_result": {"status": "success"}}
+
     original = SimpleNamespace(tool_name="invoke_authenticated_tool", stream=stream)
     wrapped = bound_interactive_tools([original], "https://site.test", "https://site.test/", {})[0]
     use = {"toolUseId": "remote", "input": {"material_ref": "private", "bindings": {"/headers": "/headers"}}}
@@ -295,9 +353,15 @@ async def test_runtime_navigation_requires_controller_bound_url():
 
 def test_adaptive_timing_credits_union_and_enforces_ceiling():
     now = [0.0]
-    budget = InteractiveLimits("https://site.test", "https://site.test/", {
-        "max_duration_minutes": 2, "max_elapsed_duration_minutes": 10,
-    }, clock=lambda: now[0])
+    budget = InteractiveLimits(
+        "https://site.test",
+        "https://site.test/",
+        {
+            "max_duration_minutes": 2,
+            "max_elapsed_duration_minutes": 10,
+        },
+        clock=lambda: now[0],
+    )
     assert budget.admit("browser_observe_page", {}) == 600
     budget.begin_wait()
     now[0] = 30
@@ -319,9 +383,14 @@ def test_adaptive_timing_hard_ceiling_and_model_hook():
     from modules.operation_plugins.web.interactive_timing import InteractiveTimingHook
 
     now = [0.0]
-    budget = InteractiveLimits("https://site.test", "https://site.test/", {
-        "max_elapsed_duration_minutes": 10,
-    }, clock=lambda: now[0])
+    budget = InteractiveLimits(
+        "https://site.test",
+        "https://site.test/",
+        {
+            "max_elapsed_duration_minutes": 10,
+        },
+        clock=lambda: now[0],
+    )
     hook = InteractiveTimingHook(budget)
     registry = Mock()
     hook.register_hooks(registry)
@@ -343,27 +412,149 @@ def test_adaptive_timing_hard_ceiling_and_model_hook():
     assert budget.credit == 600
 
 
-def test_publication_cycle_keeps_evidence_tools_and_removes_exploration():
-    from modules.operation_plugins.web.interactive_limits import publication_only_cycle
+@pytest.mark.asyncio
+async def test_browser_observation_inventory_is_binding_only_and_unwrapped():
+    """The non-browser inventory tool is neither admitted nor removed after exhaustion."""
+
+    from modules.operation_plugins.web.interactive_limits import exhausted_interactive_cycle
+
+    async def inventory_stream(use, state, **kwargs):
+        yield {"tool_result": {"status": "success", "content": [{"text": "converted"}]}}
+
+    async def browser_stream(use, state, **kwargs):
+        yield {"tool_result": {"status": "success"}}
+
+    browser = SimpleNamespace(tool_name="browser_goto_url", stream=browser_stream)
+    inventory = SimpleNamespace(tool_name="inventory_from_browser_observations", stream=inventory_stream)
+    wrapped = bound_interactive_tools(
+        [browser, inventory],
+        "https://site.test",
+        "https://site.test/",
+        {"max_duration_minutes": 0},
+    )
+    # Binding-only tools are left untouched: no admit, deadline, or timing hook.
+    assert wrapped[1] is inventory
+    assert not hasattr(wrapped[1], "_interactive_timing_hook")
+    browser_events = [
+        event
+        async for event in wrapped[0].stream(
+            {"toolUseId": "visit", "input": {"url": "https://site.test/"}},
+            {},
+        )
+    ]
+    assert browser_events[0]["tool_result"]["status"] == "error"
+    assert "interactive_discovery_duration_exhausted" in browser_events[0]["tool_result"]["content"][0]["text"]
+    # The same exhausted budget does not block the inventory tool.
+    inventory_events = [
+        event
+        async for event in wrapped[1].stream(
+            {"toolUseId": "convert", "input": {"har_artifacts": []}},
+            {},
+        )
+    ]
+    assert inventory_events[0]["tool_result"]["status"] == "success"
+    budget = wrapped[0]._interactive_timing_hook.budget
+    assert budget.exhausted
+    selected, _prompt = exhausted_interactive_cycle([wrapped[0], wrapped[1]], "task")
+    assert selected == [wrapped[1]]
+
+
+def test_exhausted_interactive_cycle_preserves_non_browser_tools():
+    from modules.operation_plugins.web.interactive_limits import exhausted_interactive_cycle
 
     budget = SimpleNamespace(exhausted=False)
-    browser = SimpleNamespace(tool_name="browser_goto_url", _interactive_timing_hook=SimpleNamespace(budget=budget))
+    hook = SimpleNamespace(budget=budget)
+    browser = SimpleNamespace(tool_name="browser_goto_url", _interactive_timing_hook=hook)
+    authenticated = SimpleNamespace(tool_name="invoke_authenticated_tool", _interactive_timing_hook=hook)
+    remote = SimpleNamespace(tool_name="custom-renderer", _interactive_timing_hook=hook)
+    # A browser-named tool without a hook is still interactive-bound.
+    bare_browser = SimpleNamespace(tool_name="browser_observe_page")
     reader = SimpleNamespace(tool_name="read_artifact")
     shell = SimpleNamespace(tool_name="shell")
-    tools = [browser, reader, shell]
-    assert publication_only_cycle(tools, "task") == (tools, "task")
+    http = SimpleNamespace(tool_name="http_request")
+    finder = SimpleNamespace(tool_name="store_finding")
+    editor = SimpleNamespace(tool_name="editor")
+    acceptance = SimpleNamespace(tool_name="record_task_acceptance")
+    tools = [browser, reader, shell, authenticated, http, bare_browser, finder, editor, remote, acceptance]
+    assert exhausted_interactive_cycle(tools, "task") == (tools, "task")
     budget.exhausted = True
-    selected, prompt = publication_only_cycle(tools, "task")
-    assert selected == [reader]
-    assert "publication-only" in prompt
+    selected, prompt = exhausted_interactive_cycle(tools, "task")
+    assert selected == [reader, shell, http, finder, editor, acceptance]
+    assert "Stop browser and" in prompt
+    assert "do not retry or switch tools to bypass the limit" in prompt
+    assert "non-browser tools available in this cycle" in prompt
+    assert "publish the inventory and" in prompt
+    assert "record unvisited or unverified surfaces" in prompt
+    assert "do not claim unexercised coverage complete" in prompt
+
+
+@pytest.mark.asyncio
+async def test_exhausted_browser_and_authenticated_tools_still_return_duration_exhausted(monkeypatch):
+    calls = []
+
+    async def browser_stream(use, state, **kwargs):
+        calls.append("browser")
+        yield {"tool_result": {"status": "success"}}
+
+    async def authenticated_stream(use, state, **kwargs):
+        calls.append("authenticated")
+        yield {"tool_result": {"status": "success"}}
+
+    monkeypatch.setattr(
+        "modules.tools.mapping_material._resolve",
+        lambda _: SimpleNamespace(
+            values={"url": "https://site.test/profile"},
+        ),
+    )
+    wrapped = bound_interactive_tools(
+        [
+            SimpleNamespace(tool_name="browser_goto_url", stream=browser_stream),
+            SimpleNamespace(tool_name="invoke_authenticated_tool", stream=authenticated_stream),
+            SimpleNamespace(tool_name="shell"),
+        ],
+        "https://site.test",
+        "https://site.test/",
+        {"max_duration_minutes": 0},
+    )
+    browser_events = [
+        event
+        async for event in wrapped[0].stream(
+            {"toolUseId": "visit", "input": {"url": "https://site.test/"}},
+            {},
+        )
+    ]
+    authenticated_events = [
+        event
+        async for event in wrapped[1].stream(
+            {
+                "toolUseId": "remote",
+                "input": {"material_ref": "private", "bindings": {"/navigation/url": "/url"}},
+            },
+            {},
+        )
+    ]
+    for events in (browser_events, authenticated_events):
+        assert events[0]["tool_result"]["status"] == "error"
+        assert "interactive_discovery_duration_exhausted" in events[0]["tool_result"]["content"][0]["text"]
+    assert calls == []
+    # The unwrapped non-browser tool is left untouched for post-ceiling cycles.
+    assert wrapped[2].tool_name == "shell"
 
 
 def test_navigation_graph_siblings_revisits_and_scope():
     budget = InteractiveLimits("https://site.test", "https://site.test/", {})
-    budget.observe_navigation({"url": budget.seed, "links": [
-        "https://site.test/market", "https://site.test/chat", "https://outside.test",
-        None, "http://[invalid",
-    ]})
+    budget.observe_navigation(
+        {
+            "url": budget.seed,
+            "links": [
+                "https://site.test/market",
+                "https://site.test/chat",
+                "https://outside.test",
+                None,
+                "http://[invalid",
+            ],
+        }
+    )
     budget.admit("browser_goto_url", {"url": "https://site.test/market"})
     budget.observe_navigation({"url": "https://site.test/market", "links": ["https://site.test/detail"]})
     budget.admit("browser_goto_url", {"url": "https://site.test/chat"})
@@ -384,12 +575,16 @@ def test_navigation_graph_siblings_revisits_and_scope():
 @pytest.mark.asyncio
 async def test_adaptive_timeout_retains_controller_limit_and_allows_publication():
     calls = []
+
     async def stream(use, state, **kwargs):
         calls.append("unexpected dispatch")
         yield {}
+
     original = SimpleNamespace(tool_name="browser_goto_url", stream=stream)
     wrapped = bound_interactive_tools(
-        [original], "https://site.test", "https://site.test/",
+        [original],
+        "https://site.test",
+        "https://site.test/",
         {"max_duration_minutes": 0, "max_elapsed_duration_minutes": 10},
         on_limit=lambda: calls.append("controller limit"),
     )[0]
@@ -401,21 +596,37 @@ async def test_adaptive_timeout_retains_controller_limit_and_allows_publication(
 
 @pytest.mark.asyncio
 async def test_structured_navigation_is_observed_before_and_after_dispatch():
-    states = iter([
-        {"url": "https://site.test/", "links": ["https://site.test/child"]},
-        {"url": "https://site.test/child", "links": []},
-    ])
+    states = iter(
+        [
+            {"url": "https://site.test/", "links": ["https://site.test/child"]},
+            {"url": "https://site.test/child", "links": []},
+        ]
+    )
+
     async def snapshot():
         return next(states)
+
     async def stream(use, state, **kwargs):
         yield {"page": "rendered"}
+
     original = SimpleNamespace(tool_name="browser_goto_url", stream=stream)
     wrapped = bound_interactive_tools(
-        [original], "https://site.test", "https://site.test/", {}, navigation_state=snapshot,
+        [original],
+        "https://site.test",
+        "https://site.test/",
+        {},
+        navigation_state=snapshot,
     )[0]
-    events = [event async for event in wrapped.stream({
-        "toolUseId": "visit", "input": {"url": "https://site.test/child"},
-    }, {})]
+    events = [
+        event
+        async for event in wrapped.stream(
+            {
+                "toolUseId": "visit",
+                "input": {"url": "https://site.test/child"},
+            },
+            {},
+        )
+    ]
     assert events == [{"page": "rendered"}]
     assert wrapped._interactive_timing_hook.budget.current_depth == 1
 
@@ -425,13 +636,23 @@ async def test_tool_local_timeout_does_not_exhaust_shared_window():
     async def stream(use, state, **kwargs):
         raise TimeoutError("browser local timeout")
         yield {}
+
     wrapped = bound_interactive_tools(
         [SimpleNamespace(tool_name="browser_goto_url", stream=stream)],
-        "https://site.test", "https://site.test/", {"max_elapsed_duration_minutes": 10},
+        "https://site.test",
+        "https://site.test/",
+        {"max_elapsed_duration_minutes": 10},
     )[0]
-    events = [event async for event in wrapped.stream({
-        "toolUseId": "visit", "input": {"url": "https://site.test/"},
-    }, {})]
+    events = [
+        event
+        async for event in wrapped.stream(
+            {
+                "toolUseId": "visit",
+                "input": {"url": "https://site.test/"},
+            },
+            {},
+        )
+    ]
     assert "browser local timeout" in events[0]["tool_result"]["content"][0]["text"]
     assert not wrapped._interactive_timing_hook.budget.exhausted
 
@@ -485,7 +706,9 @@ async def test_intermediate_event_cannot_extend_stream_deadline(monkeypatch):
     monkeypatch.setattr(InteractiveLimits, "admit", lambda *args: 0.01)
     wrapped = bound_interactive_tools(
         [SimpleNamespace(tool_name="browser_observe_page", stream=stream)],
-        "https://site.test", "https://site.test/", {},
+        "https://site.test",
+        "https://site.test/",
+        {},
     )[0]
     iterator = wrapped.stream({"toolUseId": "visit", "input": {}}, {})
     assert await anext(iterator) == {"progress": True}
@@ -515,7 +738,9 @@ async def test_external_cancellation_closes_stream_without_exhausting_budget():
 
     wrapped = bound_interactive_tools(
         [SimpleNamespace(tool_name="browser_observe_page", stream=stream)],
-        "https://site.test", "https://site.test/", {},
+        "https://site.test",
+        "https://site.test/",
+        {},
     )[0]
 
     async def consume():
@@ -535,10 +760,12 @@ async def test_external_cancellation_closes_stream_without_exhausting_budget():
 async def test_terminal_yield_waits_for_close_final_navigation_and_end_wait():
     closed = []
     navigations = []
-    states = iter([
-        {"url": "https://site.test/", "links": []},
-        {"url": "https://site.test/child", "links": []},
-    ])
+    states = iter(
+        [
+            {"url": "https://site.test/", "links": []},
+            {"url": "https://site.test/child", "links": []},
+        ]
+    )
 
     async def snapshot():
         navigations.append(len(navigations))
@@ -553,7 +780,10 @@ async def test_terminal_yield_waits_for_close_final_navigation_and_end_wait():
 
     wrapped = bound_interactive_tools(
         [SimpleNamespace(tool_name="browser_goto_url", stream=stream)],
-        "https://site.test", "https://site.test/", {}, navigation_state=snapshot,
+        "https://site.test",
+        "https://site.test/",
+        {},
+        navigation_state=snapshot,
     )[0]
     iterator = wrapped.stream({"toolUseId": "visit", "input": {"url": "https://site.test/child"}}, {})
     assert await anext(iterator) == {"progress": True}
@@ -586,7 +816,10 @@ async def test_timeout_closes_and_observes_final_navigation_before_error_yield(m
     monkeypatch.setattr(InteractiveLimits, "admit", lambda *args: 0.001)
     wrapped = bound_interactive_tools(
         [SimpleNamespace(tool_name="browser_observe_page", stream=stream)],
-        "https://site.test", "https://site.test/", {}, navigation_state=snapshot,
+        "https://site.test",
+        "https://site.test/",
+        {},
+        navigation_state=snapshot,
     )[0]
     iterator = wrapped.stream({"toolUseId": "observe", "input": {}}, {})
     event = await anext(iterator)
@@ -620,7 +853,10 @@ async def test_external_cancellation_closes_and_observes_final_navigation_before
 
     wrapped = bound_interactive_tools(
         [SimpleNamespace(tool_name="browser_observe_page", stream=stream)],
-        "https://site.test", "https://site.test/", {}, navigation_state=snapshot,
+        "https://site.test",
+        "https://site.test/",
+        {},
+        navigation_state=snapshot,
     )[0]
 
     async def consume():
@@ -639,10 +875,12 @@ async def test_external_cancellation_closes_and_observes_final_navigation_before
 @pytest.mark.asyncio
 async def test_final_navigation_error_replaces_terminal_result_after_cleanup():
     closed = []
-    states = iter([
-        {"url": "https://site.test/", "links": []},
-        {"url": "https://outside.test/", "links": []},
-    ])
+    states = iter(
+        [
+            {"url": "https://site.test/", "links": []},
+            {"url": "https://outside.test/", "links": []},
+        ]
+    )
 
     async def snapshot():
         return next(states)
@@ -655,10 +893,14 @@ async def test_final_navigation_error_replaces_terminal_result_after_cleanup():
 
     wrapped = bound_interactive_tools(
         [SimpleNamespace(tool_name="browser_goto_url", stream=stream)],
-        "https://site.test", "https://site.test/", {}, navigation_state=snapshot,
+        "https://site.test",
+        "https://site.test/",
+        {},
+        navigation_state=snapshot,
     )[0]
-    events = [event async for event in wrapped.stream(
-        {"toolUseId": "visit", "input": {"url": "https://site.test/"}}, {})]
+    events = [
+        event async for event in wrapped.stream({"toolUseId": "visit", "input": {"url": "https://site.test/"}}, {})
+    ]
     assert events[0]["tool_result"]["status"] == "error"
     assert "outside_target" in events[0]["tool_result"]["content"][0]["text"]
     assert closed
@@ -670,10 +912,12 @@ async def test_final_navigation_error_does_not_mask_deadline_timeout(monkeypatch
     import asyncio
 
     closed = []
-    states = iter([
-        {"url": "https://site.test/", "links": []},
-        {"url": "https://outside.test/", "links": []},
-    ])
+    states = iter(
+        [
+            {"url": "https://site.test/", "links": []},
+            {"url": "https://outside.test/", "links": []},
+        ]
+    )
 
     async def snapshot():
         return next(states)
@@ -688,7 +932,10 @@ async def test_final_navigation_error_does_not_mask_deadline_timeout(monkeypatch
     monkeypatch.setattr(InteractiveLimits, "admit", lambda *args: 0.001)
     wrapped = bound_interactive_tools(
         [SimpleNamespace(tool_name="browser_observe_page", stream=stream)],
-        "https://site.test", "https://site.test/", {}, navigation_state=snapshot,
+        "https://site.test",
+        "https://site.test/",
+        {},
+        navigation_state=snapshot,
     )[0]
     events = [event async for event in wrapped.stream({"toolUseId": "observe", "input": {}}, {})]
     assert events[0]["tool_result"]["status"] == "error"
@@ -785,7 +1032,9 @@ async def test_stream_close_error_replaces_terminal_result_after_end_wait():
 
     wrapped = bound_interactive_tools(
         [SimpleNamespace(tool_name="browser_observe_page", stream=stream)],
-        "https://site.test", "https://site.test/", {},
+        "https://site.test",
+        "https://site.test/",
+        {},
     )[0]
     events = [event async for event in wrapped.stream({"toolUseId": "visit", "input": {}}, {})]
     assert events[0]["tool_result"]["status"] == "error"

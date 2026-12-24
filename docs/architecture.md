@@ -1880,6 +1880,13 @@ opaque identity; external/browser tools and authorization comparison requests ar
 artifacts without acquisition metadata have unknown discovery context. Saved HTML and API contracts
 can also be converted with `recon_output_to_inventory_manifest` using `html` and `openapi` formats.
 
+`inventory_from_browser_observations` converts retained browser HAR and rendered-HTML artifacts
+into one validated inventory manifest without performing browser execution. It binds every source
+to the active task's frozen interactive-discovery URL, credentials, and identity generation;
+HAR usages with a real response status are observed, HTML usages are inferred, and sensitive
+field values are masked. Conversion is accepted only through per-source `inventory_conversion`
+lineage from artifacts exposed by prior `browser_goto_url` outcomes.
+
 Authenticated tools accept opaque credential IDs bound to their task. HTTP tools inject controller-owned
 cookies, headers and authentication query parameters; source parsers need only artifacts. Runtime
 discovery can use `prepare_mapping_authentication` to obtain private task-scoped JSON, header and

@@ -2,9 +2,163 @@
 
 import hashlib
 import json
+import re
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 DYNAMIC = "__CLIENT_DYNAMIC__"
+MASKED_SENSITIVE = "[masked]"
+_SENSITIVE_NAME_WORDS = frozenset({
+    "password", "passwd", "pwd", "passphrase", "secret", "token", "credential", "credentials",
+    "auth", "authorization", "apikey", "accesskey", "privatekey", "session", "cookie", "csrf",
+    "xsrf", "signature", "bearer", "clientsecret", "api", "otp", "pin", "mfa", "ssn",
+    "cvv", "cvc", "iban", "creditcard", "socialsecurity",
+})
+_SENSITIVE_NAME_PAIRS = frozenset({
+    frozenset({"api", "key"}), frozenset({"access", "key"}), frozenset({"private", "key"}),
+    frozenset({"client", "secret"}), frozenset({"auth", "token"}), frozenset({"session", "id"}),
+    frozenset({"credit", "card"}), frozenset({"social", "security"}), frozenset({"mfa", "code"}),
+    frozenset({"security", "code"}), frozenset({"payment", "card"}),
+})
+# Concatenated names (``sessionid``, ``user_pin`` already split, ``creditcard``)
+# are recognized only when a sensitive stem is joined to a known prefix or
+# suffix, or a trailing digit/plural marker. Bare substring matches would
+# mask benign names such as ``position`` or ``spins``.
+_SENSITIVE_STEMS = frozenset({
+    "password", "passwd", "pwd", "passphrase", "secret", "token", "credential", "credentials",
+    "auth", "authorization", "session", "cookie", "csrf", "xsrf", "signature", "bearer", "otp", "pin",
+    "mfa", "ssn", "cvv", "cvc", "iban", "credit", "card", "security", "socialsecurity",
+    "apikey", "accesskey", "privatekey", "clientsecret",
+})
+_COMPOUND_PREFIXES = frozenset({
+    "user", "access", "client", "private", "api", "session", "auth", "x", "csrf", "xsrf",
+    "mfa", "one", "time", "credit", "social", "payment", "card", "driver", "passport",
+    "secret", "security", "customer", "account", "employee", "personal", "government",
+    "national",
+})
+_COMPOUND_SUFFIXES = frozenset({
+    "id", "ids", "key", "token", "secret", "code", "number", "num", "no", "name", "hash",
+    "value", "data", "field", "holder", "credentials", "credential", "auth", "session",
+    "cookie", "pin", "otp", "mfa", "ssn", "card", "security", "password", "passwd", "pwd",
+    "passphrase", "signature", "bearer", "csrf", "xsrf", "apikey", "accesskey",
+    "privatekey", "clientsecret", "iban", "cvv", "cvc", "socialsecurity", "s",
+})
+
+
+def _name_words(name: str) -> set[str]:
+    """Split a parameter name on separators and camel-case boundaries."""
+
+    spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", str(name or ""))
+    return {word for word in re.split(r"[^a-z0-9]+", spaced.lower()) if word}
+
+
+def _is_compound_sensitive_word(word: str) -> bool:
+    """Return whether a single word joins a sensitive stem to a known affix."""
+
+    if len(word) < 2:
+        return False
+    for stem in _SENSITIVE_STEMS:
+        if stem == word:
+            continue
+        if word.startswith(stem):
+            remainder = word[len(stem):]
+        elif word.endswith(stem):
+            remainder = word[: -len(stem)]
+            if remainder not in _COMPOUND_PREFIXES:
+                continue
+            return True
+        else:
+            continue
+        if remainder.isdigit() or remainder in _COMPOUND_SUFFIXES:
+            return True
+    return False
+
+
+def is_sensitive_parameter_name(name: str) -> bool:
+    """Return whether a header/query/body/form name conventionally carries a secret."""
+
+    if not isinstance(name, str) or not name.strip():
+        return False
+    words = _name_words(name)
+    if words & (_SENSITIVE_NAME_WORDS - {"api"}):
+        return True
+    if any(pair <= words for pair in _SENSITIVE_NAME_PAIRS):
+        return True
+    return any(_is_compound_sensitive_word(word) for word in words)
+
+
+def masked_sensitive_value() -> dict:
+    """Return the symbolic value retained for a sensitive field in place of its secret."""
+
+    return symbolic("masked_sensitive")
+
+
+def mask_sensitive_parameters(parameters: list) -> None:
+    """Mask literal values of sensitive parameters in place; symbolic values are kept."""
+
+    for entry in parameters or []:
+        if isinstance(entry, dict) and is_sensitive_parameter_name(str(entry.get("name") or "")):
+            value = entry.get("value")
+            if isinstance(value, dict) and value.get("state") == "literal":
+                entry["value"] = masked_sensitive_value()
+
+
+def _mask_sensitive_json(value):
+    if isinstance(value, dict):
+        return {
+            key: MASKED_SENSITIVE if is_sensitive_parameter_name(str(key)) else _mask_sensitive_json(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_mask_sensitive_json(item) for item in value]
+    return value
+
+
+def mask_sensitive_json(value):
+    """Return a deep copy of structured data with sensitive values masked."""
+
+    return _mask_sensitive_json(value)
+
+
+def mask_sensitive_body_text(text: str, media_type: str = "") -> str:
+    """Mask secret values in JSON or form-encoded opaque bodies without retaining them.
+
+    Non-structured bodies are returned unchanged: their shape carries no field
+    names to distinguish secrets from ordinary payload text.
+    """
+
+    if not isinstance(text, str) or not text.strip():
+        return text
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, (dict, list)):
+        masked = _mask_sensitive_json(parsed)
+        return text if masked == parsed else json.dumps(masked, sort_keys=True)
+    if "application/x-www-form-urlencoded" in str(media_type or "").lower() or "=" in text:
+        pairs = parse_qsl(text, keep_blank_values=True)
+        if pairs and all(name for name, _value in pairs):
+            masked_pairs = [
+                (name, MASKED_SENSITIVE if is_sensitive_parameter_name(name) else value)
+                for name, value in pairs
+            ]
+            return text if masked_pairs == pairs else urlencode(masked_pairs)
+    return text
+
+
+def mask_sensitive_post_params(params: list) -> list:
+    """Return postData params with sensitive literal values replaced by a marker."""
+
+    masked = []
+    for entry in params or []:
+        if not isinstance(entry, dict):
+            masked.append(entry)
+            continue
+        copied = dict(entry)
+        if is_sensitive_parameter_name(str(copied.get("name") or "")) and "value" in copied:
+            copied["value"] = MASKED_SENSITIVE
+        masked.append(copied)
+    return masked
 
 
 def symbolic(expression: str) -> dict:
