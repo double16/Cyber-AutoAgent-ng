@@ -29645,6 +29645,60 @@ def test_gap_reconciliation_checks_controller_receipts_first():
     ) == (None, set())
 
 
+def _stale_gap_task():
+    gap = dict(requirement_id="execute", item_id="item", identity="old-credential",
+               reason="identity_unavailable", explanation="Assigned context unavailable",
+               evidence_ref="artifact:context")
+    return SimpleNamespace(
+        auth_context={"credential_ids": ["new-credential"]}, task_uid="task", recovery_context={
+            "phase_task_contract": {"task_role": "mapping"}, "execution_gaps": [gap],
+        }, acceptance=SimpleNamespace(criteria=[SimpleNamespace(execution_requirements=[
+            SimpleNamespace(id="execute", item_ids=["item"]),
+        ])]),
+    ), gap
+
+
+def test_run_task_in_trace_stale_persisted_gap_is_task_partial_failure():
+    task, gap = _stale_gap_task()
+    marked = []
+    workflow = SimpleNamespace(
+        state=SimpleNamespace(mark_task=lambda task, status, reason: marked.append((status, reason))),
+        _emit_task_started=lambda task: None, _emit_task_done=lambda task: None,
+    )
+    MultiAgentWorkflowController._run_task_in_trace(workflow, None, None, task)
+    assert marked[0][0] == "partial_failure"
+    assert "old-credential" in marked[0][1] and "new-credential" in marked[0][1]
+    assert task.recovery_context["execution_gaps"] == [gap]
+
+
+def test_incomplete_execution_gate_decision_stale_persisted_gap_is_partial_failure():
+    task, gap = _stale_gap_task()
+    workflow = SimpleNamespace(state=SimpleNamespace(list_tasks=lambda: [task]))
+    decision = MultiAgentWorkflowController._incomplete_execution_gate_decision(workflow, task)
+    assert decision.status == "partial_failure"
+    assert decision.repair_kind == "none"
+    assert "old-credential" in decision.reason and "new-credential" in decision.reason
+    assert task.recovery_context["execution_gaps"] == [gap]
+
+
+def test_reconcile_pending_controller_acceptance_stale_persisted_gap_is_partial_failure():
+    task, gap = _stale_gap_task()
+    calls = []
+    workflow = SimpleNamespace(
+        state=SimpleNamespace(list_tasks=lambda: [task]),
+        _resolve_controller_execution_evidence=lambda *args: calls.append("resolved"),
+    )
+    decision, ignored = MultiAgentWorkflowController._reconcile_pending_controller_acceptance(
+        workflow, None, task, None, [], [],
+    )
+    assert calls == ["resolved"]
+    assert decision.status == "partial_failure"
+    assert decision.repair_kind == "none"
+    assert "old-credential" in decision.reason and "new-credential" in decision.reason
+    assert ignored == set()
+    assert task.recovery_context["execution_gaps"] == [gap]
+
+
 @pytest.mark.parametrize("criteria", [
     "Capture anonymous and per-role mapping observations; retain explicit coverage gaps.",
     "Compare accounts and roles; retain negative controls and tenant-boundary evidence.",
@@ -31032,6 +31086,7 @@ def test_controller_retains_interactive_limit_without_rewriting_contract(tmp_pat
     assert updated.acceptance == frozen
     assert len(list((tmp_path / "artifacts").glob("interactive-limit-*.json"))) == 1
     gaps = updated.recovery_context["execution_gaps"]
+    assert updated.recovery_context["frozen_execution_gap_identities"] == ["anonymous"]
     if receipted:
         assert gaps == []
     else:
@@ -31039,6 +31094,41 @@ def test_controller_retains_interactive_limit_without_rewriting_contract(tmp_pat
         assert gaps[0]["reason"] == "limit_exhausted"
     controller._retain_interactive_limit(updated)
     assert state.list_tasks()[0].recovery_context == updated.recovery_context
+
+
+def test_retained_interactive_limit_still_withholds_after_auth_narrowing(tmp_path, monkeypatch):
+    from modules.tools.execution_gaps import withheld_execution_reason
+    from modules.tools.memory import ExecutionRequirement
+
+    task = Task(
+        "interactive-limit-narrowing", "Explore client", "Explore client", phase=1, status="active",
+        auth_context={"credential_ids": ["user"]},
+        acceptance=_acceptance(),
+        recovery_context={"phase_task_contract": {"task_role": "mapping"}},
+    )
+    criterion = replace(task.acceptance.criteria[0], execution_requirements=(
+        ExecutionRequirement("navigate", "Navigate assigned subject", "https://target.test/ui"),
+    ))
+    task = replace(task, acceptance=replace(task.acceptance, criteria=(criterion,), manifest_hash=""))
+    state = FakeState(_plan(), tasks=[task])
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(), budget=BudgetConfig(max_duration_minutes=60), state_store=state,
+    )
+    monkeypatch.setattr(workflow_mod, "_operation_output_root", lambda: str(tmp_path))
+    controller._retain_interactive_limit(task)
+    updated = state.list_tasks()[0]
+    assert updated.recovery_context["frozen_execution_gap_identities"] == ["user"]
+    assert updated.recovery_context["execution_gaps"][0]["identity"] == "user"
+    assert updated.recovery_context["execution_gaps"][0]["reason"] == "limit_exhausted"
+    # Assignment narrows after the controller recorded the gap; the frozen
+    # snapshot must keep the retained gap valid for withholding.
+    state.store_task(replace(updated, auth_context={"credential_ids": ["other"]}))
+    narrowed = state.list_tasks()[0]
+    reason = withheld_execution_reason(narrowed)
+    assert "limit_exhausted" in reason
+    assert "(user)" in reason
+    assert "could not be re-validated" not in reason
+    assert "'other'" not in reason
 
 
 def test_executor_cycle_delegates_adapter_policy():

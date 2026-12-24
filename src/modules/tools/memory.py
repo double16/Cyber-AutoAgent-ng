@@ -11165,7 +11165,12 @@ def build_record_task_acceptance_tool(
                     dict.fromkeys([*receipts.get(requirement_id, []), *references])
                 )
         if execution_gaps:
-            from modules.tools.execution_gaps import validate_execution_gaps
+            from modules.tools.execution_gaps import (
+                FROZEN_EXECUTION_GAP_IDENTITIES_KEY,
+                execution_gap_identity_snapshot,
+                frozen_execution_gap_identities,
+                validate_execution_gaps,
+            )
 
             gaps = validate_execution_gaps(current_task, execution_gaps)
             if disposition != "observation":
@@ -11182,12 +11187,18 @@ def build_record_task_acceptance_tool(
                 if item.task_uid == current_task.task_uid
             )
             context = dict(current_task.recovery_context)
-            previous_gaps = validate_execution_gaps(current_task, context.get("execution_gaps", []))
+            # Previous gaps keep the snapshot frozen when they were recorded;
+            # legacy gaps without one fall back to the current assignment.
+            previous_gaps = validate_execution_gaps(
+                current_task, context.get("execution_gaps", []),
+                allowed_identities=frozen_execution_gap_identities(current_task),
+            )
             merged = {
                 (gap["requirement_id"], gap["item_id"], gap["identity"]): gap
                 for gap in [*previous_gaps, *gaps]
             }
             context["execution_gaps"] = list(merged.values())
+            context[FROZEN_EXECUTION_GAP_IDENTITIES_KEY] = execution_gap_identity_snapshot(current_task)
             context.pop("pending_controller_acceptance", None)
             _get_database_store().store_task(
                 _operation_id(), replace(

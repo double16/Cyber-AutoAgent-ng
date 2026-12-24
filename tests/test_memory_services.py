@@ -7660,6 +7660,81 @@ def test_mapping_execution_gap_runtime_submission(fake_memory_client):
     assert store.get_acceptance_results("op1", task.task_uid) == []
 
 
+def test_mapping_execution_gap_freezes_identities_across_auth_narrowing(fake_memory_client):
+    _client, store = fake_memory_client
+    artifact = _write_inventory_manifest()
+    task = mod.Task(
+        task_uid="mapping-gap-frozen", title="Map assigned request", objective="Map",
+        acceptance=mod.AcceptanceContract(
+            mode="coverage",
+            basis=mod.AcceptanceBasis(kind="snapshot", description="frozen", source_refs=["target:target-1"], item_ids=["item"]),
+            criteria=[mod.AcceptanceCriterion(
+                id="criterion", description="Map",
+                evidence_requirements=[mod.EvidenceRequirement(kind="artifact", min_count=1)], execution_requirements=[mod.ExecutionRequirement(
+                    id="execute", description="Execute", subject_ref="target:target-1", item_ids=["item"],
+                )],
+            )],
+        ), phase=3, status="active", auth_context={"credential_ids": ["user"]},
+        recovery_context={"phase_task_contract": {"task_role": "mapping"}},
+    )
+    store.store_task("op1", task)
+    tool = mod.build_record_task_acceptance_tool(task.task_uid)
+    gap = dict(requirement_id="execute", item_id="item", identity="user", reason="identity_unavailable",
+               explanation="Cannot bound execution", evidence_ref=f"artifact:{artifact}")
+    arguments = dict(status="inaccessible", disposition="observation", summary="Withheld",
+                     evidence_refs=[f"artifact:{artifact}"], execution_gaps=[gap])
+    assert json.loads(tool(**arguments))["status"] == "partial_failure"
+    current = next(item for item in store.get_tasks("op1") if item.task_uid == task.task_uid)
+    assert current.recovery_context["frozen_execution_gap_identities"] == ["user"]
+    # Assignment narrows before a second submission under the new credential.
+    store.store_task("op1", replace(current, auth_context={"credential_ids": ["other"]}))
+    with pytest.raises(ValueError, match="identity is not assigned"):
+        tool(**{**arguments, "execution_gaps": [{**gap, "identity": "user"}]})
+    second = {**gap, "identity": "other", "explanation": "Second credential also unavailable"}
+    result = json.loads(tool(**{**arguments, "execution_gaps": [second]}))
+    assert result["status"] == "partial_failure"
+    current = next(item for item in store.get_tasks("op1") if item.task_uid == task.task_uid)
+    assert {stored["identity"] for stored in current.recovery_context["execution_gaps"]} == {"other", "user"}
+    assert current.recovery_context["frozen_execution_gap_identities"] == ["other", "user"]
+
+
+def test_mapping_execution_gap_legacy_without_frozen_snapshot_rejects_stale_gap_on_resubmission(fake_memory_client):
+    _client, store = fake_memory_client
+    artifact = _write_inventory_manifest()
+    gap = dict(requirement_id="execute", item_id="item", identity="user", reason="identity_unavailable",
+               explanation="Cannot bound execution", evidence_ref=f"artifact:{artifact}")
+    task = mod.Task(
+        task_uid="mapping-gap-legacy", title="Map assigned request", objective="Map",
+        acceptance=mod.AcceptanceContract(
+            mode="coverage",
+            basis=mod.AcceptanceBasis(kind="snapshot", description="frozen", source_refs=["target:target-1"], item_ids=["item"]),
+            criteria=[mod.AcceptanceCriterion(
+                id="criterion", description="Map",
+                evidence_requirements=[mod.EvidenceRequirement(kind="artifact", min_count=1)], execution_requirements=[mod.ExecutionRequirement(
+                    id="execute", description="Execute", subject_ref="target:target-1", item_ids=["item"],
+                )],
+            )],
+        ), phase=3, status="active", auth_context={"credential_ids": ["user"]},
+        recovery_context={"phase_task_contract": {"task_role": "mapping"}, "execution_gaps": [gap]},
+    )
+    store.store_task("op1", task)
+    # Legacy persisted gap: recorded before freezing, so no snapshot is stored.
+    assert "frozen_execution_gap_identities" not in store.get_tasks("op1")[0].recovery_context
+    # Assignment narrows before a second submission under the new credential.
+    store.store_task("op1", replace(store.get_tasks("op1")[0], auth_context={"credential_ids": ["other"]}))
+    tool = mod.build_record_task_acceptance_tool(task.task_uid)
+    second = {**gap, "identity": "other", "explanation": "Second credential also unavailable"}
+    arguments = dict(status="inaccessible", disposition="observation", summary="Withheld",
+                     evidence_refs=[f"artifact:{artifact}"], execution_gaps=[second])
+    # Without a frozen snapshot, previous gaps fall back to the current
+    # assignment, so the stale "user" gap is rejected on resubmission.
+    with pytest.raises(ValueError, match="identity is not assigned"):
+        tool(**arguments)
+    current = next(item for item in store.get_tasks("op1") if item.task_uid == task.task_uid)
+    assert current.recovery_context["execution_gaps"] == [gap]
+    assert "frozen_execution_gap_identities" not in current.recovery_context
+
+
 def test_mapping_execution_gap_schema_enforces_reason_enum_and_required_fields(fake_memory_client):
     _client, store = fake_memory_client
     artifact = _write_inventory_manifest()

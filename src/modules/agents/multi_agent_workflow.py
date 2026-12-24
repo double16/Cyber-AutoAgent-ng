@@ -6064,7 +6064,11 @@ class MultiAgentWorkflowController:
         """Persist controller-observed limit evidence without changing the frozen assignment."""
         from pathlib import Path
 
-        from modules.tools.execution_gaps import assigned_identities
+        from modules.tools.execution_gaps import (
+            FROZEN_EXECUTION_GAP_IDENTITIES_KEY,
+            assigned_identities,
+            execution_gap_identity_snapshot,
+        )
 
         current = next(item for item in self.state.list_tasks() if item.task_uid == task.task_uid)
         context = dict(current.recovery_context)
@@ -6080,12 +6084,13 @@ class MultiAgentWorkflowController:
         }))
         gaps = list(context.get("execution_gaps", []))
         receipts = context.get("execution_evidence_receipts", {})
+        identities = sorted(assigned_identities(current))
         for criterion in current.acceptance.criteria:
             for requirement in criterion.execution_requirements:
                 if receipts.get(requirement.id):
                     continue
                 for item in requirement.item_ids or (requirement.subject_ref,):
-                    for identity in sorted(assigned_identities(current)):
+                    for identity in identities:
                         gap = {
                             "requirement_id": requirement.id, "item_id": item, "identity": identity,
                             "reason": "limit_exhausted",
@@ -6094,7 +6099,11 @@ class MultiAgentWorkflowController:
                         }
                         if gap not in gaps:
                             gaps.append(gap)
-        context.update(execution_gaps=gaps, interactive_limit_evidence=reference)
+        context.update(
+            execution_gaps=gaps,
+            interactive_limit_evidence=reference,
+            **{FROZEN_EXECUTION_GAP_IDENTITIES_KEY: execution_gap_identity_snapshot(current)},
+        )
         self.state.store_task(replace(
             current, recovery_context=context, evidence=list(dict.fromkeys([*current.evidence, reference])),
         ))
