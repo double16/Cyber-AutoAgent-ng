@@ -335,14 +335,17 @@ def test_reset_continuation_phases_archives_selected_phase_tasks(tmp_path):
 @pytest.mark.parametrize(
     ("argv", "message"),
     [
-        (["--reset-failed"], "--reset-failed requires --continue"),
+        (["--reset-failed", "--report"], "--reset-failed cannot be used with --report"),
         (["--continue", "--report", "--reset-failed"], "--reset-failed cannot be used with --report"),
-        (["--reset-phases", "2"], "--reset-phases requires --continue"),
+        (["--reset-failed", "--evaluate"], "--reset-failed cannot be used with --evaluate"),
+        (["--reset-phases", "2", "--report"], "--reset-phases cannot be used with --report"),
         (["--continue", "--report", "--reset-phases", "2"], "--reset-phases cannot be used with --report"),
+        (["--reset-phases", "2", "--evaluate"], "--reset-phases cannot be used with --evaluate"),
+        (["--reset-failed", "--reset-phases", "2"], "--reset-phases cannot be used with --reset-failed"),
         (["--continue", "--reset-failed", "--reset-phases", "2"], "--reset-phases cannot be used with --reset-failed"),
     ],
 )
-def test_main_rejects_invalid_reset_failed_combinations(monkeypatch, capsys, argv, message):
+def test_main_rejects_invalid_reset_combinations(monkeypatch, capsys, argv, message):
     monkeypatch.setattr(
         cyberautoagent.sys,
         "argv",
@@ -352,6 +355,94 @@ def test_main_rejects_invalid_reset_failed_combinations(monkeypatch, capsys, arg
     with pytest.raises(SystemExit, match="2"):
         cyberautoagent.main()
     assert message in capsys.readouterr().err
+
+
+class _StopAfterReset(Exception):
+    """Sentinel raised once main() has dispatched the reset and reached telemetry setup."""
+
+
+def _run_main_until_telemetry(monkeypatch, tmp_path, argv, reset_failed_mock, reset_phases_mock):
+    server_config = SimpleNamespace(
+        output=SimpleNamespace(base_dir=str(tmp_path)),
+        llm=SimpleNamespace(model_id="test-model", temperature=0.0, max_tokens=100, top_p=None),
+        embedding=SimpleNamespace(model_id="test-embedding"),
+    )
+    fake_manager = SimpleNamespace(
+        get_server_config=Mock(return_value=server_config),
+        get_mcp_config=Mock(return_value=SimpleNamespace(enabled=False, connections=[])),
+        get_default_region=Mock(return_value="us-east-1"),
+        get_provider=Mock(return_value="bedrock"),
+    )
+    monkeypatch.setattr(cyberautoagent, "get_config_manager", lambda: fake_manager)
+    monkeypatch.setattr(cyberautoagent, "setup_logging", Mock(return_value=Mock()))
+    monkeypatch.setattr(cyberautoagent, "ensure_workspace_marker_files", Mock())
+    monkeypatch.setattr(cyberautoagent, "restore_continuation_state", Mock(return_value=("test", None)))
+    monkeypatch.setattr(cyberautoagent, "create_application_store", Mock(return_value=Mock()))
+    monkeypatch.setattr(
+        cyberautoagent, "get_application_database_path", lambda _cfg: str(tmp_path / "app.db")
+    )
+    monkeypatch.setattr(
+        cyberautoagent,
+        "update_latest_output_pointer",
+        Mock(return_value=SimpleNamespace(success=False, pointer_path="", message="")),
+    )
+    monkeypatch.setattr(cyberautoagent, "setup_telemetry", Mock(side_effect=_StopAfterReset))
+    # main() writes CYBER_AGENT_OUTPUT_DIR directly; set it via monkeypatch so the
+    # seeded latest-operation directory does not leak into later tests.
+    monkeypatch.setenv("CYBER_AGENT_OUTPUT_DIR", str(tmp_path))
+    monkeypatch.setattr(cyberautoagent, "reset_continuation_failed_work", reset_failed_mock)
+    monkeypatch.setattr(cyberautoagent, "reset_continuation_phases", reset_phases_mock)
+    monkeypatch.setattr(
+        cyberautoagent.sys,
+        "argv",
+        [
+            "cyberautoagent",
+            "--target",
+            "example.com",
+            "--objective",
+            "test",
+            "--region",
+            "us-east-1",
+            "--output-dir",
+            str(tmp_path),
+            *argv,
+        ],
+    )
+    with pytest.raises(_StopAfterReset):
+        cyberautoagent.main()
+
+
+@pytest.mark.parametrize(
+    ("argv", "reset_kind", "expected_operation_id", "expected_selector"),
+    [
+        (["--reset-failed"], "reset_failed", "OP_20260904_120000", None),
+        (["--reset-phases", "2"], "reset_phases", "OP_20260904_120000", "2"),
+        (["--continue", "OP_EXPLICIT", "--reset-failed"], "reset_failed", "OP_EXPLICIT", None),
+        (["--continue", "OP_EXPLICIT", "--reset-phases", "3,5-"], "reset_phases", "OP_EXPLICIT", "3,5-"),
+    ],
+)
+def test_main_reset_flags_imply_continue(
+    monkeypatch, tmp_path, argv, reset_kind, expected_operation_id, expected_selector
+):
+    # Seed a previous operation so implied --continue resolves to the latest one.
+    latest = tmp_path / cyberautoagent.sanitize_target_name("example.com") / "OP_20260904_120000"
+    latest.mkdir(parents=True)
+    reset_failed_mock = Mock(return_value=(1, 1))
+    reset_phases_mock = Mock(return_value=(1, (2,)))
+
+    _run_main_until_telemetry(monkeypatch, tmp_path, argv, reset_failed_mock, reset_phases_mock)
+
+    if reset_kind == "reset_failed":
+        reset_failed_mock.assert_called_once()
+        assert reset_failed_mock.call_args.kwargs["operation_id"] == expected_operation_id
+        assert reset_failed_mock.call_args.kwargs["logical_target"] == "example.com"
+        assert reset_failed_mock.call_args.kwargs["output_dir"] == str(tmp_path)
+        reset_phases_mock.assert_not_called()
+    else:
+        reset_phases_mock.assert_called_once()
+        assert reset_phases_mock.call_args.kwargs["operation_id"] == expected_operation_id
+        assert reset_phases_mock.call_args.kwargs["phase_selector"] == expected_selector
+        reset_failed_mock.assert_not_called()
 
 
 def test_restore_continuation_state_handles_missing_plan_and_empty_targets(monkeypatch, tmp_path):

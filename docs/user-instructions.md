@@ -44,8 +44,8 @@ options include:
 | `--memory-mode` | `operation` (current operation only) or `shared` (same target across operations) |
 | `--provider` / `--model` / `--region` | Model configuration |
 | `--continue` / `--report` / `--evaluate` | Continue, regenerate a report, or re-run evaluation for the latest operation, optionally by ID |
-| `--reset-failed` | With `--continue`, retry all partial-failure and blocked tasks and phases |
-| `--reset-phases` | With `--continue`, archive selected phase tasks and create fresh work; accepts `3,5-` style selectors |
+| `--reset-failed` | Implies `--continue`; retry all partial-failure and blocked tasks and phases |
+| `--reset-phases` | Implies `--continue`; archive selected phase tasks and create fresh work; accepts `3,5-` style selectors |
 | `--deployment-mode` | `local-cli`, `single-container`, or `full-stack` |
 | `--mcp-enabled` / `--mcp-conns` | Enable and configure MCP servers |
 | `--headless` / `--recording` / `--debug, -d` | Output and diagnostic modes |
@@ -82,8 +82,8 @@ default is `web`; its provider choices are `bedrock`, `ollama`, `litellm`, and `
 | `--memory-path` / `--memory-mode` / `--keep-memory` | Memory configuration |
 | `--output-dir` | Output directory override |
 | `--continue` / `--report` / `--evaluate` | Continue, regenerate a report, or re-run evaluation for an operation |
-| `--reset-failed` | With `--continue`, reset partial-failure and blocked work before retrying the operation |
-| `--reset-phases SELECTOR` | With `--continue`, archive selected phase work and create fresh work |
+| `--reset-failed` | Implies `--continue`; reset partial-failure and blocked work before retrying the operation |
+| `--reset-phases SELECTOR` | Implies `--continue`; archive selected phase work and create fresh work |
 | `--eval-rubric` | Enable evaluation with the selected rubric |
 | `--mcp-enabled` / `--mcp-conns` | Enable and configure MCP servers |
 | `--bug-bounty-header NAME=VALUE` | Add an authorized request header; repeatable |

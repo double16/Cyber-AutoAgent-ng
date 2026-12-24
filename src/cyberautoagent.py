@@ -1888,12 +1888,12 @@ def main():
     parser.add_argument(
         "--reset-failed",
         action="store_true",
-        help="With --continue, reset partial-failure and blocked tasks and phases before resuming",
+        help="Implies --continue; reset partial-failure and blocked tasks and phases before resuming",
     )
     parser.add_argument(
         "--reset-phases",
         type=str,
-        help="With --continue, archive selected phase tasks and create fresh work (for example: 3,5- or 2-4)",
+        help="Implies --continue; archive selected phase tasks and create fresh work (for example: 3,5- or 2-4)",
     )
     parser.add_argument(
         "--report",
@@ -1943,16 +1943,14 @@ def main():
     )
 
     args = parser.parse_args()
+    if (args.reset_failed or args.reset_phases) and not args.cont:
+        args.cont = True
     if args.credential_rotation_request and not args.operation_id:
         parser.error("--credential-rotation-request requires --operation-id")
-    if args.reset_failed and not bool(args.cont):
-        parser.error("--reset-failed requires --continue")
     if args.reset_failed and bool(args.report):
         parser.error("--reset-failed cannot be used with --report")
     if args.reset_failed and bool(args.evaluate):
         parser.error("--reset-failed cannot be used with --evaluate")
-    if args.reset_phases and not bool(args.cont):
-        parser.error("--reset-phases requires --continue")
     if args.reset_phases and bool(args.report):
         parser.error("--reset-phases cannot be used with --report")
     if args.reset_phases and bool(args.evaluate):

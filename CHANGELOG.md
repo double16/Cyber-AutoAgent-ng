@@ -30,6 +30,7 @@
 
 ### Fixes
 
+- Imply `--continue` when `--reset-failed` or `--reset-phases` is passed, so reset-only invocations resume the latest operation for the target.
 - Degrade report generation when report inputs are unavailable: degrade individual plan, task, finding-record, credential-usage, and evidence reads, retry acceptance results through a read-only/immutable fallback (immutable reads marked checkpointed-only), and explicitly mark unavailable enrichment or evidence instead of reporting no evidence collected.
 - Fail closed immediately when the acceptance store is unavailable during task creation instead of retrying proposal generation.
 - Make runtime SQLite recovery fail safely without an external `sqlite3` executable: tolerate vanishing sidecars, bound duplicate recovery attempts, and preserve the original error when recovery fails.
