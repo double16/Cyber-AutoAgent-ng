@@ -164,8 +164,8 @@ def interactive_mapping_tasks(source: Task, extraction: dict, reference: str, ex
             objective=(
                 f"Explore {url} using the assigned {role} identity in an authenticated browser. "
                 "Follow read-only in-scope navigation and inspect lazy assets and captured requests. "
-                "Use depth 2 and at most 500 surfaces. Allow 120 seconds plus measured tool/model "
-                "latency, with a hard 10-minute elapsed ceiling. "
+                "Use depth 2 and at most 500 surfaces. Allow 300 seconds plus measured tool/model "
+                "latency, with a hard 30-minute elapsed ceiling. "
                 "Do not submit forms, execute write operations or perform authorization comparisons. "
                 "Publish discovered request usages and provenance in an inventory manifest. "
                 "Distinguish discovered routes from executed requests. Missing browser authentication "
@@ -183,8 +183,8 @@ def interactive_mapping_tasks(source: Task, extraction: dict, reference: str, ex
                     source_refs=tuple(f"target:{target_id}" for target_id in source.target_ids),
                     procedure=DiscoveryProcedure(
                         methods=("browser", "analyze"),
-                        limits={"max_depth": 2, "max_items": 500, "max_duration_minutes": 2,
-                                "max_elapsed_duration_minutes": 10},
+                        limits={"max_depth": 2, "max_items": 500, "max_duration_minutes": 5,
+                                "max_elapsed_duration_minutes": 30},
                         stop_condition="first_limit_reached", gap_policy="record_unassessed",
                         output_kind="inventory_manifest",
                     ),

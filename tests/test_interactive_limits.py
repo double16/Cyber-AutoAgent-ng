@@ -78,7 +78,7 @@ async def test_sdk_limit_result_formats_for_next_model_call_and_allows_publicati
         assert "publish the inventory and acceptance record" in message
         assert "incomplete coverage" in message
         assert "Do not claim full coverage" in message
-        assert f"({limits.get('max_duration_minutes', 2):g} minutes)" in message
+        assert f"({limits.get('max_duration_minutes', 5):g} minutes)" in message
     else:
         assert "exploration window" not in message
     assert results[1]["status"] == "success"
@@ -114,7 +114,10 @@ def test_duration_and_origin_are_enforced():
     budget.admit("browser_observe_page", {})
     with pytest.raises(ValueError, match="outside_target"):
         budget.admit("browser_goto_url", {"url": "https://other.test/"})
-    now[0] = 120
+    # New default base allowance is 300 seconds (5 minutes).
+    now[0] = 299
+    budget.admit("browser_observe_page", {})
+    now[0] = 300
     with pytest.raises(ValueError, match="duration_exhausted"):
         budget.admit("browser_observe_page", {})
 
@@ -357,12 +360,12 @@ def test_adaptive_timing_credits_union_and_enforces_ceiling():
         "https://site.test",
         "https://site.test/",
         {
-            "max_duration_minutes": 2,
-            "max_elapsed_duration_minutes": 10,
+            "max_duration_minutes": 5,
+            "max_elapsed_duration_minutes": 30,
         },
         clock=lambda: now[0],
     )
-    assert budget.admit("browser_observe_page", {}) == 600
+    assert budget.admit("browser_observe_page", {}) == 1800
     budget.begin_wait()
     now[0] = 30
     budget.begin_wait()
@@ -372,8 +375,9 @@ def test_adaptive_timing_credits_union_and_enforces_ceiling():
     budget.end_wait()
     assert budget.credit == 100
     now[0] = 200
-    assert budget.admit("browser_observe_page", {}) == 400
-    now[0] = 220
+    assert budget.admit("browser_observe_page", {}) == 1600
+    # Uncredited time reaches the new 300s base allowance at elapsed 400s.
+    now[0] = 400
     with pytest.raises(ValueError, match="duration_exhausted"):
         budget.admit("browser_observe_page", {})
     assert budget.exhausted
@@ -1076,3 +1080,140 @@ async def test_remote_external_cancellation_propagates_with_cleanup():
     assert closed
     assert wrapped._interactive_timing_hook.budget.waiters == 0
     assert not wrapped._interactive_timing_hook.budget.exhausted
+
+
+def test_new_default_limits_are_five_minutes_base_with_hard_following_base():
+    budget = InteractiveLimits("https://site.test", "https://site.test/", {})
+    assert budget.duration == 300
+    assert budget.hard_duration == 300
+    assert not budget.adaptive
+    base_only = InteractiveLimits("https://site.test", "https://site.test/", {"max_duration_minutes": 5})
+    assert base_only.duration == 300
+    assert base_only.hard_duration == 300
+    assert not base_only.adaptive
+    raised = InteractiveLimits(
+        "https://site.test", "https://site.test/",
+        {"max_depth": 2, "max_items": 500, "max_duration_minutes": 5, "max_elapsed_duration_minutes": 30},
+    )
+    assert raised.duration == 300
+    assert raised.hard_duration == 1800
+    assert raised.adaptive
+    assert raised.hard_duration >= raised.duration
+
+
+def test_exhaustion_under_new_values_with_credit_still_hard_ceiling():
+    now = [0.0]
+    budget = InteractiveLimits(
+        "https://site.test", "https://site.test/",
+        {"max_duration_minutes": 5, "max_elapsed_duration_minutes": 30},
+        clock=lambda: now[0],
+    )
+    budget.admit("browser_observe_page", {})
+    budget.begin_wait()
+    now[0] = 1700
+    budget.end_wait()
+    assert budget.credit == 1700
+    # Latency credit covers the wait, so only the hard ceiling binds at 1799s.
+    assert budget.admit("browser_observe_page", {}) == 100
+    now[0] = 1799
+    assert budget.admit("browser_observe_page", {}) == 1
+    now[0] = 1800
+    with pytest.raises(ValueError, match="duration_exhausted"):
+        budget.admit("browser_observe_page", {})
+    assert budget.exhausted
+
+
+@pytest.mark.parametrize(
+    "limits,valid",
+    [
+        ({"max_duration_minutes": 5, "max_elapsed_duration_minutes": 30}, True),
+        ({"max_duration_minutes": 5, "max_elapsed_duration_minutes": 5}, True),
+        ({"max_duration_minutes": 5, "max_elapsed_duration_minutes": 4}, False),
+        ({"max_elapsed_duration_minutes": 30}, True),
+        ({"max_elapsed_duration_minutes": 5}, True),
+        ({"max_elapsed_duration_minutes": 4}, False),
+    ],
+)
+def test_discovery_procedure_hard_ceiling_must_cover_base(limits, valid):
+    from modules.tools.memory import DiscoveryProcedure
+
+    values = dict(
+        methods=("browser",), limits=limits,
+        stop_condition="first_limit_reached", gap_policy="record_unassessed",
+        output_kind="inventory_manifest",
+    )
+    if valid:
+        assert DiscoveryProcedure(**values).limits == limits
+    else:
+        with pytest.raises(ValueError, match="at least the base"):
+            DiscoveryProcedure(**values)
+
+
+def test_per_tool_deadline_is_capped_at_base_allowance():
+    adaptive = InteractiveLimits(
+        "https://site.test", "https://site.test/",
+        {"max_duration_minutes": 5, "max_elapsed_duration_minutes": 30},
+    )
+    assert adaptive.per_tool_deadline(1800) == 300
+    assert adaptive.per_tool_deadline(301) == 300
+    assert adaptive.per_tool_deadline(120) == 120
+    assert adaptive.per_tool_deadline(0) == 0
+    assert adaptive.per_tool_deadline(-5) == 0
+    fixed = InteractiveLimits("https://site.test", "https://site.test/", {"max_duration_minutes": 5})
+    assert fixed.per_tool_deadline(300) == 300
+    assert fixed.per_tool_deadline(301) == 300
+
+
+@pytest.mark.asyncio
+async def test_per_tool_deadline_cap_times_out_without_exhausting_window(monkeypatch):
+    import asyncio
+
+    cancelled = []
+    on_limit = []
+
+    async def stream(use, state, **kwargs):
+        try:
+            await asyncio.Future()
+        finally:
+            cancelled.append(True)
+        yield {}
+
+    wrapped = bound_interactive_tools(
+        [SimpleNamespace(tool_name="browser_observe_page", stream=stream)],
+        "https://site.test", "https://site.test/",
+        {"max_duration_minutes": 5, "max_elapsed_duration_minutes": 30},
+        on_limit=lambda: on_limit.append(True),
+    )[0]
+    budget = wrapped._interactive_timing_hook.budget
+    assert budget.duration == 300 and budget.hard_duration == 1800
+    # Shrink the base allowance so the cap fires promptly; admission is mocked
+    # to return the uncapped hard-elapsed allowance (1800s) for this call.
+    budget.duration = 0.01
+    monkeypatch.setattr(InteractiveLimits, "admit", lambda *args: 1800.0)
+    events = [event async for event in wrapped.stream({"toolUseId": "observe", "input": {}}, {})]
+    assert cancelled == [True]
+    assert events[0]["tool_result"]["status"] == "error"
+    text = events[0]["tool_result"]["content"][0]["text"]
+    assert "per-tool" in text and "base allowance" in text
+    assert "duration_exhausted" not in text
+    assert not budget.exhausted
+    assert on_limit == []
+    assert budget.waiters == 0
+
+
+@pytest.mark.asyncio
+async def test_per_tool_deadline_cap_does_not_block_prompt_tool(monkeypatch):
+    async def stream(use, state, **kwargs):
+        yield {"tool_result": {"status": "success", "content": [{"text": "page"}]}}
+
+    wrapped = bound_interactive_tools(
+        [SimpleNamespace(tool_name="browser_observe_page", stream=stream)],
+        "https://site.test", "https://site.test/",
+        {"max_duration_minutes": 5, "max_elapsed_duration_minutes": 30},
+    )[0]
+    budget = wrapped._interactive_timing_hook.budget
+    budget.duration = 0.01
+    monkeypatch.setattr(InteractiveLimits, "admit", lambda *args: 1800.0)
+    events = [event async for event in wrapped.stream({"toolUseId": "observe", "input": {}}, {})]
+    assert events[0]["tool_result"]["status"] == "success"
+    assert not budget.exhausted

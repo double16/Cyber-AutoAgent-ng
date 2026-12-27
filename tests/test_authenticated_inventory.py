@@ -759,8 +759,15 @@ def test_interactive_discovery_is_separate_and_idempotent(module):
     assert task.auth_context == crawl.auth_context
     assert task.acceptance.criteria[0].execution_requirements[0].subject_ref == "https://target.test/account"
     assert task.acceptance.basis.procedure.limits == {
-        "max_depth": 2, "max_items": 500, "max_duration_minutes": 2, "max_elapsed_duration_minutes": 10,
+        "max_depth": 2, "max_items": 500, "max_duration_minutes": 5, "max_elapsed_duration_minutes": 30,
     }
+    limits = task.acceptance.basis.procedure.limits
+    assert limits["max_elapsed_duration_minutes"] >= limits["max_duration_minutes"]
+    assert task.acceptance.basis.procedure.stop_condition == "first_limit_reached"
+    assert task.acceptance.basis.procedure.gap_policy == "record_unassessed"
+    assert "300 seconds plus measured tool/model latency" in task.objective
+    assert "hard 30-minute elapsed ceiling" in task.objective
+    assert "depth 2" in task.objective and "at most 500 surfaces" in task.objective
     assert interactive_mapping_tasks(crawl, extraction, "artifact:artifacts/extraction.json", tasks) == []
     assert interactive_mapping_tasks(task, extraction, "artifact:artifacts/extraction.json", tasks) == []
     assert not interactive_mapping_tasks(

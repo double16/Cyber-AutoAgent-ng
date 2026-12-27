@@ -24,7 +24,7 @@ class InteractiveLimits:
         self.seed = seed
         self.max_items = limits.get("max_items", 500)
         self.max_depth = limits.get("max_depth", 2)
-        self.duration = limits.get("max_duration_minutes", 2) * 60
+        self.duration = limits.get("max_duration_minutes", 5) * 60
         self.clock = clock
         self.hard_duration = limits.get("max_elapsed_duration_minutes", self.duration / 60) * 60
         self.adaptive = "max_elapsed_duration_minutes" in limits
@@ -100,6 +100,22 @@ class InteractiveLimits:
             raise ValueError("interactive_discovery_duration_exhausted")
         return self.hard_duration - elapsed if self.adaptive else remaining
 
+    def per_tool_deadline(self, allowance: float) -> float:
+        """Return the maximum seconds one admitted stream may run.
+
+        The cap is the base allowance (``duration``). In adaptive mode the
+        dispatch allowance returned by :meth:`remaining` may be the whole
+        remaining hard elapsed ceiling, so an uncapped stream could let one
+        hung call consume the entire hard budget. Capping each stream at
+        the base allowance bounds any single call while still allowing many
+        calls across the task: the wait is latency-credited, and later calls
+        are admitted subject to the base allowance (uncredited time) and the
+        hard ceiling. Non-adaptive allowances are already bounded by
+        ``duration``, so the cap is a no-op there. Returns ``allowance``
+        unchanged when it is smaller, and never returns a negative value.
+        """
+        return max(0.0, min(allowance, self.duration))
+
     def admit(self, name: str, arguments: dict) -> float:
         """Charge before dispatch; failed attempts cannot bypass exploration limits."""
         now = self.clock()
@@ -142,6 +158,7 @@ def bound_interactive_tools(
         def stream_for(tool, tool_name, is_remote):
             async def stream(tool_use, invocation_state, **kwargs):
                 timed_out = False
+                deadline_capped = False
                 try:
                     if budget.exhausted:
                         budget.remaining()
@@ -170,7 +187,9 @@ def bound_interactive_tools(
                     iterator = None
                     try:
                         iterator = tool.stream(tool_use, invocation_state, **kwargs)
-                        expires = asyncio.get_running_loop().time() + remaining
+                        deadline = budget.per_tool_deadline(remaining)
+                        deadline_capped = deadline < remaining
+                        expires = asyncio.get_running_loop().time() + deadline
                         while True:
                             if asyncio.get_running_loop().time() >= expires:
                                 timed_out = True
@@ -209,7 +228,23 @@ def bound_interactive_tools(
                 except (ValueError, TimeoutError) as error:
                     timed_out = timed_out and isinstance(error, TimeoutError)
                     message = redact_text(error) or "interactive_tool_timeout"
-                    if timed_out or message == "interactive_discovery_duration_exhausted":
+                    if timed_out and deadline_capped:
+                        # The per-tool cap fired while dispatch allowance
+                        # remained: cancel this call only. The wait is
+                        # latency-credited in the finally block, the shared
+                        # window is not exhausted, and no limit gap is
+                        # recorded for a call that may still be retried
+                        # through a later admission.
+                        message = (
+                            "interactive_tool_timeout: This interactive call exceeded the per-tool "
+                            f"deadline ({budget.duration:g}s, the base exploration allowance) and was "
+                            "cancelled; it does not establish successful exploration. The shared "
+                            "exploration window has not ended: continue with interactive calls while "
+                            "the base allowance and hard elapsed ceiling allow, or publish existing "
+                            "evidence and record incomplete coverage for unvisited surfaces. Do not "
+                            "claim full coverage from this timeout."
+                        )
+                    elif timed_out or message == "interactive_discovery_duration_exhausted":
                         budget.exhausted = True
                         trace.get_current_span().set_attribute("interactive.exhausted", True)
                         if on_limit is not None:
