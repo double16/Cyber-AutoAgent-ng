@@ -1962,16 +1962,6 @@ class MultiAgentWorkflowController:
                 retained.append(item)
         if rejected:
             manifest["items"] = retained
-            gaps = manifest.get("unassessed_gaps")
-            if not isinstance(gaps, list):
-                gaps = []
-            warning = (
-                f"Controller filtered {len(rejected)} invalid or out-of-scope inventory item(s); "
-                "manifest remains usable with retained items."
-            )
-            if warning not in gaps:
-                gaps.append(warning)
-            manifest["unassessed_gaps"] = gaps
             self._emit_inventory_scope_filter(reference, len(retained) + len(rejected), retained, rejected)
         if rejected:
             return _load_inventory_manifest(reference, document=manifest)

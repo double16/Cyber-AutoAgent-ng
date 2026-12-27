@@ -18447,7 +18447,7 @@ def test_controller_inventory_filter_retains_unusual_in_scope_routes_and_removes
                         "value": "unusual_path",
                     },
                 ],
-                "unassessed_gaps": [],
+                "unassessed_gaps": [{"item_id": "kept", "target_id": "target-1", "reason": "Existing gap"}],
             }
         ),
         encoding="utf-8",
@@ -18482,7 +18482,8 @@ def test_controller_inventory_filter_retains_unusual_in_scope_routes_and_removes
     assert manifest_path.read_bytes() == source_bytes
 
     assert [item["id"] for item in manifest["items"]] == ["in-scope", "unlinked-parameter"]
-    assert "invalid or out-of-scope" in manifest["unassessed_gaps"][-1]
+    assert manifest["unassessed_gaps"] == [{"item_id": "kept", "target_id": "target-1", "reason": "Existing gap"}]
+    assert all(isinstance(gap, dict) for gap in manifest["unassessed_gaps"])
     assert events[-1]["type"] == "inventory_manifest_scope_filter"
     assert events[-1]["rejection_reasons"] == {
         "host_mismatch": 1,

@@ -33,6 +33,7 @@
 
 ### Fixes
 
+- Stop publication-repair prompt construction from terminating the operation when an inventory manifest contains a non-object `unassessed_gaps` entry, and stop the controller from writing such entries when filtering out-of-scope inventory.
 - Carry the rejection reason into acceptance correction turns and list the task's assigned identities for execution gaps, so corrected submissions use the current assignment instead of guessing from stale evidence.
 - Validate browser-derived inventory manifests against their canonical manifest digest as well as the raw file hash, so journaled conversion results are not rejected as missing output.
 - Terminate inventory-resolution publication repair with an explicit preserved gap instead of exhausting the submission allowance when unresolved and mismatched request inputs oscillate without new inspection evidence.

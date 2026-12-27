@@ -271,6 +271,36 @@ def test_repair_excerpt_selects_assigned_subject_at_end_of_large_manifest():
     assert "unrelated-" not in excerpt
 
 
+def test_publication_repair_excerpt_skips_non_dict_manifest_rows():
+    from modules.operation_plugins.web.review_facts import publication_repair_context
+
+    document = {"items": ["stale-note", {"id": "assigned", "value": "required correction"}],
+                "unassessed_gaps": [{"item_id": "assigned", "reason": "missing input"},
+                                    ("Controller filtered 1 invalid or out-of-scope inventory item(s); "
+                                     "manifest remains usable with retained items.")]}
+    excerpt = publication_repair_context([
+        {"artifact_ref": "artifact:rejected", "sha256": "digest", "subjects": [{"item_id": "assigned"}]},
+    ], lambda _: (document, "digest"))
+    assert "required correction" in excerpt
+    assert "missing input" in excerpt
+    assert "Controller filtered" not in excerpt
+    assert "stale-note" not in excerpt
+
+
+def test_publication_repair_excerpt_skips_non_dict_review_rows():
+    from modules.operation_plugins.web.review_facts import publication_repair_context
+
+    document = {"items": [{"id": "assigned", "value": "required correction"}],
+                "unassessed_gaps": [{"item_id": "assigned", "reason": "missing input"}]}
+    excerpt = publication_repair_context([
+        {"artifact_ref": "artifact:rejected", "sha256": "digest",
+         "subjects": ["stale-note", {"item_id": "assigned"}],
+         "errors": ["stale-note", {"item_id": "assigned", "reason": "unresolved"}]},
+    ], lambda _: (document, "digest"))
+    assert "required correction" in excerpt
+    assert "missing input" in excerpt
+
+
 @pytest.mark.parametrize("scenario", ["valid", "failed", "mutated", "unchanged", "unrelated", "incomplete"])
 def test_repair_uses_journal_digest_when_validation_summary_is_truncated(scenario):
     from modules.handlers.tool_recovery import ToolOutcomeJournal

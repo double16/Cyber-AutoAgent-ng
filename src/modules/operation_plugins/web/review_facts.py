@@ -208,12 +208,21 @@ def publication_repair_context(reviews: list, load_manifest, max_chars: int = 80
             lines.append(f"Publication changed since rejection: {reference}; read its current content.")
             continue
         lines.append(f"Publication: {reference} sha256={digest}")
-        subjects = {row["item_id"] for row in review.get("subjects", [])}
-        subjects.update(row["item_id"] for row in review.get("errors", []) if "item_id" in row)
+        subjects = {row["item_id"] for row in review.get("subjects", [])
+                    if isinstance(row, dict) and "item_id" in row}
+        subjects.update(row["item_id"] for row in review.get("errors", [])
+                        if isinstance(row, dict) and "item_id" in row)
         for field in ("items", "unassessed_gaps"):
-            rows = [row for row in manifest.get(field, [])
-                    if row.get("id", row.get("item_id")) in subjects
-                    or subjects.intersection(row.get("attributes", {}).get("source_subject_ids", []))]
+            rows = []
+            for row in manifest.get(field, []) or []:
+                if not isinstance(row, dict):
+                    continue
+                attributes = row.get("attributes") if isinstance(row.get("attributes"), dict) else {}
+                source_subject_ids = attributes.get("source_subject_ids")
+                if not isinstance(source_subject_ids, list):
+                    source_subject_ids = []
+                if row.get("id", row.get("item_id")) in subjects or subjects.intersection(source_subject_ids):
+                    rows.append(row)
             lines.append(f"{field}[{len(rows)}]{{entry}}:")
             lines.extend("  " + sanitize_toon_value(json.dumps(row, sort_keys=True)) for row in rows)
     rendered = "\n".join(lines)
