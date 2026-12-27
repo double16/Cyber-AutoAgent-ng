@@ -9,6 +9,7 @@ import pytest
 from modules.operation_plugins.web.publication_repair import PublicationRepair
 from modules.operation_plugins.web.review_facts import validate_repair_publication
 from modules.tools import memory
+from modules.tools.http_request_usages import literal, request_usage, symbolic
 from tests.test_memory_services import fake_memory_client as fake_memory_client
 from tests.test_publication_repair import publication_case as publication_case
 
@@ -223,6 +224,176 @@ def test_manifest_writer_rejects_mixed_reference_metadata(publication_case, refe
     manifest["items"][0]["attributes"][reference_field] = ["artifact:contract.json", {"evidence": "invalid"}]
     with pytest.raises(ValueError, match="list of artifact-reference strings"):
         write_inventory_manifest("artifacts/rejected-metadata.json", manifest)
+
+
+def _diagnostic_codes(payload):
+    codes, stack = set(), [payload.get("diagnostics")]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            if isinstance(node.get("code"), str):
+                codes.add(node["code"])
+            stack.extend(node.values())
+        elif isinstance(node, list):
+            stack.extend(node)
+    return codes
+
+
+def _trap_service(publication_case, *, cookie=False):
+    service, manifest, recorder = repair_service(publication_case)
+    assignment = service.task.recovery_context["inventory_assignment"][0]
+    if cookie:
+        assignment["source_request_usage"] = request_usage(
+            "POST", "https://target.test/graphql",
+            headers=[{"name": "Cookie", "location": "header", "value": symbolic("controller_authentication")}],
+        )
+    else:
+        assignment["source_request_usage"] = request_usage(
+            "GET", "https://target.test/item",
+            parameters=[{"name": "keyword", "location": "query", "value": symbolic("keyword")}],
+        )
+    assignment["resolution_purpose"] = "request_inputs"
+    return service, manifest, recorder
+
+
+def _trap_item(manifest, usage):
+    item = deepcopy(manifest["items"][0])
+    item["attributes"]["request_usage"] = usage
+    item["attributes"]["input_binding_evidence"] = ["artifact:contract.json"]
+    item["attributes"]["interaction"]["operation_provenance"] = "inferred"
+    return item
+
+
+def test_symbolic_then_steered_gap_terminates_without_tool_limit(publication_case):
+    service, manifest, recorder = _trap_service(publication_case)
+    symbolic_item = _trap_item(manifest, request_usage(
+        "GET", "https://target.test/item",
+        parameters=[{"name": "keyword", "location": "query", "value": symbolic("keyword")}]))
+    with pytest.raises(ValueError) as failure:
+        service.submit([symbolic_item], [], "Symbolic keyword retained")
+    payload = json.loads(str(failure.value))
+    assert payload["stage"] == "coverage"
+    assert "unresolved_request_inputs" in _diagnostic_codes(payload)
+    reasons = json.dumps(payload["diagnostics"]).lower()
+    assert "literal" in reasons and "frozen" in reasons
+    steer = payload["gap_steer"]
+    assert steer["subjects"] == [{"item_id": "subject", "target_id": "target-1"}]
+    assert "unresolved_request_inputs" in steer["codes"]
+    assert steer["required_action"] == "submit_unassessed_gap"
+    gap = {"item_id": "subject", "target_id": "target-1",
+           "reason": "No evidence-backed literal keyword preserves the frozen symbolic contract"}
+    result = json.loads(service.submit([], [gap], "Unresolved keyword; preserved as gap"))
+    assert result["complete"] and service.attempts == 2
+    loaded, _ = service.load_manifest(result["artifact_ref"])
+    assert loaded["unassessed_gaps"] == [gap]
+    recorder.assert_called_once()
+
+
+def test_symbolic_cookie_then_omitted_cookie_uses_gap_rescue(publication_case):
+    service, manifest, recorder = _trap_service(publication_case, cookie=True)
+    symbolic_item = _trap_item(manifest, request_usage(
+        "POST", "https://target.test/graphql",
+        headers=[{"name": "Cookie", "location": "header", "value": symbolic("controller_authentication")}]))
+    with pytest.raises(ValueError):
+        service.submit([symbolic_item], [], "Symbolic controller authentication")
+    omitted_item = _trap_item(manifest, request_usage("POST", "https://target.test/graphql"))
+    with pytest.raises(ValueError) as failure:
+        service.submit([omitted_item], [], "Cookie omitted")
+    payload = json.loads(str(failure.value))
+    assert "request_contract_mismatch" in _diagnostic_codes(payload)
+    assert service.gap_rescue_eligible
+    assert payload["remaining_submissions"] == 1
+    gap = {"item_id": "subject", "target_id": "target-1",
+           "reason": "No evidence-backed cookie value preserves the frozen symbolic contract"}
+    result = json.loads(service.submit([], [gap], "Unresolved cookie; preserved as gap"))
+    assert result["complete"] and service.attempts == 3
+    recorder.assert_called_once()
+
+
+def test_second_resolved_attempt_after_new_inspection_still_succeeds(publication_case):
+    service, manifest, _recorder = _trap_service(publication_case)
+    symbolic_item = _trap_item(manifest, request_usage(
+        "GET", "https://target.test/item",
+        parameters=[{"name": "keyword", "location": "query", "value": symbolic("keyword")}]))
+    with pytest.raises(ValueError):
+        service.submit([symbolic_item], [], "Symbolic keyword retained")
+    service.note_inspection()
+    resolved_item = _trap_item(manifest, request_usage(
+        "GET", "https://target.test/item",
+        parameters=[{"name": "keyword", "location": "query", "value": literal("owned-value")}]))
+    assert json.loads(service.submit([resolved_item], [], "Evidence-backed literal"))["complete"]
+    assert service.attempts == 2 and not service.gap_rescue_eligible
+
+
+def test_gap_rescue_rejects_resolved_attempt_without_new_inspection(publication_case):
+    service, manifest, _recorder = _trap_service(publication_case)
+    symbolic_item = _trap_item(manifest, request_usage(
+        "GET", "https://target.test/item",
+        parameters=[{"name": "keyword", "location": "query", "value": symbolic("keyword")}]))
+    with pytest.raises(ValueError):
+        service.submit([symbolic_item], [], "Symbolic keyword retained")
+    empty_item = _trap_item(manifest, request_usage(
+        "GET", "https://target.test/item",
+        parameters=[{"name": "keyword", "location": "query", "value": literal("")}]))
+    with pytest.raises(ValueError) as failure:
+        service.submit([empty_item], [], "Empty literal")
+    assert "request_contract_mismatch" in _diagnostic_codes(json.loads(str(failure.value)))
+    with pytest.raises(ValueError) as rescue_failure:
+        service.submit([symbolic_item], [], "Symbolic again without inspection")
+    rescue_payload = json.loads(str(rescue_failure.value))
+    assert rescue_payload["stage"] == "coverage"
+    assert "gap_required_without_new_inspection" in _diagnostic_codes(rescue_payload)
+    assert service.attempts == 3
+
+
+def test_non_trap_failures_do_not_unlock_gap_rescue(publication_case):
+    service, manifest, _recorder = repair_service(publication_case)
+    broken = deepcopy(manifest)
+    broken["items"][0]["attributes"].pop("request_usage")
+    for _ in range(2):
+        with pytest.raises(ValueError):
+            service.submit(broken["items"], [], "Missing request usage")
+    assert not service.gap_rescue_eligible
+    with pytest.raises(ValueError, match="submission limit"):
+        service.submit(manifest["items"], [], "Too late")
+
+
+def test_wrap_inspection_counts_successful_calls_only(publication_case):
+    from strands import tool
+
+    service, _manifest, _recorder = repair_service(publication_case)
+
+    @tool
+    def read_artifact(path: str) -> str:
+        """Read a retained operation artifact."""
+        if path == "missing":
+            raise ValueError("absent")
+        return f"content:{path}"
+
+    wrapped = service.wrap_inspection(read_artifact)
+    assert wrapped.__name__ == "read_artifact"
+    assert wrapped(path="original.json") == "content:original.json"
+    assert service.inspection_calls == 1
+    with pytest.raises(ValueError, match="absent"):
+        wrapped(path="missing")
+    assert service.inspection_calls == 1
+    assert service.wrap_inspection(service.build_tool()).__name__ == "submit_publication_repair"
+
+
+@pytest.mark.asyncio
+async def test_wrap_inspection_counts_async_calls(publication_case):
+    from strands import tool
+
+    service, _manifest, _recorder = repair_service(publication_case)
+
+    @tool
+    async def read_artifact(path: str) -> str:
+        """Read a retained operation artifact."""
+        return f"async:{path}"
+
+    wrapped = service.wrap_inspection(read_artifact)
+    assert await wrapped(path="original.json") == "async:original.json"
+    assert service.inspection_calls == 1
 
 
 def test_subject_identity_does_not_crash_on_malformed_historical_metadata():

@@ -191,12 +191,17 @@ becomes `superseded`; its original acceptance and evidence remain unchanged. A f
 not create another publication-repair descendant. Rejected publications without recorded acceptance
 can be corrected within the original task.
 
-Publication repair permits one SDK invocation with up to 12 model turns and 12 tool calls. Its tools
-support retained-artifact inspection, editing, validation, and acceptance; observation storage is supplied
-only when required by the frozen contract. Reads and plans to edit do not establish completion. The
+Publication repair permits one SDK invocation with up to 20 model turns, at most ten inspection calls,
+and two `submit_publication_repair` submissions. Its tools support only retained-artifact inspection
+(`read_artifact`, `search_artifact`, `get_inventory_item`) and the task-bound submission tool; Python
+chooses paths, validates, and records observation acceptance. Reads do not establish completion. The
 controller requires a changed publication whose digest matches a successful current-repair validation,
-followed by task-bound acceptance. Reaching a turn or tool limit leaves the task incomplete; successful
-completion on the final allowed call takes precedence. Ordinary text synthesis retains its own limits.
+followed by task-bound acceptance. If two submissions fail with `unresolved_request_inputs` or
+`request_contract_mismatch` and no inspection evidence was gathered between them, one bounded
+gap-rescue cycle allows a single further submission, which must preserve the affected subjects as
+explicit gaps unless new inspection evidence supports a concrete binding. Reaching a turn or tool
+limit leaves the task incomplete; successful completion on the final allowed call takes precedence.
+Ordinary text synthesis retains its own limits.
 
 Mapping review accepts source-declared contracts, schema-supported symbolic inputs, explicitly declared
 responses, and justified subject gaps where the frozen criterion permits them. These establish mapping
@@ -2203,8 +2208,10 @@ Each role may perform four reads and four searches, with two of each per artifac
 result limits. Both tools share the task artifact allowlist. Corrections and finalization use retained
 evidence without inspection tools; historical worker capabilities do not grant current tool access.
 
-Publication repair allows 12 tool calls, including at most eight inspection calls. Each attempt
-receives a unique output path; completion still requires changed validation and acceptance.
+Publication repair allows two submissions and at most ten inspection calls within twenty model turns.
+Each attempt receives a unique output path; completion still requires changed validation and acceptance.
+A bounded gap-rescue cycle may allow one further submission only after two
+`unresolved_request_inputs`/`request_contract_mismatch` failures with no inspection evidence between them.
 
 Technique matching and automatic delivery emit task-correlated stage and exception-category diagnostics
 without exporting exception messages. Unchanged failed inputs are suppressed within the hook instance;

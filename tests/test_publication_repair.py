@@ -20,7 +20,7 @@ from modules.config.types import BudgetConfig
 from modules.handlers.terminal_tool import TerminalToolHook
 from modules.handlers.tool_recovery import ToolOutcomeJournal, ToolOutcomeRecordingHook
 from modules.tools import artifact, memory
-from modules.tools.http_request_usages import attach_usage, request_usage
+from modules.tools.http_request_usages import attach_usage, literal, request_usage, symbolic
 from modules.tools.recon_inventory_manifest import recon_output_to_inventory_manifest
 from tests.test_memory_services import fake_memory_client as fake_memory_client
 from tests.test_multi_agent_workflow import _plan, _runtime
@@ -328,6 +328,88 @@ def test_rejected_unrecorded_publication_repairs_within_original_task(publicatio
     assert policies[1].max_tool_calls == 2
     assert original.read_bytes() == original_bytes
     assert "publication_repair_" in store.get_acceptance_results("op1", task.task_uid)[0].evidence_refs[0]
+
+
+def test_trap_oscillation_terminates_through_gap_rescue_cycle(publication_case, monkeypatch):
+    controller, task, store, plan, manifest, _original = publication_case
+    assignment = task.recovery_context["inventory_assignment"][0]
+    assignment.update(resolution_purpose="request_inputs", source_request_usage=request_usage(
+        "GET", "https://target.test/item",
+        parameters=[{"name": "keyword", "location": "query", "value": symbolic("keyword")}]))
+    store.store_task("op1", task)
+
+    def trap_item(value):
+        item = json.loads(json.dumps(manifest["items"][0]))
+        item["attributes"]["request_usage"] = request_usage(
+            "GET", "https://target.test/item",
+            parameters=[{"name": "keyword", "location": "query", "value": value}])
+        item["attributes"]["input_binding_evidence"] = ["artifact:contract.json"]
+        item["attributes"]["interaction"]["operation_provenance"] = "inferred"
+        return item
+
+    policies = []
+
+    @contextmanager
+    def session(role, tools, system):
+        journal = ToolOutcomeJournal()
+        supplied = {workflow.get_tool_name(item): item for item in tools}
+
+        def invoke(name, arguments):
+            try:
+                output = supplied[name](**arguments)
+            except (memory.PublicationValidationError, ValueError) as error:
+                journal.append(tool_use_id=str(journal.snapshot()), tool_name=name, success=False,
+                               correctable=True, tool_input=arguments, output=str(error))
+            else:
+                journal.append(tool_use_id=str(journal.snapshot()), tool_name=name, success=True,
+                               correctable=False, tool_input=arguments, output=output)
+
+        def run(prompt, policy):
+            policies.append(policy)
+            if len(policies) == 3:
+                invoke("submit_publication_repair", {
+                    "items": [], "unassessed_gaps": [{
+                        "item_id": "subject", "target_id": "target-1",
+                        "reason": "No evidence-backed literal keyword preserves the frozen symbolic contract",
+                    }], "summary": "Unresolved keyword preserved as gap"})
+            elif len(policies) == 2:
+                invoke("submit_publication_repair", {"items": [trap_item(symbolic("keyword"))],
+                                                      "unassessed_gaps": [], "summary": "Symbolic keyword retained"})
+                invoke("submit_publication_repair", {"items": [trap_item(literal(""))],
+                                                      "unassessed_gaps": [], "summary": "Empty literal"})
+            else:
+                invoke("recon_output_to_inventory_manifest", {
+                    "source_artifact": "original.json",
+                    "output_file": "validated-original.json",
+                    "source_format": "inventory_manifest",
+                })
+                invoke("record_task_acceptance", {"status": "satisfied", "disposition": "observation",
+                    "summary": "Retained source contract", "evidence_refs": [
+                        "artifact:validated-original.json"]})
+            return workflow.TaskExecutorCycleResult(text="Publication repair", outcomes=journal.entries())
+
+        run.live_outcomes = journal.entries
+        yield run
+
+    controller.executor_session_factory = session
+    monkeypatch.setattr(controller, "_evaluate_task", lambda *args, **kwargs: workflow.WorkflowDecision(
+        status="done", reason="Gap preserves unresolved input"))
+    controller._run_task(plan, plan.phases[0], task)
+    current = store.get_tasks("op1")[0]
+    assert len(policies) == 3
+    assert policies[1].terminal_reason == "task_publication_repair_done"
+    assert policies[1].max_tool_calls == 2
+    assert policies[2].terminal_reason == "task_publication_repair_done"
+    assert policies[2].max_tool_calls == 1
+    assert current.status == "done"
+    assert "tool_limit_exhausted" not in (current.status_reason or "")
+    reference = store.get_acceptance_results("op1", task.task_uid)[0].evidence_refs[0]
+    assert "publication_repair_" in reference
+    loaded, _ = memory._load_inventory_manifest(reference)
+    assert loaded["unassessed_gaps"] == [{
+        "item_id": "subject", "target_id": "target-1",
+        "reason": "No evidence-backed literal keyword preserves the frozen symbolic contract",
+    }]
 
 
 @pytest.mark.parametrize("resolved", [False, True])

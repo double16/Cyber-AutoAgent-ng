@@ -69,7 +69,12 @@ and a concrete summary. Python chooses unique paths, validates the submission an
 acceptance. Do not call editor, the converter or record_task_acceptance in this repair path.
 Preserve the original publication and acceptance ledger. A successful submission remains subject to
 independent semantic review. Two submissions are available: use rejection diagnostics to correct the
-first submission. Use retained evidence only; do not perform new target requests.
+first submission. If the first submission fails with `unresolved_request_inputs` or
+`request_contract_mismatch`, submit an evidence-backed `unassessed_gaps` entry for the affected subject
+on the next submission unless a new inspection call gathers evidence supporting a concrete binding
+that preserves the frozen contract; a symbolic, empty, or omitted input fails one of the two
+requirements (non-empty literal resolution and preservation of the frozen symbolic bindings).
+Use retained evidence only; do not perform new target requests.
 
 Acceptance records are immutable. A corrected publication belongs to a fresh publication-repair
 replacement task, never a replay of the parent's accepted evidence. When recording ordinary

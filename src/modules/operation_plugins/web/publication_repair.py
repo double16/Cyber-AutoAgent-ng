@@ -1,5 +1,6 @@
 """Task-bound publication submission with controller-owned persistence and acceptance."""
 
+import inspect
 import json
 from copy import deepcopy
 from pathlib import Path
@@ -7,8 +8,14 @@ from uuid import uuid4
 
 from strands import tool
 
+from modules.handlers.utils import get_tool_description, get_tool_name, get_tool_spec
 from modules.operation_plugins.web.review_facts import validate_publication
 from modules.tools.recon_inventory_manifest import _inventory_manifest_output_path, write_inventory_manifest
+
+INSPECTION_TOOL_NAMES = {"read_artifact", "search_artifact", "get_inventory_item"}
+# A resolved usage must both resolve to non-empty literal inputs and preserve the frozen
+# symbolic bindings; symbolic and empty/omitted inputs each fail one of those checks.
+TRAP_CODES = {"unresolved_request_inputs", "request_contract_mismatch"}
 
 
 def submission_schema():
@@ -60,6 +67,91 @@ class PublicationRepair:
         self.schema_valid = False
         self.coverage_valid = False
         self.acceptance_recorded = False
+        self.inspection_calls = 0
+        self._trap_failures: list[dict] = []
+        self._gap_rescue_used = False
+
+    def note_inspection(self) -> None:
+        """Count one successful inspection call in this repair."""
+        self.inspection_calls += 1
+
+    @property
+    def gap_rescue_eligible(self) -> bool:
+        """True after two trap failures with no inspection evidence gathered between them."""
+        if self.attempts != 2 or self._gap_rescue_used or len(self._trap_failures) < 2:
+            return False
+        first, second = self._trap_failures[-2], self._trap_failures[-1]
+        return first["inspection_calls"] == second["inspection_calls"]
+
+    def gap_steer_subjects(self) -> list[dict]:
+        """Affected subjects from the most recent trap failure, for gap-rescue guidance."""
+        return list(self._trap_failures[-1]["subjects"]) if self._trap_failures else []
+
+    def wrap_inspection(self, inspection_tool):
+        """Count successful inspection calls without changing the tool contract."""
+        if get_tool_name(inspection_tool) not in INSPECTION_TOOL_NAMES \
+                or getattr(inspection_tool, "_cyber_inspection_counted", False):
+            return inspection_tool
+        try:
+            signature = inspect.signature(inspection_tool)
+        except (TypeError, ValueError):
+            return inspection_tool
+        specification = get_tool_spec(inspection_tool) or {}
+        input_schema = specification.get("inputSchema")
+        try:
+            asynchronous = inspect.iscoroutinefunction(inspect.unwrap(inspection_tool))
+        except (TypeError, ValueError):
+            asynchronous = False
+        if asynchronous:
+            async def counted_tool(**arguments):
+                """Delegate and count only successful inspection calls."""
+                result = await inspection_tool(**arguments)
+                self.note_inspection()
+                return result
+        else:
+            def counted_tool(**arguments):
+                """Delegate and count only successful inspection calls."""
+                result = inspection_tool(**arguments)
+                self.note_inspection()
+                return result
+        counted_tool.__name__ = get_tool_name(inspection_tool)
+        counted_tool.__doc__ = get_tool_description(inspection_tool)
+        counted_tool.__signature__ = signature
+        counted_tool.__annotations__ = {
+            name: parameter.annotation for name, parameter in signature.parameters.items()
+        }
+        decorated = tool(counted_tool, name=counted_tool.__name__,
+                         **({"inputSchema": input_schema} if input_schema else {}))
+        decorated._cyber_inspection_counted = True
+        return decorated
+
+    def _trap_diagnostics(self, diagnostics):
+        """Collect trap codes and affected subjects from nested validator diagnostics."""
+        codes, subjects, stack = set(), [], list(diagnostics)
+        while stack:
+            node = stack.pop()
+            if isinstance(node, dict):
+                if isinstance(node.get("code"), str) and node["code"] in TRAP_CODES:
+                    codes.add(node["code"])
+                    if node.get("item_id") and node.get("target_id"):
+                        subject = {"item_id": node["item_id"], "target_id": node["target_id"]}
+                        if subject not in subjects:
+                            subjects.append(subject)
+                stack.extend(node.values())
+            elif isinstance(node, list):
+                stack.extend(node)
+        if codes and not subjects:
+            subjects = [{"item_id": row.get("item_id"), "target_id": row.get("target_id")}
+                        for row in self.task.recovery_context.get("inventory_assignment", [])
+                        if row.get("item_id") and row.get("target_id")]
+        return codes, subjects
+
+    @staticmethod
+    def _gaps_cover(subjects, gaps) -> bool:
+        return all(any(gap.get("item_id") == subject["item_id"]
+                       and gap.get("target_id") == subject["target_id"]
+                       and isinstance(gap.get("reason"), str) and gap["reason"].strip()
+                       for gap in gaps) for subject in subjects)
 
     def build_tool(self):
         @tool(inputSchema={"json": submission_schema()})
@@ -72,20 +164,36 @@ class PublicationRepair:
             Literal values use {"state":"literal","value":...}; input_binding_evidence is a list
             of artifact-reference strings, never objects. Gaps retain frozen entries automatically.
             Gaps require exact item_id, target_id and an evidence-backed reason. Two submissions
-            are allowed. A successful submission still requires independent semantic review.
+            are allowed. If a submission fails with unresolved_request_inputs or
+            request_contract_mismatch, the next submission must be an unassessed_gaps entry for the
+            affected subject unless a new inspection call gathers evidence supporting a concrete
+            binding that preserves the frozen contract. A successful submission still requires
+            independent semantic review.
             """
             return self.submit(items, unassessed_gaps, summary)
 
         return submit_publication_repair
 
     def submit(self, items, unassessed_gaps, summary):
-        if self.attempts >= 2:
+        if self.attempts >= 2 and not (self.attempts == 2 and self.gap_rescue_eligible):
             raise ValueError("Publication repair submission limit reached; leave unsupported work incomplete")
         self.attempts += 1
+        self._gap_rescue_used = self._gap_rescue_used or self.attempts == 3
         self.acceptance_recorded = False
         self.schema_valid = False
         self.coverage_valid = False
         stage = "schema"
+        if self.attempts == 3 and self._trap_failures \
+                and self.inspection_calls == self._trap_failures[-1]["inspection_calls"] \
+                and not self._gaps_cover(self._trap_failures[-1]["subjects"], unassessed_gaps):
+            raise ValueError(json.dumps({
+                "stage": "coverage",
+                "reason": "Gap rescue requires an evidence-backed unassessed_gaps entry for every "
+                          "affected subject unless a new inspection call supports a concrete binding",
+                "diagnostics": [{"code": "gap_required_without_new_inspection",
+                                 "subjects": self._trap_failures[-1]["subjects"]}],
+                "submitted_items": items, "unassessed_gaps": unassessed_gaps, "remaining_submissions": 0,
+            }, sort_keys=True))
         manifest = {"schema_version": 1, "items": items, "unassessed_gaps": unassessed_gaps}
         path = _inventory_manifest_output_path(f"artifacts/publication_repair_{uuid4().hex}.json")
         Path(path).parent.mkdir(parents=True, exist_ok=True)
@@ -151,12 +259,33 @@ class PublicationRepair:
             return json.dumps({**receipt, "complete": True, "semantic_review": "pending"}, sort_keys=True)
         except (ValueError, TypeError, KeyError, OSError) as error:
             diagnostics = getattr(error, "diagnostics", [])
-            self.rejected_digests.update(row["sha256"] for row in diagnostics if row.get("sha256"))
-            raise ValueError(json.dumps({
+            self.rejected_digests.update(
+                row["sha256"] for row in diagnostics if isinstance(row, dict) and row.get("sha256"))
+            gap_steer = None
+            if stage == "coverage":
+                codes, subjects = self._trap_diagnostics(diagnostics)
+                if codes:
+                    self._trap_failures.append({
+                        "codes": sorted(codes), "subjects": subjects,
+                        "inspection_calls": self.inspection_calls,
+                    })
+                    gap_steer = {
+                        "required_action": "submit_unassessed_gap",
+                        "subjects": subjects, "codes": sorted(codes),
+                        "condition": "Submit an unassessed_gaps entry for each affected subject on the "
+                                     "next submission unless a new inspection call gathers evidence "
+                                     "supporting a concrete binding. A resolved usage must both resolve "
+                                     "to non-empty literal inputs and preserve the frozen symbolic "
+                                     "bindings; symbolic, empty, or omitted inputs fail one of those checks.",
+                    }
+            payload = {
                 "stage": stage, "reason": str(error), "diagnostics": diagnostics,
                 "submitted_items": items, "unassessed_gaps": unassessed_gaps,
-                "remaining_submissions": 2 - self.attempts,
-            }, sort_keys=True)) from error
+                "remaining_submissions": 1 if self.gap_rescue_eligible else max(0, 2 - self.attempts),
+            }
+            if gap_steer is not None:
+                payload["gap_steer"] = gap_steer
+            raise ValueError(json.dumps(payload, sort_keys=True)) from error
 
     def _validate_assigned_evidence(self, manifest):
         from modules.tools.memory import PublicationValidationError, _artifact_path_from_ref

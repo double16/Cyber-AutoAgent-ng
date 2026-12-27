@@ -339,7 +339,10 @@ def discovery_review(manifest: dict, assignments: list) -> dict:
                     if classify_subject(item)["reason"] != "declared_request_combination":
                         input_errors.append({"item_id": identifier, "target_id": target,
                             "code": "unresolved_request_inputs", "field": "attributes.request_usage",
-                            "reason": "Inputs remain unresolved; publish supported concrete bindings or an explicit gap"})
+                            "reason": "Inputs remain unresolved: a resolved usage must both resolve to "
+                                      "non-empty literal inputs and preserve the frozen method and symbolic "
+                                      "inputs; symbolic, empty, or omitted inputs fail one of those checks. "
+                                      "Publish supported concrete bindings or an explicit gap"})
                         continue
                     from modules.operation_plugins.web.usage_evidence import request_bindings
 
@@ -350,7 +353,9 @@ def discovery_review(manifest: dict, assignments: list) -> dict:
                     }) is None:
                         input_errors.append({"item_id": identifier, "target_id": target,
                             "code": "request_contract_mismatch", "field": "attributes.request_usage",
-                            "reason": "Resolved request does not preserve the frozen method and inputs"})
+                            "reason": "Resolved request does not preserve the frozen method and inputs: "
+                                      "literal inputs must be non-empty and match the frozen symbolic "
+                                      "contract. Publish supported concrete bindings or an explicit gap"})
                         continue
                     binding_refs = attributes.get("input_binding_evidence")
                     if not isinstance(binding_refs, list) or not binding_refs or not all(
