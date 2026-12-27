@@ -981,10 +981,12 @@ execution-gap item identifier. Inventory requirements retain their frozen item i
 Use reason `limit_exhausted` for a controller limit, rather than claiming unavailable identity.
 
 
-New interactive tasks freeze max_duration_minutes=2 and max_elapsed_duration_minutes=10.
+New interactive tasks freeze max_duration_minutes=5 and max_elapsed_duration_minutes=30.
 The latter opts into latency credit: elapsed time minus the union of measured executor model
 and tool waits consumes the base allowance. The elapsed ceiling always applies, including to
-in-flight tools. Authentication setup precedes the initial clock. Contracts without an elapsed
+in-flight tools, and each admitted tool stream is capped at the base allowance so one hung
+call cannot consume the remaining hard ceiling; a per-tool cap timeout does not exhaust the
+shared window. Authentication setup precedes the initial clock. Contracts without an elapsed
 ceiling retain fixed timing. Actor repair cycles share timing state and become publication-only
 after exhaustion; retained controller limit artifacts document incomplete execution.
 Native browser navigation depth uses structured current URLs and observed links; sibling routes

@@ -119,8 +119,9 @@ Interactive deadlines apply while advancing tool streams. The absolute deadline 
 intermediate events, before accepting another result. No deadline remains armed while the
 executor consumes an event or runs a model call. Expiry returns an exploration error and leaves
 publication available; external cancellation still propagates. New interactive tasks retain the
-120-second allowance with measured latency credit and a 600-second elapsed ceiling. Existing tasks
-keep their frozen limits.
+300-second allowance with measured latency credit and a 1800-second elapsed ceiling. Each admitted
+tool stream is capped at the base allowance so one hung call cannot consume the remaining hard
+ceiling. Existing tasks keep their frozen limits.
 
 Mapping publication validation follows controller-recorded input and output artifact links through
 successful producer chains. Recovery receives only the unresolved lineage or output requirement and
