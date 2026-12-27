@@ -3487,12 +3487,14 @@ class FakeCallbackHandler:
 
 
 class FakeState:
-    def __init__(self, plan, tasks=None, acceptance_complete=True, finding_records=None, preflight_results=None):
+    def __init__(self, plan, tasks=None, acceptance_complete=True, finding_records=None, preflight_results=None,
+                 objective_records=None):
         self.plan = plan
         self.tasks = list(tasks or [])
         self.acceptance_complete = acceptance_complete
         self.acceptance_results = {}
         self.finding_records = list(finding_records or [])
+        self.objective_records = list(objective_records or [])
         self.preflight_results = list(preflight_results or [{
             "target_id": "target-1",
             "resolved_addresses": ["198.51.100.10"],
@@ -3599,6 +3601,22 @@ class FakeState:
         for record in self.finding_records:
             if (
                 record.get("finding_uid") == task.reference_id
+                and record.get("verification_task_uid") == task.task_uid
+                and not record.get("resolution")
+                and not record.get("validation_data")
+            ):
+                self.store_task(replacement)
+                record["verification_task_uid"] = replacement.task_uid
+                return True
+        return False
+
+    def list_objective_validation_records(self):
+        return list(self.objective_records)
+
+    def rebind_objective_verification_task(self, task, replacement):
+        for record in self.objective_records:
+            if (
+                record.get("candidate_uid") == task.reference_id
                 and record.get("verification_task_uid") == task.task_uid
                 and not record.get("resolution")
                 and not record.get("validation_data")
@@ -6040,6 +6058,25 @@ def test_real_browser_inventory_output_resolves_interactive_requirement(monkeypa
         plan, task, criterion, [goto, converter],
     ) == {"interactive-discovery-execution": ["artifact:artifacts/inventory.json"]}
     assert controller._has_valid_required_output(plan, task, [goto, converter]) is True
+
+    # The tool-outcome journal records the converter's canonical inventory
+    # digest (not the raw file hash) as artifact_digest; validation must
+    # accept that form, as it already does for lineage digests. OP_20261216_221815
+    # reported this valid conversion as missing_or_invalid.
+    journal_converter = replace(converter, artifact_digest=("artifact:artifacts/inventory.json", result["sha256"]))
+    assert controller._resolve_controller_execution_evidence(
+        plan, task, criterion, [goto, journal_converter],
+    ) == {"interactive-discovery-execution": ["artifact:artifacts/inventory.json"]}
+    assert controller._has_valid_required_output(plan, task, [goto, journal_converter]) is True
+    assert controller._valid_inventory_output_refs_linked_to_execution(
+        plan, task, [goto, journal_converter], [(goto, frozenset({"request"}))], subject_ref=subject,
+    ) == ["artifact:artifacts/inventory.json"]
+    bogus_digest_converter = replace(
+        converter, artifact_digest=("artifact:artifacts/inventory.json", "0" * 64),
+    )
+    assert controller._valid_inventory_output_refs_linked_to_execution(
+        plan, task, [goto, bogus_digest_converter], [(goto, frozenset({"request"}))], subject_ref=subject,
+    ) == []
 
     # Tampering with the published manifest invalidates both digest forms.
     manifest_path = artifacts / "inventory.json"
@@ -10878,6 +10915,30 @@ def test_continuation_instructions_follow_execution_proof(receipt):
         assert "Complete only the unresolved execution requirements" in missing
         assert "Do not perform network discovery" not in compact
         assert "Do not repeat discovery" not in missing
+
+
+def test_critic_guidance_includes_acceptance_correction():
+    task = _execution_requirement_task(["request"], [ExecutionRequirement("proof", "Request root", "/")])
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(), budget=BudgetConfig(max_duration_minutes=60),
+        state_store=FakeState(_plan(), tasks=[task]),
+    )
+    evidence = [{"reference": "artifact:proof.txt", "source": "task_evidence"}]
+    correction = (
+        "Correct the rejected values. Controller correction: "
+        '{"error": "Execution gap identity is not assigned: identity must be one of the assigned '
+        'identities [\'cred-current\']; supplied identity=\'cred-stale\'"}'
+    )
+    with_correction = controller._task_executor_critic_guidance(
+        _plan(), task, ["criterion-1"], evidence, next_cycle=2, correction=correction,
+    )
+    assert "Controller correction from the rejected submission" in with_correction
+    assert "identity must be one of the assigned identities ['cred-current']" in with_correction
+    assert "cred-stale" in with_correction
+    without_correction = controller._task_executor_critic_guidance(
+        _plan(), task, ["criterion-1"], evidence, next_cycle=2,
+    )
+    assert "Controller correction from the rejected submission" not in without_correction
 
 
 @pytest.mark.parametrize("trigger", [None, "unknown", "bounded_reasoning_loop", "required_procedure_methods",
@@ -27241,7 +27302,12 @@ def test_invalid_optional_memory_refs_use_frozen_evidence_requirements(
         assert "record_task_acceptance" in names
         assert policy.required_tool_names == {"record_task_acceptance"}
         assert "Required tool call: record_task_acceptance" in prompt
-        assert "artifact:result.json" in prompt and "memory:obs-1" not in prompt
+        # The invalid reference stays out of the offered evidence ledger; it
+        # is named only in the controller correction, so the executor can
+        # drop it on resubmission.
+        ledger, _, correction = prompt.partition("Controller correction from the rejected submission")
+        assert "artifact:result.json" in ledger and "memory:obs-1" not in ledger
+        assert '"invalid_memory_refs": ["memory:obs-1"]' in correction
     else:
         assert "record_task_acceptance" not in names
         assert "Required tool call: record_task_acceptance" not in prompt
@@ -31336,6 +31402,45 @@ def test_execution_proof_uses_structured_refs_and_recorded_digest(monkeypatch, t
     assert controller._execution_output_refs(outcome) == {reference}
 
 
+def test_artifact_digest_is_valid_accepts_canonical_inventory_digest(monkeypatch, tmp_path):
+    operation_root = tmp_path / "operation"
+    artifact_dir = operation_root / "artifacts"
+    artifact_dir.mkdir(parents=True)
+    (artifact_dir / "inventory.json").write_text(json.dumps({
+        "schema_version": 1,
+        "items": [{"id": "page", "kind": "endpoint", "target_id": "target-1",
+                   "value": "http://target.test/", "attributes": {}}],
+        "unassessed_gaps": [],
+    }, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    monkeypatch.setattr(workflow_mod, "_operation_output_root", lambda: str(operation_root))
+    monkeypatch.setattr(memory_mod, "_operation_output_root", lambda: str(operation_root))
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(), budget=BudgetConfig(max_duration_minutes=60),
+        state_store=FakeState(_plan()),
+    )
+    reference = "artifact:artifacts/inventory.json"
+    canonical_digest = memory_mod._load_inventory_manifest(reference)[1]
+    raw_digest = hashlib.sha256((artifact_dir / "inventory.json").read_bytes()).hexdigest()
+    assert canonical_digest != raw_digest
+    canonical_outcome = ToolOutcome(
+        1, "converter", "inventory_from_browser_observations", True, False, "", "",
+        artifact_refs=(reference,), artifact_refs_complete=True,
+        artifact_digest=(reference, canonical_digest),
+    )
+    assert controller._artifact_digest_is_valid(canonical_outcome, reference) is True
+    assert controller._execution_output_refs(canonical_outcome) == {reference}
+    raw_outcome = replace(canonical_outcome, artifact_digest=(reference, raw_digest))
+    assert controller._artifact_digest_is_valid(raw_outcome, reference) is True
+    bogus_outcome = replace(canonical_outcome, artifact_digest=(reference, "0" * 64))
+    assert controller._artifact_digest_is_valid(bogus_outcome, reference) is False
+    # A stale canonical digest no longer matches after the file changes.
+    (artifact_dir / "inventory.json").write_text(
+        (artifact_dir / "inventory.json").read_text().replace("http://target.test/", "http://target.test/other"),
+        encoding="utf-8",
+    )
+    assert controller._artifact_digest_is_valid(canonical_outcome, reference) is False
+
+
 @pytest.mark.parametrize("status", ["failed", "unavailable"])
 def test_required_authentication_failure_survives_context_clearing(monkeypatch, status):
     task = Task(task_uid="auth-stop", title="Explore", objective="Explore", phase=1, status="active",
@@ -31350,3 +31455,618 @@ def test_required_authentication_failure_survives_context_clearing(monkeypatch, 
     assert controller._prepare_task_authentication(_plan(), task) is None
     assert controller.state.tasks[0].status == "partial_failure"
     assert controller.state.tasks[0].auth_context == {}
+
+
+# --- Credential-replacement reconciliation (d9h.4) ---
+
+
+def _replacement_plan():
+    return OperationPlan(
+        objective="assess", current_phase=1, total_phases=2,
+        phases=[PlanPhase(id=1, title="Mapping", status="active"),
+                PlanPhase(id=2, title="Validation", status="pending")],
+        targets=[OperationTarget(target_id="target-1", value="https://target.test", type="network")],
+    )
+
+
+def _replacement_credential(credential_id, status, created_at, role="user", target="https://target.test",
+                            supersedes=None, account="one", tenant="tenant-1"):
+    return {
+        "credential_id": credential_id, "credential_type": "username_password", "target": target, "role": role,
+        "status": status, "supersedes_credential_id": supersedes, "created_at": created_at,
+        "account_label": account, "tenant_label": tenant,
+    }
+
+
+def _replacement_controller(monkeypatch, tasks, credentials, finding_records=None, objective_records=None):
+    plan = _replacement_plan()
+    state = FakeState(plan, tasks=tasks, finding_records=finding_records, objective_records=objective_records)
+
+    def list_credentials(operation_id, *, target=None, role=None, credential_type=None, statuses=None,
+                         include_payload=False):
+        records = list(credentials)
+        if target is not None:
+            records = [record for record in records if record["target"] == target]
+        if role is not None:
+            records = [record for record in records if record["role"] == role]
+        if statuses is not None:
+            records = [record for record in records if record["status"] in statuses]
+        else:
+            records = [record for record in records if record["status"] in {"unknown", "valid", "pending"}]
+        return records
+
+    monkeypatch.setattr(workflow_mod, "_get_database_store",
+                        lambda: SimpleNamespace(list_credentials=list_credentials))
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(), budget=BudgetConfig(max_duration_minutes=60), state_store=state,
+    )
+    return controller, state, plan
+
+
+def _soft_task(task_uid="soft-1", status="partial_failure", **overrides):
+    task = Task(
+        task_uid=task_uid, title=f"Soft task {task_uid}", objective="Assess protected route",
+        acceptance=_acceptance(f"{task_uid}-crit"), phase=1, status=status,
+        auth_context={"mode": "authenticated", "credential_ids": ["old-1"], "roles": ["user"],
+                      "account_labels": ["one"], "tenant_labels": ["tenant-1"]},
+        recovery_context={
+            "authentication_requirement": {"comparison": "none", "roles": ["user"]},
+            "authentication_setup": {"status": "failed", "reason": "context_validation_failed",
+                                     "credential_ids": ["old-1"]},
+            "execution_evidence_receipts": {"execute": ["artifact:old-proof"]},
+        },
+    )
+    return replace(task, **overrides) if overrides else task
+
+
+def _old_and_new_credentials():
+    return [
+        _replacement_credential("new-1", "valid", "2026-12-23T00:00:00", supersedes="old-1",
+                                account="new-one"),
+        _replacement_credential("old-1", "invalid", "2026-12-20T00:00:00"),
+    ]
+
+
+def test_soft_replacement_created_once_bound_to_successor_and_pending_self_heals(monkeypatch):
+    tasks = [_soft_task("soft-1"), _soft_task("pending-1", status="pending"),
+             _soft_task("done-1", status="done")]
+    controller, state, plan = _replacement_controller(monkeypatch, tasks, _old_and_new_credentials())
+    controller._reconcile_credential_replacements(plan)
+    controller._reconcile_credential_replacements(plan)
+    replacements = [task for task in state.list_tasks() if task.replacement_of == "soft-1"]
+    assert len(replacements) == 1
+    replacement = replacements[0]
+    assert replacement.status == "pending"
+    assert replacement.supersedes_criteria == ["soft-1-crit"]
+    assert replacement.auth_context == {}
+    assert "authentication_setup" not in replacement.recovery_context
+    assert "execution_evidence_receipts" not in replacement.recovery_context
+    assert replacement.recovery_context["authentication_requirement"] == {"comparison": "none", "roles": ["user"]}
+    marker = replacement.recovery_context["credential_replacement"]
+    assert marker["invalid_credential_id"] == "old-1"
+    assert marker["successor_credential_id"] == "new-1"
+    assert marker["preferred_credential_id"] == "new-1"
+    assert next(task for task in state.list_tasks() if task.task_uid == "soft-1").status == "partial_failure"
+    assert not [task for task in state.list_tasks() if task.replacement_of in {"pending-1", "done-1"}]
+
+
+def test_soft_replacement_detects_setup_only_and_retired_predecessor_fallback(monkeypatch):
+    task = replace(_soft_task("setup-only"), auth_context={},
+                   recovery_context={"authentication_requirement": {"comparison": "none", "roles": ["user"]},
+                                     "authentication_setup": {"status": "failed", "reason": "worker_error",
+                                                              "credential_ids": ["old-1"]}})
+    credentials = [_replacement_credential("new-1", "valid", "2026-12-23T00:00:00"),
+                   _replacement_credential("old-1", "retired", "2026-12-20T00:00:00")]
+    controller, state, plan = _replacement_controller(monkeypatch, [task], credentials)
+    controller._reconcile_credential_replacements(plan)
+    replacements = [item for item in state.list_tasks() if item.replacement_of == "setup-only"]
+    assert len(replacements) == 1
+    assert replacements[0].recovery_context["credential_replacement"]["successor_credential_id"] == "new-1"
+
+
+def _multi_soft_task(task_uid="soft-multi-1"):
+    return Task(
+        task_uid=task_uid, title="Soft multi task", objective="Assess protected route",
+        acceptance=_acceptance(f"{task_uid}-crit"), phase=1, status="partial_failure",
+        auth_context={"mode": "authenticated", "credential_ids": ["old-2", "old-1"],
+                      "roles": ["admin", "user"], "account_labels": ["two", "one"],
+                      "tenant_labels": ["tenant-1"]},
+        recovery_context={
+            "authentication_requirement": {"comparison": "none", "roles": ["user", "admin"]},
+            "authentication_setup": {"status": "failed", "reason": "context_validation_failed",
+                                     "credential_ids": ["old-2", "old-1"]},
+        },
+    )
+
+
+def _multi_soft_credentials():
+    return [
+        _replacement_credential("new-1", "valid", "2026-12-23T00:00:00", role="user", supersedes="old-1",
+                                account="new-one"),
+        _replacement_credential("new-2", "valid", "2026-12-24T00:00:00", role="admin", supersedes="old-2",
+                                account="new-two"),
+        _replacement_credential("old-1", "invalid", "2026-12-20T00:00:00", role="user"),
+        _replacement_credential("old-2", "invalid", "2026-12-20T00:00:00", role="admin"),
+    ]
+
+
+def test_soft_replacement_aggregates_multiple_invalid_credentials(monkeypatch):
+    controller, state, plan = _replacement_controller(monkeypatch, [_multi_soft_task()], _multi_soft_credentials())
+    controller._reconcile_credential_replacements(plan)
+    controller._reconcile_credential_replacements(plan)
+    replacements = [item for item in state.list_tasks() if item.replacement_of == "soft-multi-1"]
+    assert len(replacements) == 1
+    replacement = replacements[0]
+    assert replacement.status == "pending"
+    assert replacement.recovery_context["authentication_requirement"] == {
+        "comparison": "none", "roles": ["user", "admin"]}
+    marker = replacement.recovery_context["credential_replacement"]
+    assert marker["invalid_credential_ids"] == ["old-1", "old-2"]
+    assert marker["successor_credential_ids"] == ["new-1", "new-2"]
+    assert marker["preferred_credential_ids"] == ["new-1", "new-2"]
+    assert marker["invalid_credential_id"] is None
+    assert marker["successor_credential_id"] is None
+    assert marker["preferred_credential_id"] is None
+    monkeypatch.setattr(workflow_mod, "authentication_context_is_valid", lambda *_args, **_kwargs: True)
+    selected = controller._authentication_setup_request(plan, replacement).credentials
+    assert sorted(record["credential_id"] for record in selected) == ["new-1", "new-2"]
+
+
+def test_soft_replacement_synthesizes_sorted_unique_roles_when_requirement_missing(monkeypatch):
+    task = replace(_multi_soft_task("soft-no-requirement"), recovery_context={
+        "authentication_setup": {"status": "failed", "reason": "context_validation_failed",
+                                 "credential_ids": ["old-2", "old-1"]},
+    })
+    controller, state, plan = _replacement_controller(monkeypatch, [task], _multi_soft_credentials())
+    controller._reconcile_credential_replacements(plan)
+    replacements = [item for item in state.list_tasks() if item.replacement_of == "soft-no-requirement"]
+    assert len(replacements) == 1
+    assert replacements[0].recovery_context["authentication_requirement"] == {
+        "comparison": "none", "roles": ["admin", "user"]}
+
+
+def test_soft_replacement_lineage_fallback_aggregates_multiple_predecessors(monkeypatch):
+    task = Task(
+        task_uid="lineage-multi-1", title="Never bound", objective="Assess",
+        acceptance=_acceptance("lineage-multi-crit"),
+        phase=1, status="partial_failure", target_scope="subset", target_ids=["target-1"],
+        recovery_context={"authentication_requirement": {"comparison": "none", "roles": ["user", "admin"]},
+                          "authentication_setup": {"status": "unavailable",
+                                                   "reason": "frozen_credentials_unavailable",
+                                                   "credential_ids": []}},
+    )
+    controller, state, plan = _replacement_controller(monkeypatch, [task], _multi_soft_credentials())
+    controller._reconcile_credential_replacements(plan)
+    controller._reconcile_credential_replacements(plan)
+    replacements = [item for item in state.list_tasks() if item.replacement_of == "lineage-multi-1"]
+    assert len(replacements) == 1
+    marker = replacements[0].recovery_context["credential_replacement"]
+    assert marker["invalid_credential_ids"] == ["old-1", "old-2"]
+    assert marker["successor_credential_ids"] == ["new-1", "new-2"]
+    assert marker["preferred_credential_ids"] == ["new-1", "new-2"]
+
+
+def test_soft_replacement_lineage_fallback_and_reason_gate(monkeypatch):
+    task = Task(
+        task_uid="lineage-1", title="Never bound", objective="Assess", acceptance=_acceptance("lineage-crit"),
+        phase=1, status="partial_failure", target_scope="subset", target_ids=["target-1"],
+        recovery_context={"authentication_requirement": {"comparison": "none", "roles": ["user"]},
+                          "authentication_setup": {"status": "unavailable",
+                                                   "reason": "frozen_credentials_unavailable",
+                                                   "credential_ids": []}},
+    )
+    controller, state, plan = _replacement_controller(monkeypatch, [task], _old_and_new_credentials())
+    controller._reconcile_credential_replacements(plan)
+    replacements = [item for item in state.list_tasks() if item.replacement_of == "lineage-1"]
+    assert len(replacements) == 1
+    assert replacements[0].recovery_context["authentication_requirement"] == {"comparison": "none", "roles": ["user"]}
+
+    wrong_reason = replace(task, task_uid="wrong-reason",
+                           recovery_context={**task.recovery_context,
+                                             "authentication_setup": {"status": "failed", "reason": "worker_error",
+                                                                      "credential_ids": []}})
+    controller, state, plan = _replacement_controller(monkeypatch, [wrong_reason], _old_and_new_credentials())
+    controller._reconcile_credential_replacements(plan)
+    assert not [item for item in state.list_tasks() if item.replacement_of == "wrong-reason"]
+
+
+def test_frozen_finding_replacement_refreezes_and_transfers_record(monkeypatch):
+    task = Task(
+        task_uid="finding-validation-1", title="Verify finding", objective="Verify finding",
+        acceptance=_acceptance("verify-finding"), phase=2, status="partial_failure", kind="finding_validation",
+        reference_id="finding-1", target_scope="subset", target_ids=["target-1"],
+        auth_context={"mode": "authenticated", "credential_ids": ["old-1"], "roles": ["user"]},
+        recovery_context={"validation_auth_context": {"mode": "authenticated", "credential_ids": ["old-1"],
+                                                      "target_scope": "subset", "target_ids": ["target-1"],
+                                                      "source_task_uid": "source-1"}},
+    )
+    records = [{"finding_uid": "finding-1", "verification_task_uid": "finding-validation-1",
+                "resolution": None, "validation_data": None}]
+    controller, state, plan = _replacement_controller(
+        monkeypatch, [task], _old_and_new_credentials(), finding_records=records)
+    controller._reconcile_credential_replacements(plan)
+    controller._reconcile_credential_replacements(plan)
+    replacements = [item for item in state.list_tasks() if item.replacement_of == "finding-validation-1"]
+    assert len(replacements) == 1
+    replacement = replacements[0]
+    assert replacement.kind == "finding_validation" and replacement.reference_id == "finding-1"
+    assert replacement.auth_context["credential_ids"] == ["new-1"]
+    assert replacement.auth_context["account_labels"] == ["new-one"]
+    assert replacement.recovery_context["validation_auth_context"]["credential_ids"] == ["new-1"]
+    assert replacement.recovery_context["validation_auth_context"]["source_task_uid"] == "source-1"
+    assert records[0]["verification_task_uid"] == replacement.task_uid
+    monkeypatch.setattr(workflow_mod, "authentication_context_is_valid", lambda *_args, **_kwargs: True)
+    with pytest.raises(workflow_mod.AuthenticationSelectionError, match="frozen_credentials_unavailable"):
+        controller._authentication_setup_request(plan, task)
+    setup = controller._authentication_setup_request(plan, replacement)
+    assert [record["credential_id"] for record in setup.credentials] == ["new-1"]
+
+
+def test_frozen_objective_replacement_refreezes_and_transfers_record(monkeypatch):
+    task = Task(
+        task_uid="objective-validation-1", title="Validate objective", objective="Validate objective",
+        acceptance=_acceptance("validate-objective"), phase=2, status="blocked", kind="objective_validation",
+        reference_id="objective-1", target_scope="subset", target_ids=["target-1"],
+        auth_context={"mode": "authenticated", "credential_ids": ["old-1"]},
+        recovery_context={"validation_auth_context": {"mode": "authenticated", "credential_ids": ["old-1"],
+                                                      "target_scope": "subset", "target_ids": ["target-1"],
+                                                      "source_task_uid": "source-1"}},
+    )
+    records = [{"candidate_uid": "objective-1", "verification_task_uid": "objective-validation-1",
+                "resolution": None, "validation_data": None}]
+    controller, state, plan = _replacement_controller(
+        monkeypatch, [task], _old_and_new_credentials(), objective_records=records)
+    controller._reconcile_credential_replacements(plan)
+    replacements = [item for item in state.list_tasks() if item.replacement_of == "objective-validation-1"]
+    assert len(replacements) == 1
+    assert replacements[0].auth_context["credential_ids"] == ["new-1"]
+    assert records[0]["verification_task_uid"] == replacements[0].task_uid
+
+
+def test_frozen_replacement_retry_capped_at_two_attempts_after_rebind_failure(monkeypatch):
+    task = Task(
+        task_uid="finding-validation-cap", title="Verify finding", objective="Verify finding",
+        acceptance=_acceptance("verify-finding-cap"), phase=2, status="partial_failure",
+        kind="finding_validation", reference_id="finding-cap", target_scope="subset", target_ids=["target-1"],
+        auth_context={"mode": "authenticated", "credential_ids": ["old-1"], "roles": ["user"]},
+        recovery_context={"validation_auth_context": {"mode": "authenticated", "credential_ids": ["old-1"],
+                                                      "target_scope": "subset", "target_ids": ["target-1"],
+                                                      "source_task_uid": "source-1"}},
+    )
+    records = [{"finding_uid": "finding-cap", "verification_task_uid": "finding-validation-cap",
+                "resolution": None, "validation_data": None}]
+    controller, state, plan = _replacement_controller(
+        monkeypatch, [task], _old_and_new_credentials(), finding_records=records)
+    calls = []
+
+    def failing_rebind(source, replacement):
+        calls.append(replacement.task_uid)
+        state.store_task(replacement)
+        state.patch_task(replacement.task_uid, status="superseded",
+                         status_reason="Finding verification ownership was already transferred.")
+        return False
+
+    monkeypatch.setattr(state, "rebind_finding_verification_task", failing_rebind)
+
+    controller._reconcile_credential_replacements(plan)
+    assert len(calls) == 1
+    replacement = next(item for item in state.list_tasks() if item.replacement_of == "finding-validation-cap")
+    assert replacement.status == "superseded"
+    assert replacement.recovery_context["credential_replacement"]["attempt_count"] == 1
+
+    controller._reconcile_credential_replacements(plan)
+    assert len(calls) == 2
+    replacement = next(item for item in state.list_tasks() if item.replacement_of == "finding-validation-cap")
+    assert replacement.status == "superseded"
+    assert replacement.recovery_context["credential_replacement"]["attempt_count"] == 2
+
+    controller._reconcile_credential_replacements(plan)
+    controller._reconcile_credential_replacements(plan)
+    assert len(calls) == 2
+    replacements = [item for item in state.list_tasks() if item.replacement_of == "finding-validation-cap"]
+    assert len(replacements) == 1
+    assert replacements[0].status == "superseded"
+    assert replacements[0].recovery_context["credential_replacement"]["attempt_count"] == 2
+
+
+def test_credential_replacement_attempt_count_parsing():
+    parse = MultiAgentWorkflowController._credential_replacement_attempt_count
+    assert parse(replace(_soft_task(), recovery_context={"credential_replacement": {"attempt_count": 3}})) == 3
+    assert parse(replace(_soft_task(), recovery_context={"credential_replacement": {}})) == 1
+    assert parse(replace(_soft_task(), recovery_context={"credential_replacement": {"attempt_count": "bad"}})) == 1
+    assert parse(replace(_soft_task(), recovery_context={"credential_replacement": {"attempt_count": 0}})) == 1
+    assert parse(replace(_soft_task(), recovery_context={"credential_replacement": "legacy"})) == 1
+
+
+def test_soft_replacement_superseded_blocks_recreation(monkeypatch):
+    controller, state, plan = _replacement_controller(monkeypatch, [_soft_task()], _old_and_new_credentials())
+    controller._reconcile_credential_replacements(plan)
+    replacement = next(item for item in state.list_tasks() if item.replacement_of == "soft-1")
+    state.patch_task(replacement.task_uid, status="superseded", status_reason="No longer usable")
+    controller._reconcile_credential_replacements(plan)
+    replacements = [item for item in state.list_tasks() if item.replacement_of == "soft-1"]
+    assert len(replacements) == 1
+    assert replacements[0].status == "superseded"
+
+
+def test_frozen_replacement_skipped_when_record_resolved(monkeypatch):
+    task = Task(
+        task_uid="objective-validation-2", title="Validate objective", objective="Validate objective",
+        acceptance=_acceptance("validate-objective-2"), phase=2, status="pending", kind="objective_validation",
+        reference_id="objective-2",
+        auth_context={"mode": "authenticated", "credential_ids": ["old-1"]},
+        recovery_context={"validation_auth_context": {"mode": "authenticated", "credential_ids": ["old-1"],
+                                                      "target_scope": "all", "target_ids": [],
+                                                      "source_task_uid": "source-1"}},
+    )
+    records = [{"candidate_uid": "objective-2", "verification_task_uid": "objective-validation-2",
+                "resolution": "objective_verified", "validation_data": None}]
+    controller, state, plan = _replacement_controller(
+        monkeypatch, [task], _old_and_new_credentials(), objective_records=records)
+    controller._reconcile_credential_replacements(plan)
+    assert not [item for item in state.list_tasks() if item.replacement_of == "objective-validation-2"]
+
+
+def test_comparison_replacement_is_unbound_and_selects_whole_pair(monkeypatch):
+    task = Task(
+        task_uid="comparison-1", title="Account comparison", objective="Compare accounts",
+        acceptance=_acceptance("comparison-crit"), phase=1, status="partial_failure",
+        auth_context={"mode": "authenticated", "credential_ids": ["old-1", "other-1"]},
+        recovery_context={"authentication_requirement": {"comparison": "account", "roles": ["user"]},
+                          "authentication_setup": {"status": "unavailable",
+                                                   "reason": "account_comparison_credentials_unavailable",
+                                                   "credential_ids": ["old-1", "other-1"]}},
+    )
+    credentials = [
+        _replacement_credential("new-1", "valid", "2026-12-23T00:00:00", supersedes="old-1", account="new-one"),
+        _replacement_credential("other-1", "valid", "2026-12-21T00:00:00", account="two"),
+        _replacement_credential("old-1", "invalid", "2026-12-20T00:00:00"),
+    ]
+    controller, state, plan = _replacement_controller(monkeypatch, [task], credentials)
+    controller._reconcile_credential_replacements(plan)
+    replacements = [item for item in state.list_tasks() if item.replacement_of == "comparison-1"]
+    assert len(replacements) == 1
+    replacement = replacements[0]
+    assert replacement.auth_context == {}
+    assert replacement.recovery_context["authentication_requirement"] == {"comparison": "account", "roles": ["user"]}
+    monkeypatch.setattr(workflow_mod, "authentication_context_is_valid", lambda *_args, **_kwargs: True)
+    selected = controller._authentication_setup_request(plan, replacement).credentials
+    assert sorted(record["credential_id"] for record in selected) == ["new-1", "other-1"]
+    from modules.authentication_requirements import credential_comparison_matches
+    assert credential_comparison_matches(selected[0], selected[1], "account")
+
+
+def _interactive_task(task_uid="interactive-1", limits=None):
+    limits = limits or {"max_depth": 1, "max_items": 10, "max_duration_minutes": 1, "max_elapsed_duration_minutes": 2}
+    acceptance = AcceptanceContract(
+        mode="outcome",
+        basis=AcceptanceBasis(kind="procedure", description="Interactive discovery",
+                              source_refs=["target:target-1", "plan:phase-1"],
+                              procedure={"methods": ["browser"], "limits": limits,
+                                         "stop_condition": "first_limit_reached",
+                                         "gap_policy": "record_unassessed", "output_kind": "inventory_manifest"}),
+        criteria=[AcceptanceCriterion(id="interactive-crit", description="Explore assigned surface",
+                                      evidence_requirements=[EvidenceRequirement(kind="inventory_manifest")],
+                                      execution_requirements=[ExecutionRequirement(
+                                          id="execute", description="Execute assigned surface",
+                                          subject_ref="https://target.test/ui",
+                                          item_ids=("https://target.test/ui",))])],
+    )
+    return Task(
+        task_uid=task_uid, title="Interactive discovery", objective="Explore assigned surface",
+        acceptance=acceptance, phase=1, status="partial_failure",
+        auth_context={"mode": "authenticated", "credential_ids": ["old-1"]},
+        recovery_context={
+            "interactive_discovery": {"url": "https://target.test/ui"},
+            "supplemental_inventory": {"target": "https://target.test"},
+            "authentication_requirement": {"comparison": "none", "roles": ["user"]},
+            "authentication_setup": {"status": "established", "reason": "",
+                                     "credential_ids": ["old-1"], "browser_identity_generation": 3},
+            "execution_gaps": [{"requirement_id": "execute", "item_id": "https://target.test/ui",
+                                "identity": "old-1", "reason": "limit_exhausted",
+                                "explanation": "Limit reached", "evidence_ref": "artifact:limit.json"}],
+            "interactive_limit_evidence": "artifact:limit.json",
+            "frozen_execution_gap_identities": ["old-1"],
+        },
+    )
+
+
+def test_interactive_replacement_gets_fresh_limits_and_no_stale_state(monkeypatch):
+    from modules.tools.execution_gaps import withheld_execution_reason
+    task = _interactive_task()
+    task = replace(task, acceptance=replace(
+        task.acceptance, frozen_at="2026-01-01T00:00:00", manifest_hash=task.acceptance.manifest_hash))
+    assert task.acceptance.frozen_at == "2026-01-01T00:00:00"
+    assert task.acceptance.manifest_hash
+    assert withheld_execution_reason(task)
+    controller, state, plan = _replacement_controller(monkeypatch, [task], _old_and_new_credentials())
+    controller._reconcile_credential_replacements(plan)
+    controller._reconcile_credential_replacements(plan)
+    replacements = [item for item in state.list_tasks() if item.replacement_of == "interactive-1"]
+    assert len(replacements) == 1
+    replacement = replacements[0]
+    assert replacement.auth_context == {}
+    assert not replacement.task_uid.startswith("interactive-inventory:")
+    assert replacement.acceptance.basis.procedure.limits == {
+        "max_depth": 2, "max_items": 500, "max_duration_minutes": 5, "max_elapsed_duration_minutes": 30}
+    # Differing limits clear the stale freeze: AcceptanceContract re-derives both
+    # fields from the new limits, so neither original value may survive.
+    assert replacement.acceptance.frozen_at
+    assert replacement.acceptance.frozen_at != "2026-01-01T00:00:00"
+    assert replacement.acceptance.manifest_hash
+    assert replacement.acceptance.manifest_hash != task.acceptance.manifest_hash
+    assert replacement.recovery_context["interactive_discovery"] == {"url": "https://target.test/ui"}
+    assert replacement.recovery_context["supplemental_inventory"] == {"target": "https://target.test"}
+    for key in ("authentication_setup", "execution_gaps", "interactive_limit_evidence",
+                "frozen_execution_gap_identities", "execution_evidence_receipts"):
+        assert key not in replacement.recovery_context
+
+
+def test_interactive_replacement_preserves_frozen_at_when_limits_equal(monkeypatch):
+    task = _interactive_task(limits={"max_depth": 2, "max_items": 500, "max_duration_minutes": 5,
+                                     "max_elapsed_duration_minutes": 30})
+    task = replace(task, acceptance=replace(task.acceptance, frozen_at="2026-01-01T00:00:00"))
+    controller, state, plan = _replacement_controller(monkeypatch, [task], _old_and_new_credentials())
+    controller._reconcile_credential_replacements(plan)
+    replacement = next(item for item in state.list_tasks() if item.replacement_of == "interactive-1")
+    assert replacement.acceptance.frozen_at == "2026-01-01T00:00:00"
+
+
+def test_originals_supersede_only_after_replacement_done(monkeypatch):
+    controller, state, plan = _replacement_controller(monkeypatch, [_soft_task()], _old_and_new_credentials())
+    controller._reconcile_credential_replacements(plan)
+    replacement = next(item for item in state.list_tasks() if item.replacement_of == "soft-1")
+    assert not controller._reconcile_superseded_tasks(1)
+    assert next(item for item in state.list_tasks() if item.task_uid == "soft-1").status == "partial_failure"
+    state.store_task(replace(replacement, status="done"))
+    assert controller._reconcile_superseded_tasks(1)
+    assert next(item for item in state.list_tasks() if item.task_uid == "soft-1").status == "superseded"
+
+
+def test_anonymous_provisioning_and_hypothesis_tasks_untouched(monkeypatch):
+    anonymous = replace(_soft_task("anonymous-1"), auth_context={"mode": "unauthenticated", "credential_ids": []},
+                        recovery_context={"authentication_requirement": {"comparison": "none", "roles": []},
+                                          "authentication_setup": {"status": "unavailable",
+                                                                   "reason": "no_eligible_credentials",
+                                                                   "credential_ids": []}})
+    provisioning = replace(_soft_task("provisioning-1"),
+                           recovery_context={**_soft_task().recovery_context,
+                                             "conditional_phase": {"kind": "credential_provisioning"}})
+    hypothesis_acceptance = AcceptanceContract(
+        mode="outcome",
+        basis=AcceptanceBasis(kind="procedure", description="Hypothesis generation",
+                              source_refs=["target:target-1", "plan:phase-1"],
+                              procedure={"methods": ["analyze"], "limits": {"max_items": 1},
+                                         "stop_condition": "first_limit_reached",
+                                         "gap_policy": "record_unassessed", "output_kind": "artifact"}),
+        criteria=[AcceptanceCriterion(id="hypotheses", description="Generate hypotheses",
+                                      evidence_requirements=[EvidenceRequirement(kind="hypothesis_set"),
+                                                             EvidenceRequirement(kind="artifact")])],
+    )
+    hypothesis = Task(task_uid="hypothesis-1", title="Hypotheses", objective="Generate hypotheses",
+                      acceptance=hypothesis_acceptance, phase=1, status="partial_failure",
+                      auth_context={"mode": "authenticated", "credential_ids": ["old-1"]},
+                      recovery_context={"authentication_requirement": {"comparison": "none", "roles": ["user"]},
+                                        "authentication_setup": {"status": "failed", "reason": "worker_error",
+                                                                 "credential_ids": ["old-1"]}})
+    controller, state, plan = _replacement_controller(
+        monkeypatch, [anonymous, provisioning, hypothesis], _old_and_new_credentials())
+    controller._reconcile_credential_replacements(plan)
+    assert not [item for item in state.list_tasks() if item.replacement_of]
+
+
+def test_pre_selection_ids_preserved_on_selection_error(monkeypatch):
+    task = Task(
+        task_uid="pre-selection-1", title="Explore", objective="Explore", phase=1, status="active",
+        auth_context={"mode": "authenticated", "credential_ids": ["old-1"]},
+        recovery_context={"validation_auth_context": {"credential_ids": ["old-1", "other-1"]}},
+    )
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(), budget=BudgetConfig(max_duration_minutes=60),
+        state_store=FakeState(_plan(), tasks=[task]),
+    )
+    monkeypatch.setattr(controller, "_authentication_agent_tool_names",
+                        lambda *_args: ["capture_browser_authenticated_context"])
+    monkeypatch.setattr(controller, "_authentication_setup_request",
+                        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+                            workflow_mod.AuthenticationSelectionError("frozen_credentials_unavailable")))
+    result = controller._run_authentication_agent(_plan(), task)
+    assert result.status == "unavailable"
+    stored = controller.state.tasks[0]
+    setup = stored.recovery_context["authentication_setup"]
+    assert setup["pre_selection_credential_ids"] == ["old-1", "other-1"]
+    assert setup["credential_ids"] == []
+
+
+def test_record_authentication_setup_pre_selection_only_on_failure(monkeypatch):
+    task = _soft_task("record-1")
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(), budget=BudgetConfig(max_duration_minutes=60),
+        state_store=FakeState(_plan(), tasks=[task]),
+    )
+    controller._record_authentication_setup(
+        task, workflow_mod.AuthenticationSetupResult("unavailable", reason="no_eligible_credentials"),
+        pre_selection_credential_ids=["old-1", "old-1"])
+    setup = controller.state.tasks[0].recovery_context["authentication_setup"]
+    assert setup["pre_selection_credential_ids"] == ["old-1"]
+    controller._record_authentication_setup(
+        task, workflow_mod.AuthenticationSetupResult("established", ("new-1",)),
+        pre_selection_credential_ids=["old-1"])
+    assert "pre_selection_credential_ids" not in controller.state.tasks[0].recovery_context["authentication_setup"]
+
+
+def test_setup_request_prefers_marker_preferred_credential(monkeypatch):
+    task = replace(_soft_task("preferred-1", status="pending"), auth_context={},
+                   recovery_context={"authentication_requirement": {"comparison": "none", "roles": ["user"]},
+                                     "credential_replacement": {"preferred_credential_id": "new-1"}})
+    credentials = [_replacement_credential("aaa-1", "valid", "2026-12-22T00:00:00"),
+                   _replacement_credential("new-1", "valid", "2026-12-23T00:00:00", supersedes="old-1",
+                                           account="new-one")]
+    controller, _state, plan = _replacement_controller(monkeypatch, [task], credentials)
+    monkeypatch.setattr(workflow_mod, "authentication_context_is_valid", lambda *_args, **_kwargs: False)
+    assert controller._authentication_setup_request(plan, task).credentials[0]["credential_id"] == "new-1"
+
+
+def test_workflow_state_store_rebinds_objective_tasks_and_rejects_invalid(monkeypatch):
+    source = Task(task_uid="objective-source", title="Validate objective", objective="Validate objective",
+                  phase=1, status="active", kind="objective_validation", reference_id="objective-1")
+    replacement = replace(source, task_uid="objective-replacement", replacement_of=source.task_uid)
+    stored = []
+    patches = []
+    client = SimpleNamespace(
+        store_task=lambda *, task: stored.append(task),
+        rebind_objective_verification_task=lambda *_args: False,
+        patch_task=lambda **kwargs: patches.append(kwargs) or replacement,
+    )
+    monkeypatch.setattr(WorkflowStateStore, "client", property(lambda _store: client))
+    store = WorkflowStateStore("OP_TEST")
+    with pytest.raises(ValueError, match="objective-validation"):
+        store.rebind_objective_verification_task(replace(source, kind="standard"), replacement)
+    with pytest.raises(ValueError, match="must retain"):
+        store.rebind_objective_verification_task(source, replace(replacement, reference_id="objective-2"))
+    assert not store.rebind_objective_verification_task(source, replacement)
+    assert stored == [replacement]
+    assert patches[0]["status"] == "superseded"
+
+
+def test_non_matrix_comparison_clone_supersedes_only_when_stored(monkeypatch):
+    task = Task(
+        task_uid="tenant-1", title="Tenant comparison", objective="Compare tenants",
+        acceptance=_acceptance("tenant-crit"), phase=1, status="partial_failure",
+        auth_context={"mode": "authenticated", "credential_ids": ["old-1"]},
+        recovery_context={"phase_task_contract": {"workstream": "tenant_comparison"},
+                          "authentication_requirement": {"comparison": "tenant", "roles": ["user"]},
+                          "authentication_setup": {"status": "unavailable",
+                                                   "reason": "tenant_comparison_credentials_unavailable",
+                                                   "credential_ids": ["old-1"]}},
+    )
+    controller, state, plan = _replacement_controller(monkeypatch, [task], [])
+    controller._phase_task_contract = lambda _phase: SimpleNamespace(
+        authentication_matrix_workstreams={}, authentication_comparison_workstreams={"tenant_comparison"})
+    monkeypatch.setattr(controller, "_emit_task_done", lambda _task: None)
+    controller._reconcile_authentication_comparisons(plan, plan.phases[0])
+    replacements = [item for item in state.list_tasks() if item.replacement_of == "tenant-1"]
+    assert len(replacements) == 1
+    assert replacements[0].auth_context == {}
+    assert replacements[0].recovery_context["authentication_requirement"] == {"comparison": "tenant", "roles": ["user"]}
+    assert next(item for item in state.list_tasks() if item.task_uid == "tenant-1").status == "superseded"
+    controller._reconcile_authentication_comparisons(plan, plan.phases[0])
+    assert len([item for item in state.list_tasks() if item.replacement_of == "tenant-1"]) == 1
+
+
+def test_credential_replacement_fails_closed_without_successor(monkeypatch):
+    controller, state, plan = _replacement_controller(
+        monkeypatch, [_soft_task()], [_replacement_credential("old-1", "invalid", "2026-12-20T00:00:00")])
+    controller._reconcile_credential_replacements(plan)
+    assert not [item for item in state.list_tasks() if item.replacement_of == "soft-1"]
+    assert next(item for item in state.list_tasks() if item.task_uid == "soft-1").status == "partial_failure"
+
+
+def test_credential_replacement_skips_when_credential_store_fails(monkeypatch):
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(), budget=BudgetConfig(max_duration_minutes=60),
+        state_store=FakeState(_replacement_plan(), tasks=[_soft_task()]),
+    )
+    monkeypatch.setattr(workflow_mod, "_get_database_store", Mock(side_effect=RuntimeError("store unavailable")))
+    controller._reconcile_credential_replacements(_replacement_plan())
+    assert len(controller.state.list_tasks()) == 1

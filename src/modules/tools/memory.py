@@ -703,7 +703,7 @@ class DiscoveryProcedure:
                 raise ValueError("discovery procedure limits must be positive integers")
             limits[name] = value
         if ("max_elapsed_duration_minutes" in limits
-                and limits["max_elapsed_duration_minutes"] < limits.get("max_duration_minutes", 2)):
+                and limits["max_elapsed_duration_minutes"] < limits.get("max_duration_minutes", 5)):
             raise ValueError("hard elapsed duration must be at least the base duration")
         if self.stop_condition != "first_limit_reached":
             raise ValueError("discovery procedure stop_condition must be first_limit_reached")
@@ -1640,6 +1640,14 @@ class ApplicationStore(Protocol):
         replacement_task_uid: str,
     ) -> bool: ...
 
+    def rebind_objective_verification_task(
+        self,
+        operation_id: str,
+        candidate_uid: str,
+        expected_task_uid: str,
+        replacement_task_uid: str,
+    ) -> bool: ...
+
     def create_mfa_challenge(
         self,
         operation_id: str,
@@ -1749,6 +1757,7 @@ class SQLiteApplicationStore:
         "get_finding_evidence_receipts",
         "link_finding_source_task",
         "rebind_finding_verification_task",
+        "rebind_objective_verification_task",
         "store_finding_validation",
         "update_finding_taxonomy_annotation",
         "update_finding_attack_enrichment",
@@ -4184,6 +4193,31 @@ class SQLiteApplicationStore:
                     self.logical_target,
                     operation_id,
                     finding_uid,
+                    expected_task_uid,
+                ),
+            )
+        return cursor.rowcount == 1
+
+    def rebind_objective_verification_task(
+        self,
+        operation_id: str,
+        candidate_uid: str,
+        expected_task_uid: str,
+        replacement_task_uid: str,
+    ) -> bool:
+        """Atomically transfer an unresolved objective's verification-task ownership."""
+
+        with self._lock, closing(self._connect()) as conn, conn:
+            cursor = conn.execute(
+                "UPDATE objective_validation_records SET verification_task_uid = ?, updated_at = ? "
+                "WHERE logical_target = ? AND operation_id = ? AND candidate_uid = ? "
+                "AND verification_task_uid = ? AND resolution IS NULL AND validation_data IS NULL",
+                (
+                    replacement_task_uid,
+                    datetime.now().isoformat(),
+                    self.logical_target,
+                    operation_id,
+                    candidate_uid,
                     expected_task_uid,
                 ),
             )
@@ -11127,6 +11161,14 @@ def build_record_task_acceptance_tool(
     non_finding_refs = [reference for reference in eligible_evidence_refs if not reference.startswith("finding:")]
     eligible_evidence_refs = [*task_finding_refs, *non_finding_refs[:8]]
     finding_refs_text = ", ".join(task_finding_refs) or "none"
+    from modules.tools.execution_gaps import _is_gap_assignment, assigned_identities
+
+    assigned_gap_identities_text = ""
+    if _is_gap_assignment(task):
+        assigned_gap_identities_text = (
+            f" For this task, the assigned identities for execution_gaps: "
+            f"{sorted(assigned_identities(task))}. Use exactly one of these values as `identity`."
+        )
 
     def record_task_acceptance(
         status: str,
@@ -11349,7 +11391,7 @@ references that the acceptance represents.
     requirement and item_id must be one of its frozen item IDs, or its exact subject_ref when it has none;
     invented item IDs are rejected. Identity is a bound credential ID,
     anonymous for baseline mapping, or role:<name> if an assigned role has no bound credential.
-    Never claim execution for a recorded gap.
+    Never claim execution for a recorded gap.{assigned_gap_identities_text}
     Successfully recorded results are immutable. Their concrete summaries and evidence references are automatically
     published as one operation observation for later task-prompt selection. A publication warning does not invalidate
     the acceptance ledger.
@@ -12227,6 +12269,21 @@ class QdrantMemoryClient:
         return _get_database_store().rebind_finding_verification_task(
             _operation_id(),
             finding_uid,
+            expected_task_uid,
+            replacement_task_uid,
+        )
+
+    def rebind_objective_verification_task(
+        self,
+        candidate_uid: str,
+        expected_task_uid: str,
+        replacement_task_uid: str,
+    ) -> bool:
+        """Transfer an unresolved objective's verification ownership to its replacement task."""
+
+        return _get_database_store().rebind_objective_verification_task(
+            _operation_id(),
+            candidate_uid,
             expected_task_uid,
             replacement_task_uid,
         )

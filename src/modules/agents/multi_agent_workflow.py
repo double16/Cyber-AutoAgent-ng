@@ -1080,6 +1080,24 @@ class WorkflowStateStore:
             )
         return rebound
 
+    def rebind_objective_verification_task(self, task: Task, replacement: Task) -> bool:
+        """Store a successor and transfer its unresolved objective-validation ownership."""
+
+        if task.kind != "objective_validation" or replacement.kind != "objective_validation":
+            raise ValueError("objective verification rebinding requires objective-validation tasks")
+        if not task.reference_id or replacement.reference_id != task.reference_id:
+            raise ValueError("objective verification replacement must retain its objective reference")
+        self.store_task(replacement)
+        rebind = getattr(self.client, "rebind_objective_verification_task", None)
+        rebound = bool(rebind(task.reference_id, task.task_uid, replacement.task_uid)) if callable(rebind) else False
+        if not rebound:
+            self.mark_task(
+                replacement,
+                "superseded",
+                "Objective verification ownership was already transferred to another task.",
+            )
+        return rebound
+
     def list_objective_validation_records(self) -> list[dict[str, Any]]:
         list_records = getattr(self.client, "list_objective_validation_records", None)
         return list_records() if callable(list_records) else []
@@ -2723,6 +2741,7 @@ class MultiAgentWorkflowController:
                 plan = self._bind_hypothesis_inventory(plan, phase)
                 phase = next(item for item in plan.phases if item.id == phase.id)
 
+            self._reconcile_credential_replacements(plan)
             self._claim_finding_validation_tasks(phase)
             self._recover_missing_finding_validation_tasks(phase)
             self._reconcile_authentication_comparisons(plan, phase)
@@ -3362,6 +3381,490 @@ class MultiAgentWorkflowController:
                 ",".join(self._task_label(replacement) for replacement in replacements),
             )
         return reconciled
+
+    MAX_CREDENTIAL_REPLACEMENT_ATTEMPTS = 2
+
+    @staticmethod
+    def _credential_replacement_uid(parent_uid: str, pairs: tuple[tuple[str, str], ...]) -> str:
+        """Deterministic replacement UID keyed on parent and invalid->successor pairs."""
+
+        ordered = tuple(sorted(pairs))
+        key = (
+            f"{parent_uid}|{ordered[0][0]}|{ordered[0][1]}"
+            if len(ordered) == 1
+            else f"{parent_uid}|" + ",".join(f"{invalid}->{successor}" for invalid, successor in ordered)
+        )
+        return f"credential-replacement:{hashlib.sha256(key.encode()).hexdigest()[:16]}"
+
+    @staticmethod
+    def _credential_created_sort_key(record: dict[str, Any]) -> tuple[datetime, str]:
+        try:
+            parsed = datetime.fromisoformat(str(record.get("created_at") or "").replace("Z", "+00:00"))
+        except ValueError:
+            parsed = datetime.min.replace(tzinfo=UTC)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=UTC)
+        return parsed, str(record.get("credential_id") or "")
+
+    def _sorted_credential_records(self, records: Any) -> list[dict[str, Any]]:
+        usable = [record for record in (records or []) if isinstance(record, dict) and record.get("credential_id")]
+        return sorted(usable, key=self._credential_created_sort_key)
+
+    def _successor_for_predecessor(
+        self, predecessor: dict[str, Any], records: list[dict[str, Any]], used: set[str],
+    ) -> dict[str, Any] | None:
+        candidates = [
+            record for record in records
+            if record.get("status") in {"unknown", "pending", "valid"}
+            and record.get("credential_id") not in {predecessor.get("credential_id"), *used}
+            and str(record.get("role") or "") == str(predecessor.get("role") or "")
+            and canonicalize_credential_target(str(record.get("target") or ""))
+            == canonicalize_credential_target(str(predecessor.get("target") or ""))
+        ]
+        if not candidates:
+            return None
+        preferred = [record for record in candidates
+                     if record.get("supersedes_credential_id") == predecessor.get("credential_id")]
+        pool = preferred or candidates
+        return max(pool, key=self._credential_created_sort_key)
+
+    @staticmethod
+    def _credential_replacement_marker(
+        parent_uid: str, pairs: tuple[tuple[str, str], ...], predecessors_by_id: dict[str, dict[str, Any]],
+    ) -> dict[str, Any]:
+        ordered = tuple(sorted(pairs))
+        first_predecessor = predecessors_by_id.get(ordered[0][0], {}) if ordered else {}
+        marker: dict[str, Any] = {
+            "parent_task_uid": parent_uid,
+            "invalid_credential_id": ordered[0][0] if len(ordered) == 1 else None,
+            "invalid_credential_ids": [invalid for invalid, _successor in ordered],
+            "successor_credential_id": ordered[0][1] if len(ordered) == 1 else None,
+            "successor_credential_ids": [successor for _invalid, successor in ordered],
+            "preferred_credential_id": ordered[0][1] if len(ordered) == 1 else None,
+            "preferred_credential_ids": [successor for _invalid, successor in ordered],
+        }
+        if first_predecessor:
+            marker.update({
+                "target": str(first_predecessor.get("target") or ""),
+                "role": str(first_predecessor.get("role") or ""),
+            })
+        return marker
+
+    def _existing_credential_replacements(
+        self, parent_uid: str, pairs: tuple[tuple[str, str], ...],
+    ) -> list[Task]:
+        uid = self._credential_replacement_uid(parent_uid, pairs)
+        invalid_ids = {invalid for invalid, _successor in pairs}
+        successor_ids = {successor for _invalid, successor in pairs}
+        existing: list[Task] = []
+        for task in self.state.list_tasks():
+            if task.status == "replanned":
+                continue
+            if task.task_uid == uid:
+                existing.append(task)
+                continue
+            marker = task.recovery_context.get("credential_replacement", {})
+            if not isinstance(marker, dict) or marker.get("parent_task_uid") != parent_uid:
+                continue
+            marker_invalid = set(marker.get("invalid_credential_ids") or (
+                [marker["invalid_credential_id"]] if marker.get("invalid_credential_id") else []))
+            marker_successor = set(marker.get("successor_credential_ids") or (
+                [marker["successor_credential_id"]] if marker.get("successor_credential_id") else []))
+            if marker_invalid == invalid_ids and marker_successor == successor_ids:
+                existing.append(task)
+        return existing
+
+    @staticmethod
+    def _credential_replacement_attempt_count(task: Task) -> int:
+        """Durable attempt count for a replacement; a missing marker counts as one attempt."""
+
+        marker = task.recovery_context.get("credential_replacement", {})
+        if not isinstance(marker, dict):
+            return 1
+        try:
+            value = int(marker.get("attempt_count"))
+        except (TypeError, ValueError):
+            return 1
+        return value if value >= 1 else 1
+
+    def _next_credential_replacement_attempt(
+        self, parent_uid: str, pairs: tuple[tuple[str, str], ...],
+    ) -> int:
+        existing = self._existing_credential_replacements(parent_uid, pairs)
+        if not existing:
+            return 1
+        return max(self._credential_replacement_attempt_count(task) for task in existing) + 1
+
+    def _credential_replacement_blocked(
+        self, parent_uid: str, pairs: tuple[tuple[str, str], ...], *, allow_superseded_retry: bool = False,
+    ) -> bool:
+        existing = self._existing_credential_replacements(parent_uid, pairs)
+        if any(task.status != "superseded" for task in existing):
+            return True
+        if not existing:
+            return False
+        if not allow_superseded_retry:
+            return True
+        # store_task upserts by deterministic UID, so len(existing) stays 1 across
+        # retries; the durable attempt_count in the superseded marker is the cap.
+        return len(existing) >= self.MAX_CREDENTIAL_REPLACEMENT_ATTEMPTS or any(
+            self._credential_replacement_attempt_count(task) >= self.MAX_CREDENTIAL_REPLACEMENT_ATTEMPTS
+            for task in existing
+        )
+
+    @staticmethod
+    def _is_hypothesis_generation_task(plan: OperationPlan, phase: PlanPhase, task: Task) -> bool:
+        return (
+            MultiAgentWorkflowController._is_hypothesis_producer(task)
+            or MultiAgentWorkflowController._task_planning_workstream(task) == "hypothesis_generation"
+            or (phase.produces_hypotheses and task.phase == phase.id)
+        )
+
+    @staticmethod
+    def _validated_authentication_requirement(task: Task) -> AuthenticationRequirement | None:
+        raw = task.recovery_context.get("authentication_requirement", {})
+        if not isinstance(raw, dict):
+            return None
+        try:
+            requirement = AuthenticationRequirement.model_validate(raw)
+        except Exception:
+            return None
+        return requirement if requirement.roles or requirement.comparison != "none" else None
+
+    @staticmethod
+    def _detected_credential_ids(task: Task, *, include_validation: bool = False) -> list[str]:
+        ids: list[str] = []
+        sources: list[Any] = [task.auth_context if isinstance(task.auth_context, dict) else {}]
+        setup = task.recovery_context.get("authentication_setup", {})
+        if isinstance(setup, dict):
+            sources.append(setup)
+            sources.append({"credential_ids": setup.get("pre_selection_credential_ids", [])})
+        if include_validation:
+            binding = task.recovery_context.get("validation_auth_context", {})
+            if isinstance(binding, dict):
+                sources.append(binding)
+        for source in sources:
+            if isinstance(source, dict):
+                ids.extend(str(item).strip() for item in source.get("credential_ids", []) if str(item).strip())
+        return list(dict.fromkeys(ids))
+
+    @staticmethod
+    def _resolved_credential_targets(plan: OperationPlan, task: Task) -> set[str]:
+        if task.target_scope == "subset" and task.target_ids:
+            selected = [target for target in plan.targets if target.target_id in set(task.target_ids)]
+        else:
+            selected = list(plan.targets)
+        return {canonicalize_credential_target(str(target.value)) for target in selected if str(target.value)}
+
+    def _lineage_fallback_predecessors(
+        self, plan: OperationPlan, task: Task, predecessors: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        if task.status not in {"partial_failure", "blocked"}:
+            return []
+        requirement = self._validated_authentication_requirement(task)
+        if requirement is None:
+            return []
+        setup = task.recovery_context.get("authentication_setup", {})
+        reason = str(setup.get("reason") or "") if isinstance(setup, dict) else ""
+        if reason not in {
+            "frozen_credentials_unavailable", "no_eligible_credentials", "required_role_credentials_unavailable",
+        } and not reason.endswith("_comparison_credentials_unavailable"):
+            return []
+        targets = self._resolved_credential_targets(plan, task)
+        return [
+            record for record in predecessors
+            if canonicalize_credential_target(str(record.get("target") or "")) in targets
+            and str(record.get("role") or "") in requirement.roles
+        ]
+
+    def _validation_record_unresolved(self, task: Task) -> bool:
+        if not task.reference_id:
+            return False
+        if task.kind == "finding_validation":
+            records = self.state.list_finding_records()
+            record = next((item for item in records if item.get("finding_uid") == task.reference_id), None)
+        elif task.kind == "objective_validation":
+            records = self.state.list_objective_validation_records()
+            record = next((item for item in records if item.get("candidate_uid") == task.reference_id), None)
+        else:
+            return False
+        return bool(
+            record and record.get("verification_task_uid") == task.task_uid
+            and not record.get("resolution") and not record.get("validation_data")
+        )
+
+    def _create_credential_replacement(
+        self, task: Task, pairs: tuple[tuple[str, str], ...], context: dict[str, Any],
+        auth_context: dict[str, Any], *, acceptance: Any = None, allow_superseded_retry: bool = False,
+    ) -> Task | None:
+        if self._credential_replacement_blocked(task.task_uid, pairs, allow_superseded_retry=allow_superseded_retry):
+            return None
+        marker = context.get("credential_replacement")
+        if isinstance(marker, dict):
+            context = {
+                **context,
+                "credential_replacement": {
+                    **marker,
+                    "attempt_count": self._next_credential_replacement_attempt(task.task_uid, pairs),
+                },
+            }
+        replacement = replace(
+            task,
+            task_uid=self._credential_replacement_uid(task.task_uid, pairs),
+            status="pending", status_reason=None, created_at=None, updated_at=None,
+            evidence=list(task.evidence), acceptance=acceptance or task.acceptance,
+            auth_context=auth_context, replacement_of=task.task_uid,
+            supersedes_criteria=[criterion.id for criterion in task.acceptance.criteria],
+            recovery_context=context,
+        )
+        return self.state.store_task(replacement)
+
+    def _create_soft_credential_replacement(
+        self, task: Task, pairs: tuple[tuple[str, str], ...],
+        predecessors_by_id: dict[str, dict[str, Any]],
+    ) -> Task | None:
+        ordered = tuple(sorted(pairs))
+        if self._credential_replacement_blocked(task.task_uid, ordered):
+            return None
+        context = self._replacement_assignment_context(task)
+        requirement = self._validated_authentication_requirement(task)
+        if requirement is not None:
+            context["authentication_requirement"] = requirement.model_dump()
+        else:
+            roles = sorted({
+                str(predecessors_by_id.get(invalid, {}).get("role") or "").strip()
+                for invalid, _successor in ordered
+            } - {""})
+            context["authentication_requirement"] = {"comparison": "none", "roles": roles}
+        context["credential_replacement"] = self._credential_replacement_marker(
+            task.task_uid, ordered, predecessors_by_id,
+        )
+        return self._create_credential_replacement(task, ordered, context, {})
+
+    def _create_frozen_credential_replacement(
+        self, task: Task, predecessors_by_id: dict[str, dict[str, Any]],
+        records: list[dict[str, Any]], records_by_id: dict[str, dict[str, Any]],
+    ) -> bool:
+        binding = task.recovery_context.get("validation_auth_context", {})
+        if not isinstance(binding, dict):
+            return False
+        frozen_ids = list(dict.fromkeys(
+            str(item).strip() for item in binding.get("credential_ids", []) if str(item).strip()))
+        invalid_ids = [credential_id for credential_id in frozen_ids if credential_id in predecessors_by_id]
+        if not invalid_ids:
+            return False
+        used: set[str] = set()
+        substituted: dict[str, str] = {}
+        for credential_id in invalid_ids:
+            successor = self._successor_for_predecessor(predecessors_by_id[credential_id], records, used)
+            if successor is None:
+                return False
+            substituted[credential_id] = str(successor["credential_id"])
+            used.add(str(successor["credential_id"]))
+        new_ids = [substituted.get(credential_id, credential_id) for credential_id in frozen_ids]
+        pairs = tuple(sorted((credential_id, substituted[credential_id]) for credential_id in invalid_ids))
+        if self._credential_replacement_blocked(task.task_uid, pairs, allow_superseded_retry=True):
+            return False
+        new_binding = {
+            "mode": str(binding.get("mode") or "authenticated"),
+            "credential_ids": new_ids,
+            "target_scope": binding.get("target_scope") or task.target_scope,
+            "target_ids": list(binding.get("target_ids") or task.target_ids),
+        }
+        if "source_task_uid" in binding:
+            new_binding["source_task_uid"] = binding["source_task_uid"]
+        roles: set[str] = set()
+        accounts: set[str] = set()
+        tenants: set[str] = set()
+        for credential_id in new_ids:
+            record = records_by_id.get(credential_id, {})
+            roles.update(str(record.get("role") or "") for _ in [0] if str(record.get("role") or "").strip())
+            accounts.update(str(record.get("account_label") or "")
+                            for _ in [0] if str(record.get("account_label") or "").strip())
+            tenants.update(str(record.get("tenant_label") or "")
+                           for _ in [0] if str(record.get("tenant_label") or "").strip())
+        new_auth_context = {
+            "mode": "authenticated", "credential_ids": new_ids,
+            "roles": sorted(roles), "account_labels": sorted(accounts), "tenant_labels": sorted(tenants),
+        }
+        context = self._replacement_assignment_context(task)
+        context["validation_auth_context"] = new_binding
+        context["credential_replacement"] = {
+            **self._credential_replacement_marker(task.task_uid, pairs, predecessors_by_id),
+            "attempt_count": self._next_credential_replacement_attempt(task.task_uid, pairs),
+        }
+        replacement = replace(
+            task, task_uid=self._credential_replacement_uid(task.task_uid, pairs), status="pending",
+            status_reason=None, created_at=None, updated_at=None, evidence=list(task.evidence),
+            auth_context=new_auth_context, replacement_of=task.task_uid,
+            supersedes_criteria=[criterion.id for criterion in task.acceptance.criteria],
+            recovery_context=context,
+        )
+        if task.kind == "finding_validation":
+            return bool(self.state.rebind_finding_verification_task(task, replacement))
+        if task.kind == "objective_validation":
+            return bool(self.state.rebind_objective_verification_task(task, replacement))
+        return False
+
+    def _create_interactive_credential_replacement(
+        self, task: Task, pairs: tuple[tuple[str, str], ...],
+        predecessors_by_id: dict[str, dict[str, Any]],
+    ) -> Task | None:
+        from modules.tools.execution_gaps import withheld_execution_reason
+
+        if task.status != "partial_failure" or not isinstance(task.recovery_context.get("interactive_discovery"), dict):
+            return None
+        if not task.recovery_context.get("execution_gaps") or not task.recovery_context.get(
+            "interactive_limit_evidence"):
+            return None
+        if not withheld_execution_reason(task):
+            return None
+        if self._credential_replacement_blocked(task.task_uid, pairs):
+            return None
+        context = self._replacement_assignment_context(task)
+        context["interactive_discovery"] = deepcopy(task.recovery_context["interactive_discovery"])
+        context["credential_replacement"] = self._credential_replacement_marker(
+            task.task_uid, pairs, predecessors_by_id)
+        acceptance = task.acceptance
+        procedure = task.acceptance.basis.procedure
+        if procedure is not None:
+            default_limits = {"max_depth": 2, "max_items": 500, "max_duration_minutes": 5,
+                             "max_elapsed_duration_minutes": 30}
+            if procedure.limits != default_limits:
+                acceptance = replace(
+                    task.acceptance,
+                    basis=replace(task.acceptance.basis, procedure=replace(procedure, limits=default_limits)),
+                    frozen_at="", manifest_hash="",
+                )
+        return self._create_credential_replacement(task, pairs, context, {}, acceptance=acceptance)
+
+    def _create_comparison_credential_replacement(
+        self, task: Task, pairs: tuple[tuple[str, str], ...],
+        predecessors_by_id: dict[str, dict[str, Any]],
+    ) -> Task | None:
+        if self._credential_replacement_blocked(task.task_uid, pairs):
+            return None
+        context = self._replacement_assignment_context(task)
+        context["credential_replacement"] = self._credential_replacement_marker(
+            task.task_uid, pairs, predecessors_by_id)
+        return self._create_credential_replacement(task, pairs, context, {})
+
+    def _reconcile_credential_replacements(self, plan: OperationPlan) -> None:
+        """Create successor-bound replacements for tasks bound to replaced credentials.
+
+        Precedence is frozen validation, then comparison, then interactive,
+        then soft binding. Originals are never mutated in place and are
+        superseded only through the existing replacement reconciliation,
+        except where comparison-template expansion already handles them.
+        """
+
+        try:
+            store = _get_database_store()
+            raw_records = store.list_credentials(
+                self.runtime.operation_id,
+                statuses=("unknown", "pending", "valid", "invalid", "expired", "revoked", "retired"),
+            )
+        except Exception as error:
+            self._log_workflow("credential replacement reconcile skipped reason=%s", self._short(error))
+            return
+        records = self._sorted_credential_records(raw_records)
+        predecessors = [record for record in records if record.get("status") in {"invalid", "retired"}]
+        if not predecessors:
+            return
+        predecessors_by_id = {str(record["credential_id"]): record for record in predecessors}
+        records_by_id = {str(record["credential_id"]): record for record in records}
+        for phase in plan.phases:
+            for task in list(self.state.list_tasks(phase=phase.id)):
+                if task.status in {"done", "superseded", "replanned"}:
+                    continue
+                if self._is_credential_provisioning_task(task):
+                    continue
+                if self._is_hypothesis_generation_task(plan, phase, task):
+                    continue
+                if isinstance(task.auth_context, dict) and task.auth_context.get("mode") == "unauthenticated":
+                    continue
+                binding = task.recovery_context.get("validation_auth_context", {})
+                if task.kind in {"finding_validation", "objective_validation"} and isinstance(binding, dict) and any(
+                    str(item) in predecessors_by_id for item in binding.get("credential_ids", [])
+                ):
+                    if task.status in {"pending", "partial_failure", "blocked"} and self._validation_record_unresolved(
+                        task):
+                        self._create_frozen_credential_replacement(task, predecessors_by_id, records, records_by_id)
+                    continue
+                detected = [credential_id for credential_id in self._detected_credential_ids(task)
+                            if credential_id in predecessors_by_id]
+                requirement = self._validated_authentication_requirement(task)
+                if (detected and requirement is not None and requirement.comparison != "none"
+                        and task.status != "pending"):
+                    setup = task.recovery_context.get("authentication_setup", {})
+                    if task.status == "partial_failure" or (
+                        task.status == "active" and isinstance(setup, dict) and setup):
+                        contract = None
+                        try:
+                            contract = self._phase_task_contract(phase)
+                        except Exception:
+                            contract = None
+                        matrix_workstreams = getattr(contract, "authentication_matrix_workstreams", None) or {}
+                        if self._task_planning_workstream(task) not in matrix_workstreams:
+                            used: set[str] = set()
+                            pairs: list[tuple[str, str]] = []
+                            for credential_id in sorted(set(detected)):
+                                successor = self._successor_for_predecessor(
+                                    predecessors_by_id[credential_id], records, used)
+                                if successor is None:
+                                    pairs = []
+                                    break
+                                used.add(str(successor["credential_id"]))
+                                pairs.append((credential_id, str(successor["credential_id"])))
+                            if pairs:
+                                self._create_comparison_credential_replacement(
+                                    task, tuple(sorted(pairs)), predecessors_by_id)
+                        continue
+                if detected and task.status == "partial_failure" and isinstance(
+                    task.recovery_context.get("interactive_discovery"), dict,
+                ) and task.recovery_context.get("execution_gaps") and task.recovery_context.get(
+                    "interactive_limit_evidence",
+                ):
+                    used = set()
+                    pairs = []
+                    for credential_id in sorted(set(detected)):
+                        successor = self._successor_for_predecessor(predecessors_by_id[credential_id], records, used)
+                        if successor is None:
+                            pairs = []
+                            break
+                        used.add(str(successor["credential_id"]))
+                        pairs.append((credential_id, str(successor["credential_id"])))
+                    if pairs:
+                        self._create_interactive_credential_replacement(task, tuple(sorted(pairs)), predecessors_by_id)
+                    continue
+                if detected and task.status in {"partial_failure", "blocked"}:
+                    used = set()
+                    pairs = []
+                    for credential_id in sorted(set(detected)):
+                        successor = self._successor_for_predecessor(predecessors_by_id[credential_id], records, used)
+                        if successor is None:
+                            continue
+                        used.add(str(successor["credential_id"]))
+                        pairs.append((credential_id, str(successor["credential_id"])))
+                    if pairs:
+                        self._create_soft_credential_replacement(
+                            task, tuple(sorted(pairs)), predecessors_by_id)
+                    continue
+                if task.status in {"partial_failure", "blocked"}:
+                    used = set()
+                    pairs = []
+                    predecessors_by_fallback_id = {}
+                    for predecessor in self._lineage_fallback_predecessors(plan, task, predecessors):
+                        successor = self._successor_for_predecessor(predecessor, records, used)
+                        if successor is None:
+                            continue
+                        used.add(str(successor["credential_id"]))
+                        invalid_id = str(predecessor["credential_id"])
+                        pairs.append((invalid_id, str(successor["credential_id"])))
+                        predecessors_by_fallback_id[invalid_id] = predecessor
+                    if pairs:
+                        self._create_soft_credential_replacement(
+                            task, tuple(sorted(pairs)), predecessors_by_fallback_id)
 
     def _workflow_coverage_summary(self, plan: OperationPlan) -> list[dict[str, Any]]:
         """Return deterministic per-phase task and frozen-inventory coverage counts."""
@@ -6293,10 +6796,14 @@ class MultiAgentWorkflowController:
                 },
             })
         if self._authentication_agent_tool_names(task):
+            pre_selection_ids = self._pre_selection_credential_ids(task)
             try:
                 self._authentication_setup_request(plan, task)
             except AuthenticationSelectionError as error:
-                self._record_authentication_setup(task, AuthenticationSetupResult("unavailable", reason=str(error)))
+                self._record_authentication_setup(
+                    task, AuthenticationSetupResult("unavailable", reason=str(error)),
+                    pre_selection_credential_ids=pre_selection_ids,
+                )
                 updated = self.state.mark_task(task, "partial_failure", f"Authentication unavailable: {error}")
                 self._emit_task_done(updated)
                 return
@@ -6817,6 +7324,17 @@ class MultiAgentWorkflowController:
                 "read_artifact", "search_artifact", "get_inventory_item", "submit_publication_repair",
             },
         )
+        publication_gap_rescue_policy = replace(
+            publication_recovery_policy,
+            max_tool_calls=1, max_model_turns=10,
+            recovery_next_action=(
+                "Two submissions failed with unresolved_request_inputs or request_contract_mismatch and no "
+                "new inspection evidence was gathered between them. Submit an evidence-backed "
+                "unassessed_gaps entry for each affected subject unless a new inspection call gathers "
+                "evidence supporting a concrete binding that preserves the frozen contract. Do not "
+                "resubmit a symbolic, empty, or omitted-input resolved usage."
+            ),
+        )
         missing_acceptance_recovery_policy = AgentRunPolicy(
             min_tool_calls=1,
             required_tool_names={"record_task_acceptance"},
@@ -6963,6 +7481,8 @@ class MultiAgentWorkflowController:
         evaluator_execution_repair_gaps: tuple[str, ...] = tuple(controller_repair.get("evidence_gaps", ()))
         evaluator_synthesis_repair_active = False
         evaluator_synthesis_repair_used = False
+        publication_gap_rescue_active = False
+        publication_gap_rescue_used = False
         decision = WorkflowDecision(status="partial_failure", reason="Task executor did not run")
 
         def repeated_correctable_failure(outcomes: list[ToolOutcome]) -> ToolOutcome | None:
@@ -7265,7 +7785,9 @@ class MultiAgentWorkflowController:
             )
             if self._is_hypothesis_producer(task):
                 maximum_actor_cycles = max(1, execution_cycles)
-            for cycle in range(1, maximum_actor_cycles + 1):
+            # Reserve one bounded publication gap-rescue cycle in the range only;
+            # allowed_actor_cycles gates it and cycle_total keeps its prior meaning.
+            for cycle in range(1, maximum_actor_cycles + 2):
                 allowed_actor_cycles = execution_cycles + min(
                     acceptance_failures,
                     acceptance_correction_limit,
@@ -7281,6 +7803,7 @@ class MultiAgentWorkflowController:
                 allowed_actor_cycles += int(max_token_recovery_used)
                 allowed_actor_cycles += int(evaluator_execution_repair_used)
                 allowed_actor_cycles += int(evaluator_synthesis_repair_used)
+                allowed_actor_cycles += int(publication_gap_rescue_used)
                 if cycle > allowed_actor_cycles:
                     break
                 if self._is_hypothesis_producer(task):
@@ -7332,6 +7855,9 @@ class MultiAgentWorkflowController:
                     output_prerequisite_recovery_active = False
                     publication_only_recovery_active = False
                     output_truncation_recovery_active = False
+                if publication_gap_rescue_active:
+                    current_policy = publication_gap_rescue_policy
+                    evaluator_synthesis_repair_active = True
                 execution_state = self._controller_execution_state(task)
                 hypothesis_production = self._hypothesis_production_state(task)
                 unfinished_hypotheses = bool(
@@ -7419,7 +7945,9 @@ class MultiAgentWorkflowController:
                 )
                 max_token_synthesis_cycle = max_token_synthesis_recovery_active
                 cycle_tools = tools if closure_tools is None else closure_tools
-                publication_repair_cycle = current_policy is publication_recovery_policy
+                publication_repair_cycle = current_policy in (
+                    publication_recovery_policy, publication_gap_rescue_policy,
+                )
                 if publication_repair_cycle:
                     from modules.operation_plugins.web.publication_repair import PublicationRepair
 
@@ -7430,9 +7958,10 @@ class MultiAgentWorkflowController:
                         publication_submission = PublicationRepair(
                             task, acceptance_tool, _load_inventory_manifest, publication_rejected_digests,
                         )
-                    cycle_tools = [item for item in cycle_tools if get_tool_name(item) in {
-                        "read_artifact", "search_artifact", "get_inventory_item",
-                    }] + [publication_submission.build_tool()]
+                    cycle_tools = [publication_submission.wrap_inspection(item) for item in cycle_tools
+                                   if get_tool_name(item) in {
+                                       "read_artifact", "search_artifact", "get_inventory_item",
+                                   }] + [publication_submission.build_tool()]
                     self._emit_workflow_event({
                         "type": "publication_repair", "task_uid": task.task_uid,
                         "allowed_tool_names": sorted(self._tool_names(cycle_tools)),
@@ -7520,15 +8049,29 @@ class MultiAgentWorkflowController:
                         hypothesis_production["missing_subject_ids"],
                     )
                 if publication_repair_cycle:
-                    cycle_prompt_base = (
-                        task.objective + "\n" + publication_recovery_policy.recovery_next_action
-                        + "\nApply these semantic corrections through the listed submission tool; "
-                        "the current tool contract controls execution:\n"
-                        + str(publication_repair_context.get("instructions") or evaluator_instructions or "")
-                        + "\nLimit: 10 targeted inspection calls, two submissions, 20 model turns. "
-                        "After inspection is exhausted, submit from retained evidence. "
-                        "A failed first submission leaves one correction opportunity.\n"
-                        + publication_submission.template()
+                    if publication_gap_rescue_active:
+                        cycle_prompt_base = (
+                            task.objective + "\n" + publication_gap_rescue_policy.recovery_next_action
+                            + "\nAffected subjects: " + json.dumps(publication_submission.gap_steer_subjects())
+                            + "\nSubmit an evidence-backed unassessed_gaps entry for each affected subject "
+                            "unless a new inspection call now supports a concrete binding. "
+                            "Limit: one submission, 10 model turns.\n"
+                            + publication_submission.template()
+                        )
+                    else:
+                        cycle_prompt_base = (
+                            task.objective + "\n" + publication_recovery_policy.recovery_next_action
+                            + "\nApply these semantic corrections through the listed submission tool; "
+                            "the current tool contract controls execution:\n"
+                            + str(publication_repair_context.get("instructions") or evaluator_instructions or "")
+                            + "\nLimit: 10 targeted inspection calls, two submissions, 20 model turns. "
+                            "After inspection is exhausted, submit from retained evidence. "
+                            "A failed first submission leaves one correction opportunity. If the first "
+                            "submission fails with unresolved_request_inputs or "
+                            "request_contract_mismatch, submit an unassessed_gaps entry for the affected "
+                            "subject on the next submission unless a new inspection call gathers evidence "
+                            "supporting a concrete binding that preserves the frozen contract.\n"
+                            + publication_submission.template()
                         + "\nRetained artifact references:\n" + "\n".join(sorted(
                             self._durable_references_from_outcomes(tool_outcomes),
                         ))
@@ -7585,6 +8128,16 @@ class MultiAgentWorkflowController:
                         + repair_stop_reason + "; "
                         + (cycle_result.message or cycle_result.max_tokens_reason)
                     ))
+                    if publication_submission is not None and publication_submission.gap_rescue_eligible \
+                            and not publication_gap_rescue_active:
+                        publication_gap_rescue_active = True
+                        publication_gap_rescue_used = True
+                        self._emit_workflow_event({
+                            "type": "publication_repair", "task_uid": task.task_uid,
+                            "outcome": "gap_rescue", "termination_reason": repair_stop_reason,
+                            "subjects": publication_submission.gap_steer_subjects(),
+                        })
+                        continue
                     self._emit_workflow_event({
                         "type": "publication_repair", "task_uid": task.task_uid, "outcome": "exhausted",
                         "termination_reason": repair_stop_reason,
@@ -8261,6 +8814,7 @@ class MultiAgentWorkflowController:
                             acceptance_results = self.state.list_task_acceptance_results(task.task_uid)
                     missing_criteria = self._missing_acceptance_criteria(task, acceptance_results)
                     validation_missing = not self._validation_submitted(task)
+                    acceptance_correction_instructions = ""
                     max_acceptance_attempts = 1 + self._task_acceptance_correction_count()
                     checkpoint_review = task.recovery_context.get("hypothesis_checkpoint")
                     if checkpoint_review is not None:
@@ -8984,6 +9538,11 @@ class MultiAgentWorkflowController:
                                 + f" Controller correction: {correction}"
                             ),
                         )
+                        # The next actor cycle starts fresh, so the rejection
+                        # error must travel through the continuation prompt
+                        # or the executor repeats the rejected submission
+                        # without seeing why it was rejected.
+                        acceptance_correction_instructions = decision.instructions
                         manifest_prerequisite_recovery_active = missing_manifest
                         manifest_prerequisite_recovery_used = manifest_prerequisite_recovery_used or missing_manifest
                         evidence_prerequisite_recovery_active = (
@@ -9239,6 +9798,7 @@ class MultiAgentWorkflowController:
                             if repeated_loop and repeat_loop_recovery_used
                             else ""
                         ),
+                        correction=acceptance_correction_instructions,
                     )
                     self._log_workflow(
                         "task critic requested continuation task=%s cycle=%s status=%s reason=%s",
@@ -9653,6 +10213,7 @@ class MultiAgentWorkflowController:
         controller_reconciles_acceptance: bool = False,
         evaluator_instructions: str = "",
         loop_guidance: str = "",
+        correction: str = "",
     ) -> str:
         required_tool = required_tool or self._validation_tool_name(task) or "record_task_acceptance"
         criteria = ", ".join(missing_criteria) or "the assigned acceptance contract"
@@ -9740,6 +10301,10 @@ class MultiAgentWorkflowController:
                 "acceptance ledger unless a registered tool requires an update. Do not broaden scope or add criteria."
             )
         loop_section = f"\n{loop_guidance.strip()}\n" if loop_guidance.strip() else ""
+        correction_section = (
+            f"\nController correction from the rejected submission:\n{correction.strip()}\n"
+            if correction.strip() else ""
+        )
         finding_instruction = (
             " For finding_candidate acceptance, include one or more listed task-owned finding references that "
             "the acceptance represents."
@@ -9758,7 +10323,7 @@ Frozen execution bindings: {execution_requirements}
 Missing criterion: {criteria}
 Durable evidence ledger:
 {evidence_ledger}
-{required_tool_section}{evaluator_section}
+{required_tool_section}{evaluator_section}{correction_section}
 {self._worker_completion_section(task)}
 
 {completion_instruction}{finding_instruction}
@@ -12599,19 +13164,51 @@ Return JSON exactly: {response_schema}.
         """Supersede inherited templates without rewriting completed work or frozen validation subjects."""
 
         contract = self._phase_task_contract(phase)
-        if contract is None or not contract.authentication_matrix_workstreams:
+        if contract is None:
             return
+        matrix_workstreams = getattr(contract, "authentication_matrix_workstreams", {}) or {}
+        comparison_workstreams = getattr(contract, "authentication_comparison_workstreams", {}) or {}
+        if not matrix_workstreams and not comparison_workstreams:
+            return
+
+        def _setup_present(task: Task) -> bool:
+            return bool(isinstance(task.recovery_context.get("authentication_setup"), dict)
+                        and task.recovery_context.get("authentication_setup"))
+
         candidates = [task for task in current_workflow_tasks(self.state.list_tasks(phase=phase.id))
-                      if self._task_planning_workstream(task) in contract.authentication_matrix_workstreams
-                      and not task.recovery_context.get("validation_auth_context")
-                      and (task.status in {"pending", "active"} or (
-                          task.status == "partial_failure" and task.recovery_context.get("authentication_setup", {})
-                          .get("reason") == "role_comparison_credentials_unavailable"
-                      ))]
+                      if not task.recovery_context.get("validation_auth_context")
+                      and (
+                          (self._task_planning_workstream(task) in matrix_workstreams
+                           and (task.status in {"pending", "active"}
+                                or (task.status == "partial_failure" and _setup_present(task))))
+                          or (self._task_planning_workstream(task) in comparison_workstreams
+                              and self._task_planning_workstream(task) not in matrix_workstreams
+                              and task.status in {"active", "partial_failure"} and _setup_present(task))
+                      )]
         if not candidates:
             return
-        catalog = self._authentication_role_catalog(plan)
+        catalog = self._authentication_role_catalog(plan) if matrix_workstreams else {}
         for task in candidates:
+            if self._task_planning_workstream(task) not in matrix_workstreams:
+                if any(existing.replacement_of == task.task_uid and existing.status != "superseded"
+                       for existing in self.state.list_tasks()):
+                    continue
+                key = hashlib.sha256(json.dumps({
+                    "task_uid": task.task_uid, "workstream": self._task_planning_workstream(task),
+                    "requirement": task.recovery_context.get("authentication_requirement", {}),
+                }, sort_keys=True).encode()).hexdigest()[:16]
+                context = self._replacement_assignment_context(task)
+                replacement = replace(
+                    task, task_uid=f"comparison-replacement:{key}", status="pending", status_reason=None,
+                    created_at=None, updated_at=None, evidence=list(task.evidence), auth_context={},
+                    replacement_of=task.task_uid,
+                    supersedes_criteria=[criterion.id for criterion in task.acceptance.criteria],
+                    recovery_context=context,
+                )
+                self.state.store_task(replacement)
+                updated = self.state.mark_task(task, "superseded", "Replaced by an unbound comparison task.")
+                self._emit_task_done(updated)
+                continue
             scope = [target for target in plan.targets
                         if task.target_scope != "subset" or target.target_id in task.target_ids]
             marker = task.recovery_context.get("authentication_matrix", {})
@@ -12619,10 +13216,15 @@ Return JSON exactly: {response_schema}.
                 canonicalize_credential_target(str(scope[0].value)), {},
             )):
                 continue
-            replacements = self._expand_authentication_comparisons(
-                plan, phase, [task], [other for other in self.state.list_tasks() if other.task_uid != task.task_uid],
-                catalog,
-            )
+            replacements = [
+                replacement for replacement in self._expand_authentication_comparisons(
+                    plan, phase, [task],
+                    [other for other in self.state.list_tasks() if other.task_uid != task.task_uid],
+                    catalog,
+                ) if replacement.task_uid != task.task_uid
+            ]
+            if not replacements:
+                continue
             for replacement in replacements:
                 self.state.store_task(replace(
                     replacement, replacement_of=task.task_uid,
@@ -13026,6 +13628,13 @@ Return JSON exactly: {response_schema}.
             for credential_id in (task.auth_context.get("credential_ids", []) if task.auth_context else [])
             if str(credential_id).strip()
         }
+        replacement_marker = task.recovery_context.get("credential_replacement", {})
+        if isinstance(replacement_marker, dict):
+            for key in ("preferred_credential_id", "preferred_credential_ids", "successor_credential_id",
+                        "successor_credential_ids"):
+                value = replacement_marker.get(key)
+                values = value if isinstance(value, (list, tuple)) else [value] if value else []
+                requested_ids.update(str(item).strip() for item in values if str(item).strip())
         store = _get_database_store()
         credentials = tuple(
             {
@@ -13071,15 +13680,35 @@ Return JSON exactly: {response_schema}.
             discovery_endpoints=discovery_endpoints,
         )
 
+    @staticmethod
+    def _pre_selection_credential_ids(task: Task) -> tuple[str, ...]:
+        """Capture bound credential IDs before selection can clear or lose them."""
+
+        ids: list[str] = []
+        sources = [task.auth_context]
+        binding = task.recovery_context.get("validation_auth_context", {})
+        if isinstance(binding, dict):
+            sources.append(binding)
+        for source in sources:
+            if isinstance(source, dict):
+                ids.extend(str(item).strip() for item in source.get("credential_ids", []) if str(item).strip())
+        return tuple(sorted(set(ids)))
+
     def _record_authentication_setup(
         self,
         task: Task,
         result: AuthenticationSetupResult,
         setup: AuthenticationSetupRequest | None = None,
+        pre_selection_credential_ids: Iterable[str] | None = None,
     ) -> AuthenticationSetupResult:
         """Persist and emit a secret-safe authentication setup outcome before execution."""
 
         self._authentication_setup_results[task.task_uid] = result
+        pre_selection_ids = sorted({
+            str(credential_id).strip()
+            for credential_id in (pre_selection_credential_ids or ())
+            if str(credential_id).strip()
+        })
         eligible_ids = tuple(credential["credential_id"] for credential in (setup.credentials if setup else ()))
         credential_ids = result.credential_ids or eligible_ids
         # Keep continuation state explicit and secret-free. A credential
@@ -13098,6 +13727,8 @@ Return JSON exactly: {response_schema}.
                             "status": result.status,
                             "reason": result.reason or "",
                             "credential_ids": list(credential_ids),
+                            **({"pre_selection_credential_ids": pre_selection_ids}
+                               if pre_selection_ids and result.status in {"unavailable", "failed"} else {}),
                             **({"browser_identity_generation": result.browser_identity_generation}
                                if result.browser_identity_generation is not None else {}),
                             **({"authentication_context_generations":
@@ -15152,6 +15783,7 @@ expose session material or secret values in text, artifacts, observations, or ta
         selected_names = self._authentication_agent_tool_names(task)
         if not selected_names:
             return self._record_authentication_setup(task, AuthenticationSetupResult("not_required"))
+        pre_selection_ids = self._pre_selection_credential_ids(task)
         try:
             setup = (
                 self._authentication_setup_request(plan, task, excluded_credential_ids=excluded_credential_ids)
@@ -15160,6 +15792,7 @@ expose session material or secret values in text, artifacts, observations, or ta
         except AuthenticationSelectionError as error:
             return self._record_authentication_setup(
                 task, AuthenticationSetupResult("unavailable", reason=str(error)),
+                pre_selection_credential_ids=pre_selection_ids,
             )
         except Exception as error:
             self._log_workflow(
@@ -15170,6 +15803,7 @@ expose session material or secret values in text, artifacts, observations, or ta
             return self._record_authentication_setup(
                 task,
                 AuthenticationSetupResult("failed", reason="credential_lookup_failed"),
+                pre_selection_credential_ids=pre_selection_ids,
             )
         credential_ids = tuple(credential["credential_id"] for credential in setup.credentials)
         if not credential_ids:
@@ -24360,19 +24994,26 @@ tools and durable evidence before relying on it."""
 
     @staticmethod
     def _artifact_digest_is_valid(outcome: ToolOutcome, reference: str) -> bool:
-        """Reject a structured artifact claim when its recorded digest is stale."""
+        """Reject a structured artifact claim when its recorded digest is stale.
+
+        Inventory manifests written through ``write_inventory_manifest``
+        advertise the canonical inventory digest, not the raw file hash, so
+        both forms are accepted -- the same dual check
+        ``_lineage_digest_matches`` applies to producer lineage digests.
+        """
 
         if not outcome.artifact_digest:
             return True
         recorded_reference, expected_digest = outcome.artifact_digest
+        if not expected_digest:
+            return False
         try:
             recorded_reference = canonical_artifact_reference(recorded_reference)
-            if recorded_reference != reference:
-                return True
-            actual = hashlib.sha256(Path(_artifact_path_from_ref(reference)).read_bytes()).hexdigest()
         except (OSError, TypeError, ValueError, RuntimeError):
             return False
-        return actual.lower() == str(expected_digest).lower()
+        if recorded_reference != reference:
+            return True
+        return MultiAgentWorkflowController._lineage_digest_matches(reference, expected_digest)
 
     @staticmethod
     def _safe_execution_artifact_reference(value: Any) -> str | None:

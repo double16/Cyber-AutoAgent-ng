@@ -4731,6 +4731,39 @@ def test_acceptance_alias_normalizers_leave_unknown_values_for_strict_validation
     assert mod._normalize_acceptance_disposition_alias("mystery") == "mystery"
 
 
+def test_acceptance_tool_docstring_lists_assigned_gap_identities(fake_memory_client):
+    _client, store = fake_memory_client
+    task = mod.Task(
+        task_uid="gap-identity-doc",
+        title="Interactive discovery",
+        objective="Explore the assigned surface",
+        acceptance=make_acceptance("gap-identity-outcome"),
+        phase=1,
+        status="active",
+        auth_context={"mode": "authenticated", "credential_ids": ["cred-current"]},
+        recovery_context={"interactive_discovery": {"url": "http://target.test/private"}},
+    )
+    store.store_task("op1", task)
+    acceptance_tool = mod.build_record_task_acceptance_tool(task.task_uid, task)
+    assert "assigned identities for execution_gaps: ['cred-current']" in acceptance_tool.__doc__
+    assert "Use exactly one of these values" in acceptance_tool.__doc__
+
+
+def test_acceptance_tool_docstring_omits_gap_identities_for_plain_tasks(fake_memory_client):
+    _client, store = fake_memory_client
+    task = mod.Task(
+        task_uid="plain-acceptance-doc",
+        title="Plain assessment",
+        objective="Record an assessment",
+        acceptance=make_acceptance("plain-outcome"),
+        phase=1,
+        status="active",
+    )
+    store.store_task("op1", task)
+    acceptance_tool = mod.build_record_task_acceptance_tool(task.task_uid, task)
+    assert "assigned identities for execution_gaps" not in acceptance_tool.__doc__
+
+
 def test_bound_acceptance_tool_rejects_unknown_aliases(fake_memory_client):
     _client, store = fake_memory_client
     manifest = _write_inventory_manifest()
@@ -7900,3 +7933,16 @@ def test_discovery_procedure_elapsed_ceiling_must_cover_base(ceiling, valid):
     else:
         with pytest.raises(ValueError, match="at least the base"):
             DiscoveryProcedure(**values)
+
+
+def test_rebind_objective_verification_task_requires_unresolved_expected_owner(tmp_path):
+    store = mod.SQLiteApplicationStore(str(tmp_path / "objective-rebind.db"), "target")
+    store.store_objective_candidate("OP", "objective-1", "objective-1", {}, "owner-1")
+    assert store.rebind_objective_verification_task("OP", "objective-1", "owner-1", "replacement-1")
+    assert store.get_objective_candidate("OP", "objective-1")["verification_task_uid"] == "replacement-1"
+    # Stale expected owner cannot steal ownership back.
+    assert not store.rebind_objective_verification_task("OP", "objective-1", "owner-1", "other-1")
+    store.store_objective_validation("OP", "objective-1", {"outcome": "confirmed"})
+    assert not store.rebind_objective_verification_task("OP", "objective-1", "replacement-1", "other-1")
+    store.resolve_objective_candidate("OP", "objective-1", "objective_verified")
+    assert not store.rebind_objective_verification_task("OP", "objective-1", "replacement-1", "other-1")
