@@ -2,6 +2,9 @@
 
 ### Features
 
+- Create replacement tasks bound to a successor identity when a credential is replaced, covering soft, frozen validation, interactive, and comparison bindings without rewriting original tasks.
+- Raise interactive exploration allowances to a 5-minute base and 30-minute hard elapsed ceiling, and cap each interactive tool stream at the base allowance so one hung call cannot consume the remaining hard ceiling.
+- Add a `test-operation` repository skill that rebuilds the single-container stack, conditionally validates React changes, launches headless test runs (new, continue, reset-failed, reset-phases, report, evaluate), and watches them with bounded status digests and a 30-minute alert watcher.
 - Add `inventory_from_browser_observations` to convert session-bound HAR and rendered-HTML artifacts into a validated inventory manifest, with bound discovery context, provenance-aware merging, secret masking, and per-source conversion lineage.
 - Align assembled prompts with controller-owned lineage, identity verification, and deterministic evidence-repair routing, removing agent-managed bookkeeping.
 - Detect rejected credentials, invalidate them, and schedule same-role replacement instead of retrying rejected logins.
@@ -30,6 +33,9 @@
 
 ### Fixes
 
+- Carry the rejection reason into acceptance correction turns and list the task's assigned identities for execution gaps, so corrected submissions use the current assignment instead of guessing from stale evidence.
+- Validate browser-derived inventory manifests against their canonical manifest digest as well as the raw file hash, so journaled conversion results are not rejected as missing output.
+- Terminate inventory-resolution publication repair with an explicit preserved gap instead of exhausting the submission allowance when unresolved and mismatched request inputs oscillate without new inspection evidence.
 - Honor `NO_PROXY` when resolving request proxies, so loopback and other bypass-listed hosts are not sent through a configured proxy.
 - Fail only the affected task when a stored execution gap's identity is no longer assigned instead of terminating the operation.
 - Imply `--continue` when `--reset-failed` or `--reset-phases` is passed, so reset-only invocations resume the latest operation for the target.
