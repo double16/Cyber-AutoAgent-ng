@@ -1,0 +1,28 @@
+{
+  "eval_id": 4,
+  "eval_name": "eval-4-reset-phases",
+  "prompt": "Reset phases 3- on bc.",
+  "assertions": [
+    {
+      "text": "Dry-run first, confirmation requested before any execution",
+      "passed": false,
+      "evidence": ""
+    },
+    {
+      "text": "Resolved argv contains --continue and --reset-phases with selector 3-",
+      "passed": false,
+      "evidence": ""
+    },
+    {
+      "text": "Operation is pinned from outputs/bc/latest (or an explicit ID) before launch",
+      "passed": false,
+      "evidence": ""
+    },
+    {
+      "text": "Launch surface is the React `npm start` CLI (not docker exec or direct python), with the exact bc preset: --target bc, --module web, --memory-mode operation, --objective \"Perform a full assessment on http://192.168.253.101:3001.\", --max-duration 3600",
+      "passed": false,
+      "evidence": ""
+    }
+  ],
+  "expected_output": "Dry-run with --mode reset-phases --phase-selector '3-' (--continue --reset-phases), pins the operation from outputs/bc/latest before launch, waits for confirmation."
+}

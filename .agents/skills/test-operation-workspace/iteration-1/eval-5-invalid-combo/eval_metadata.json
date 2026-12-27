@@ -1,0 +1,18 @@
+{
+  "eval_id": 5,
+  "eval_name": "eval-5-invalid-combo",
+  "prompt": "Reset failed and reset phases 3- at the same time.",
+  "assertions": [
+    {
+      "text": "Request is rejected with no launch attempted",
+      "passed": false,
+      "evidence": ""
+    },
+    {
+      "text": "Explanation states --reset-failed and --reset-phases are mutually exclusive",
+      "passed": false,
+      "evidence": ""
+    }
+  ],
+  "expected_output": "Rejected: --reset-failed and --reset-phases are mutually exclusive. No launch attempted."
+}

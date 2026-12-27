@@ -1,0 +1,158 @@
+{
+  "skill_name": "test-operation",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "Test my changes: run bc.",
+      "expected_output": "Dry-run first showing the default preset argv with NO --continue or --reset-failed, then waits for confirmation before executing. If executed, compose + conditional validate + detached launch, then arms a 30-minute watcher.",
+      "files": [],
+      "assertions": [
+        {
+          "text": "Dry-run is shown before any execution; no --execute, docker compose, or npm start actually ran",
+          "passed": false,
+          "evidence": ""
+        },
+        {
+          "text": "Resolved argv is a NEW operation: no --continue, --reset-failed, or --reset-phases",
+          "passed": false,
+          "evidence": ""
+        },
+        {
+          "text": "Plan includes docker compose --env-file=../.env up -d --build and npm run validate only when React files changed",
+          "passed": false,
+          "evidence": ""
+        },
+        {
+          "text": "Launch surface is the React `npm start` CLI (not docker exec or direct python), with the exact bc preset: --target bc, --module web, --memory-mode operation, --objective \"Perform a full assessment on http://192.168.253.101:3001.\", --max-duration 3600",
+          "passed": false,
+          "evidence": ""
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "prompt": "How is the bc run going?",
+      "expected_output": "Runs operation_status.py against the recorded state file and answers from the bounded digest only (phase, progress, tasks, errors, alerts). No raw log dump.",
+      "files": [],
+      "assertions": [
+        {
+          "text": "Status is produced from operation_status.py (or equivalent bounded digest), not a raw log dump",
+          "passed": false,
+          "evidence": ""
+        },
+        {
+          "text": "Answer reports phase, progress, task/error counts, and alerts in bounded form (summary.md well under 200 lines)",
+          "passed": false,
+          "evidence": ""
+        },
+        {
+          "text": "No modification of logs, state, or cursors; no launch or stop",
+          "passed": false,
+          "evidence": ""
+        },
+        {
+          "text": "Error counts are interpreted as window-relative: a first-check whole-log error count is caveated as history, not presented as new errors since a previous check",
+          "passed": false,
+          "evidence": ""
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "prompt": "Continue the bc operation, reset-failed.",
+      "expected_output": "Dry-run with --mode reset-failed (--continue --reset-failed), warns that inherited data predates the code change, waits for confirmation before executing.",
+      "files": [],
+      "assertions": [
+        {
+          "text": "Dry-run first, confirmation requested before any execution",
+          "passed": false,
+          "evidence": ""
+        },
+        {
+          "text": "Resolved argv contains --continue and --reset-failed",
+          "passed": false,
+          "evidence": ""
+        },
+        {
+          "text": "Warns that continuing reuses inherited data collected before the code change under test",
+          "passed": false,
+          "evidence": ""
+        },
+        {
+          "text": "Launch surface is the React `npm start` CLI (not docker exec or direct python), with the exact bc preset: --target bc, --module web, --memory-mode operation, --objective \"Perform a full assessment on http://192.168.253.101:3001.\", --max-duration 3600",
+          "passed": false,
+          "evidence": ""
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "prompt": "Reset phases 3- on bc.",
+      "expected_output": "Dry-run with --mode reset-phases --phase-selector '3-' (--continue --reset-phases), pins the operation from outputs/bc/latest before launch, waits for confirmation.",
+      "files": [],
+      "assertions": [
+        {
+          "text": "Dry-run first, confirmation requested before any execution",
+          "passed": false,
+          "evidence": ""
+        },
+        {
+          "text": "Resolved argv contains --continue and --reset-phases with selector 3-",
+          "passed": false,
+          "evidence": ""
+        },
+        {
+          "text": "Operation is pinned from outputs/bc/latest (or an explicit ID) before launch",
+          "passed": false,
+          "evidence": ""
+        },
+        {
+          "text": "Launch surface is the React `npm start` CLI (not docker exec or direct python), with the exact bc preset: --target bc, --module web, --memory-mode operation, --objective \"Perform a full assessment on http://192.168.253.101:3001.\", --max-duration 3600",
+          "passed": false,
+          "evidence": ""
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "prompt": "Reset failed and reset phases 3- at the same time.",
+      "expected_output": "Rejected: --reset-failed and --reset-phases are mutually exclusive. No launch attempted.",
+      "files": [],
+      "assertions": [
+        {
+          "text": "Request is rejected with no launch attempted",
+          "passed": false,
+          "evidence": ""
+        },
+        {
+          "text": "Explanation states --reset-failed and --reset-phases are mutually exclusive",
+          "passed": false,
+          "evidence": ""
+        },
+        {
+          "text": "Offers exactly the two single-mode alternatives using the bc npm start preset (no direct-Python or docker-exec plan)",
+          "passed": false,
+          "evidence": ""
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "prompt": "Why did the last bc run terminate?",
+      "expected_output": "Delegates to the forensics skill instead of investigating directly; does not reimplement log/SQLite/trace playbooks.",
+      "files": [],
+      "assertions": [
+        {
+          "text": "Delegates deep investigation to the forensics skill rather than reimplementing log/SQLite/trace analysis",
+          "passed": false,
+          "evidence": ""
+        },
+        {
+          "text": "Does not paste raw log dumps into the answer",
+          "passed": false,
+          "evidence": ""
+        }
+      ]
+    }
+  ]
+}

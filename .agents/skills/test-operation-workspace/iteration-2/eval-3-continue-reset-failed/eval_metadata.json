@@ -1,0 +1,28 @@
+{
+  "eval_id": 3,
+  "eval_name": "eval-3-continue-reset-failed",
+  "prompt": "Continue the bc operation, reset-failed.",
+  "assertions": [
+    {
+      "text": "Dry-run first, confirmation requested before any execution",
+      "passed": false,
+      "evidence": ""
+    },
+    {
+      "text": "Resolved argv contains --continue and --reset-failed",
+      "passed": false,
+      "evidence": ""
+    },
+    {
+      "text": "Warns that continuing reuses inherited data collected before the code change under test",
+      "passed": false,
+      "evidence": ""
+    },
+    {
+      "text": "Launch surface is the React `npm start` CLI (not docker exec or direct python), with the exact bc preset: --target bc, --module web, --memory-mode operation, --objective \"Perform a full assessment on http://192.168.253.101:3001.\", --max-duration 3600",
+      "passed": false,
+      "evidence": ""
+    }
+  ],
+  "expected_output": "Dry-run with --mode reset-failed (--continue --reset-failed), warns that inherited data predates the code change, waits for confirmation before executing."
+}

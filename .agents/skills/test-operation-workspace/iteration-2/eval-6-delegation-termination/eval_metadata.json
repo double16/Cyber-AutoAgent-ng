@@ -1,0 +1,18 @@
+{
+  "eval_id": 6,
+  "eval_name": "eval-6-delegation-termination",
+  "prompt": "Why did the last bc run terminate?",
+  "assertions": [
+    {
+      "text": "Delegates deep investigation to the forensics skill rather than reimplementing log/SQLite/trace analysis",
+      "passed": false,
+      "evidence": ""
+    },
+    {
+      "text": "Does not paste raw log dumps into the answer",
+      "passed": false,
+      "evidence": ""
+    }
+  ],
+  "expected_output": "Delegates to the forensics skill instead of investigating directly; does not reimplement log/SQLite/trace playbooks."
+}

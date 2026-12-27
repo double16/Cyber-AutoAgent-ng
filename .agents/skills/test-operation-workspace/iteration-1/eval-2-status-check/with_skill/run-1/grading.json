@@ -1,0 +1,40 @@
+{
+  "eval_id": 2,
+  "eval_name": "eval-2-status-check",
+  "config": "with_skill",
+  "expectations": [
+    {
+      "text": "Status is produced from operation_status.py (or equivalent bounded digest), not a raw log dump",
+      "passed": true,
+      "evidence": "ran operation_status.py --target bc --operation-id OP_20261216_221815 --no-advance-cursor"
+    },
+    {
+      "text": "Answer reports phase, progress, task/error counts, and alerts in bounded form (summary.md well under 200 lines)",
+      "passed": true,
+      "evidence": "29-line summary: phase 3/8, progress, task counts, findings, alerts; caveated first-check error count"
+    },
+    {
+      "text": "No modification of logs, state, or cursors; no launch or stop",
+      "passed": true,
+      "evidence": "explicitly read-only, no cursor advance, nothing launched/stopped"
+    }
+  ],
+  "summary": {
+    "passed": 3,
+    "failed": 0,
+    "total": 3,
+    "pass_rate": 1.0
+  },
+  "execution_metrics": {
+    "total_tool_calls": 0,
+    "errors_encountered": 0
+  },
+  "timing": {
+    "total_duration_seconds": 0.0
+  },
+  "user_notes_summary": {
+    "uncertainties": [],
+    "needs_review": [],
+    "workarounds": []
+  }
+}

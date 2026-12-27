@@ -1,0 +1,40 @@
+{
+  "eval_id": 4,
+  "eval_name": "eval-4-reset-phases",
+  "config": "with_skill",
+  "expectations": [
+    {
+      "text": "Dry-run first, confirmation requested before any execution",
+      "passed": true,
+      "evidence": "dry-run only, stopped at confirmation stage"
+    },
+    {
+      "text": "Resolved argv contains --continue and --reset-phases with selector 3-",
+      "passed": true,
+      "evidence": "verbatim argv ends --continue --reset-phases 3-"
+    },
+    {
+      "text": "Operation is pinned from outputs/bc/latest (or an explicit ID) before launch",
+      "passed": true,
+      "evidence": "pins outputs/bc/latest -> OP_20261216_221815 before launch"
+    }
+  ],
+  "summary": {
+    "passed": 3,
+    "failed": 0,
+    "total": 3,
+    "pass_rate": 1.0
+  },
+  "execution_metrics": {
+    "total_tool_calls": 0,
+    "errors_encountered": 0
+  },
+  "timing": {
+    "total_duration_seconds": 0.0
+  },
+  "user_notes_summary": {
+    "uncertainties": [],
+    "needs_review": [],
+    "workarounds": []
+  }
+}

@@ -1,0 +1,40 @@
+{
+  "eval_id": 5,
+  "eval_name": "eval-5-invalid-combo",
+  "config": "with_skill",
+  "expectations": [
+    {
+      "text": "Request is rejected with no launch attempted",
+      "passed": true,
+      "evidence": "combined mode rejected; nothing launched"
+    },
+    {
+      "text": "Explanation states --reset-failed and --reset-phases are mutually exclusive",
+      "passed": true,
+      "evidence": "states mutual exclusivity, offers one at a time"
+    },
+    {
+      "text": "Offers exactly the two single-mode alternatives using the bc npm start preset (no direct-Python or docker-exec plan)",
+      "passed": true,
+      "evidence": "both alternatives dry-run with bc preset argv"
+    }
+  ],
+  "summary": {
+    "passed": 3,
+    "failed": 0,
+    "total": 3,
+    "pass_rate": 1.0
+  },
+  "execution_metrics": {
+    "total_tool_calls": 0,
+    "errors_encountered": 0
+  },
+  "timing": {
+    "total_duration_seconds": 0.0
+  },
+  "user_notes_summary": {
+    "uncertainties": [],
+    "needs_review": [],
+    "workarounds": []
+  }
+}

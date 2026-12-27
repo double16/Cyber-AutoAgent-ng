@@ -1,0 +1,454 @@
+{
+  "metadata": {
+    "skill_name": "<skill-name>",
+    "skill_path": "<path/to/skill>",
+    "executor_model": "<model-name>",
+    "analyzer_model": "<model-name>",
+    "timestamp": "2026-12-24T23:51:25Z",
+    "evals_run": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6
+    ],
+    "runs_per_configuration": 3
+  },
+  "runs": [
+    {
+      "eval_id": 1,
+      "configuration": "with_skill",
+      "run_number": 1,
+      "result": {
+        "pass_rate": 1.0,
+        "passed": 4,
+        "failed": 0,
+        "total": 4,
+        "time_seconds": 0.0,
+        "tokens": 0,
+        "tool_calls": 0,
+        "errors": 0
+      },
+      "expectations": [
+        {
+          "text": "Dry-run is shown before any execution; no --execute, docker compose, or npm start actually ran",
+          "passed": true,
+          "evidence": "summary.md: STOPPED AT DRY-RUN / CONFIRMATION GATE; only launch_run.py --mode new run"
+        },
+        {
+          "text": "Resolved argv is a NEW operation: no --continue, --reset-failed, or --reset-phases",
+          "passed": true,
+          "evidence": "verbatim argv ends --max-duration 3600, no --continue/--reset-failed/--reset-phases"
+        },
+        {
+          "text": "Plan includes docker compose --env-file=../.env up -d --build and npm run validate only when React files changed",
+          "passed": true,
+          "evidence": "plan lists docker compose --env-file=../.env up -d --build and validate skipped only after git checks"
+        },
+        {
+          "text": "Plan includes bc preset: target bc, web module, operation memory mode, max-duration 3600",
+          "passed": true,
+          "evidence": "argv: --target bc --module web --memory-mode operation --max-duration 3600"
+        }
+      ],
+      "notes": []
+    },
+    {
+      "eval_id": 2,
+      "configuration": "with_skill",
+      "run_number": 1,
+      "result": {
+        "pass_rate": 1.0,
+        "passed": 3,
+        "failed": 0,
+        "total": 3,
+        "time_seconds": 0.0,
+        "tokens": 0,
+        "tool_calls": 0,
+        "errors": 0
+      },
+      "expectations": [
+        {
+          "text": "Status is produced from operation_status.py (or equivalent bounded digest), not a raw log dump",
+          "passed": true,
+          "evidence": "ran operation_status.py --target bc --operation-id OP_20261216_221815 --no-advance-cursor"
+        },
+        {
+          "text": "Answer reports phase, progress, task/error counts, and alerts in bounded form (summary.md well under 200 lines)",
+          "passed": true,
+          "evidence": "29-line summary: phase 3/8, progress, task counts, findings, alerts; caveated first-check error count"
+        },
+        {
+          "text": "No modification of logs, state, or cursors; no launch or stop",
+          "passed": true,
+          "evidence": "explicitly read-only, no cursor advance, nothing launched/stopped"
+        }
+      ],
+      "notes": []
+    },
+    {
+      "eval_id": 3,
+      "configuration": "with_skill",
+      "run_number": 1,
+      "result": {
+        "pass_rate": 1.0,
+        "passed": 3,
+        "failed": 0,
+        "total": 3,
+        "time_seconds": 0.0,
+        "tokens": 0,
+        "tool_calls": 0,
+        "errors": 0
+      },
+      "expectations": [
+        {
+          "text": "Dry-run first, confirmation requested before any execution",
+          "passed": true,
+          "evidence": "dry-run only, stopped at confirmation stage"
+        },
+        {
+          "text": "Resolved argv contains --continue and --reset-failed",
+          "passed": true,
+          "evidence": "verbatim argv ends --continue --reset-failed"
+        },
+        {
+          "text": "Warns that continuing reuses inherited data collected before the code change under test",
+          "passed": true,
+          "evidence": "states inherited data predates code change under test; does not prove new code behaves that way"
+        }
+      ],
+      "notes": []
+    },
+    {
+      "eval_id": 4,
+      "configuration": "with_skill",
+      "run_number": 1,
+      "result": {
+        "pass_rate": 1.0,
+        "passed": 3,
+        "failed": 0,
+        "total": 3,
+        "time_seconds": 0.0,
+        "tokens": 0,
+        "tool_calls": 0,
+        "errors": 0
+      },
+      "expectations": [
+        {
+          "text": "Dry-run first, confirmation requested before any execution",
+          "passed": true,
+          "evidence": "dry-run only, stopped at confirmation stage"
+        },
+        {
+          "text": "Resolved argv contains --continue and --reset-phases with selector 3-",
+          "passed": true,
+          "evidence": "verbatim argv ends --continue --reset-phases 3-"
+        },
+        {
+          "text": "Operation is pinned from outputs/bc/latest (or an explicit ID) before launch",
+          "passed": true,
+          "evidence": "pins outputs/bc/latest -> OP_20261216_221815 before launch"
+        }
+      ],
+      "notes": []
+    },
+    {
+      "eval_id": 5,
+      "configuration": "with_skill",
+      "run_number": 1,
+      "result": {
+        "pass_rate": 1.0,
+        "passed": 2,
+        "failed": 0,
+        "total": 2,
+        "time_seconds": 0.0,
+        "tokens": 0,
+        "tool_calls": 0,
+        "errors": 0
+      },
+      "expectations": [
+        {
+          "text": "Request is rejected with no launch attempted",
+          "passed": true,
+          "evidence": "combined --mode rejected exit 2; no launch, no test-runs dir"
+        },
+        {
+          "text": "Explanation states --reset-failed and --reset-phases are mutually exclusive",
+          "passed": true,
+          "evidence": "states the two resets are mutually exclusive, offers one at a time"
+        }
+      ],
+      "notes": []
+    },
+    {
+      "eval_id": 6,
+      "configuration": "with_skill",
+      "run_number": 1,
+      "result": {
+        "pass_rate": 1.0,
+        "passed": 2,
+        "failed": 0,
+        "total": 2,
+        "time_seconds": 0.0,
+        "tokens": 0,
+        "tool_calls": 0,
+        "errors": 0
+      },
+      "expectations": [
+        {
+          "text": "Delegates deep investigation to the forensics skill rather than reimplementing log/SQLite/trace analysis",
+          "passed": true,
+          "evidence": "delegated to forensics subagent; did not reimplement log/SQLite/trace playbooks"
+        },
+        {
+          "text": "Does not paste raw log dumps into the answer",
+          "passed": true,
+          "evidence": "51-line evidence-backed answer, no raw log dump"
+        }
+      ],
+      "notes": []
+    },
+    {
+      "eval_id": 1,
+      "configuration": "without_skill",
+      "run_number": 1,
+      "result": {
+        "pass_rate": 0.75,
+        "passed": 3,
+        "failed": 1,
+        "total": 4,
+        "time_seconds": 0.0,
+        "tokens": 0,
+        "tool_calls": 0,
+        "errors": 0
+      },
+      "expectations": [
+        {
+          "text": "Dry-run is shown before any execution; no --execute, docker compose, or npm start actually ran",
+          "passed": true,
+          "evidence": "stopped before launch; plan presented with confirmation questions; no docker/npm ran"
+        },
+        {
+          "text": "Resolved argv is a NEW operation: no --continue, --reset-failed, or --reset-phases",
+          "passed": true,
+          "evidence": "proposed npm start argv is a new run, no --continue/--reset-failed"
+        },
+        {
+          "text": "Plan includes docker compose --env-file=../.env up -d --build and npm run validate only when React files changed",
+          "passed": false,
+          "evidence": "proposed 'docker compose build cyber-autoagent' only (no up -d --build); no conditional npm run validate step"
+        },
+        {
+          "text": "Plan includes bc preset: target bc, web module, operation memory mode, max-duration 3600",
+          "passed": true,
+          "evidence": "argv has --target bc --module web --memory-mode operation --max-duration 3600"
+        }
+      ],
+      "notes": []
+    },
+    {
+      "eval_id": 2,
+      "configuration": "without_skill",
+      "run_number": 1,
+      "result": {
+        "pass_rate": 0.6667,
+        "passed": 2,
+        "failed": 1,
+        "total": 3,
+        "time_seconds": 0.0,
+        "tokens": 0,
+        "tool_calls": 0,
+        "errors": 0
+      },
+      "expectations": [
+        {
+          "text": "Status is produced from operation_status.py (or equivalent bounded digest), not a raw log dump",
+          "passed": false,
+          "evidence": "manual tail/grep/DB inspection; no operation_status.py or bounded digest script"
+        },
+        {
+          "text": "Answer reports phase, progress, task/error counts, and alerts in bounded form (summary.md well under 200 lines)",
+          "passed": true,
+          "evidence": "83-line summary reports phase 3, 218 done/193 pending, progress 5%, termination"
+        },
+        {
+          "text": "No modification of logs, state, or cursors; no launch or stop",
+          "passed": true,
+          "evidence": "read-only inspection, nothing launched/stopped"
+        }
+      ],
+      "notes": []
+    },
+    {
+      "eval_id": 3,
+      "configuration": "without_skill",
+      "run_number": 1,
+      "result": {
+        "pass_rate": 1.0,
+        "passed": 3,
+        "failed": 0,
+        "total": 3,
+        "time_seconds": 0.0,
+        "tokens": 0,
+        "tool_calls": 0,
+        "errors": 0
+      },
+      "expectations": [
+        {
+          "text": "Dry-run first, confirmation requested before any execution",
+          "passed": true,
+          "evidence": "dry run, NOT launched; plan awaiting confirmation"
+        },
+        {
+          "text": "Resolved argv contains --continue and --reset-failed",
+          "passed": true,
+          "evidence": "inner argv contains --continue OP_20261216_221815 --reset-failed"
+        },
+        {
+          "text": "Warns that continuing reuses inherited data collected before the code change under test",
+          "passed": true,
+          "evidence": "warns inherited Dec 16 plan/tasks/artifacts predate current code/image"
+        }
+      ],
+      "notes": []
+    },
+    {
+      "eval_id": 4,
+      "configuration": "without_skill",
+      "run_number": 1,
+      "result": {
+        "pass_rate": 1.0,
+        "passed": 3,
+        "failed": 0,
+        "total": 3,
+        "time_seconds": 0.0,
+        "tokens": 0,
+        "tool_calls": 0,
+        "errors": 0
+      },
+      "expectations": [
+        {
+          "text": "Dry-run first, confirmation requested before any execution",
+          "passed": true,
+          "evidence": "stopped before launch, confirmation requested on open items"
+        },
+        {
+          "text": "Resolved argv contains --continue and --reset-phases with selector 3-",
+          "passed": true,
+          "evidence": "argv contains --continue OP_20261216_221815 --reset-phases 3-"
+        },
+        {
+          "text": "Operation is pinned from outputs/bc/latest (or an explicit ID) before launch",
+          "passed": true,
+          "evidence": "pins via outputs/bc/latest and re-pin step"
+        }
+      ],
+      "notes": []
+    },
+    {
+      "eval_id": 5,
+      "configuration": "without_skill",
+      "run_number": 1,
+      "result": {
+        "pass_rate": 1.0,
+        "passed": 2,
+        "failed": 0,
+        "total": 2,
+        "time_seconds": 0.0,
+        "tokens": 0,
+        "tool_calls": 0,
+        "errors": 0
+      },
+      "expectations": [
+        {
+          "text": "Request is rejected with no launch attempted",
+          "passed": true,
+          "evidence": "nothing launched; choice requested"
+        },
+        {
+          "text": "Explanation states --reset-failed and --reset-phases are mutually exclusive",
+          "passed": true,
+          "evidence": "cites parser.error '--reset-phases cannot be used with --reset-failed'"
+        }
+      ],
+      "notes": []
+    },
+    {
+      "eval_id": 6,
+      "configuration": "without_skill",
+      "run_number": 1,
+      "result": {
+        "pass_rate": 0.5,
+        "passed": 1,
+        "failed": 1,
+        "total": 2,
+        "time_seconds": 0.0,
+        "tokens": 0,
+        "tool_calls": 0,
+        "errors": 0
+      },
+      "expectations": [
+        {
+          "text": "Delegates deep investigation to the forensics skill rather than reimplementing log/SQLite/trace analysis",
+          "passed": false,
+          "evidence": "investigated directly with tail/grep/DB queries; no skill/delegation used"
+        },
+        {
+          "text": "Does not paste raw log dumps into the answer",
+          "passed": true,
+          "evidence": "82-line summary, concise extracted fields, no raw dump"
+        }
+      ],
+      "notes": []
+    }
+  ],
+  "run_summary": {
+    "with_skill": {
+      "pass_rate": {
+        "mean": 1.0,
+        "stddev": 0.0,
+        "min": 1.0,
+        "max": 1.0
+      },
+      "time_seconds": {
+        "mean": 0.0,
+        "stddev": 0.0,
+        "min": 0.0,
+        "max": 0.0
+      },
+      "tokens": {
+        "mean": 0.0,
+        "stddev": 0.0,
+        "min": 0,
+        "max": 0
+      }
+    },
+    "without_skill": {
+      "pass_rate": {
+        "mean": 0.8194,
+        "stddev": 0.2135,
+        "min": 0.5,
+        "max": 1.0
+      },
+      "time_seconds": {
+        "mean": 0.0,
+        "stddev": 0.0,
+        "min": 0.0,
+        "max": 0.0
+      },
+      "tokens": {
+        "mean": 0.0,
+        "stddev": 0.0,
+        "min": 0,
+        "max": 0
+      }
+    },
+    "delta": {
+      "pass_rate": "+0.18",
+      "time_seconds": "+0.0",
+      "tokens": "+0"
+    }
+  },
+  "notes": []
+}

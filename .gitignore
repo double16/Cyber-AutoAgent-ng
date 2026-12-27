@@ -267,6 +267,7 @@ external_plugins/*/
 
 # working files
 runs.txt
+test-runs/
 
 # Beads / Dolt files (added by bd init)
 .dolt/
