@@ -2197,6 +2197,18 @@ class MultiAgentWorkflowController:
             )
         except Exception:
             batches = []
+        return self._creation_fingerprint_from_batches(plan, phase, batches)
+
+    def _creation_fingerprint_from_batches(
+        self, plan: OperationPlan, phase: PlanPhase, batches: list[TaskCreationBatch],
+    ) -> str:
+        """Hash one attempt's canonical inputs from already-computed batches.
+
+        Computing batches is the only side-effecting step of fingerprinting
+        (hypothesis binding, inventory merging); callers that already
+        computed batches for creation pass them here instead of recomputing.
+        """
+
         batch_groups = sorted(
             [target_id, kind, label, sorted(item_ids)]
             for batch in batches
@@ -2352,9 +2364,27 @@ class MultiAgentWorkflowController:
         Re-entry with the same fingerprint returns without invoking the
         model; a changed fingerprint re-enables creation. Zero new
         actionable tasks marks the fingerprint exhausted.
+
+        Batches are computed once per attempt: when no fingerprint is
+        supplied they feed both the fingerprint and creation, so the
+        binding/merging side effects of batch computation happen before
+        the seen check, exactly as when fingerprinting alone performed
+        them. When a fingerprint is supplied, batch computation is
+        deferred to creation so a seen re-entry still computes nothing.
+        A failed batch computation falls back to creation recomputing
+        (and raising) as before, rather than fingerprinting from empty
+        batches being silently reused for creation.
         """
 
-        fingerprint = fingerprint or self._creation_fingerprint(plan, phase)
+        batches: list[TaskCreationBatch] | None = None
+        if fingerprint is None:
+            try:
+                batches = self._task_creation_batches(
+                    plan, phase, self._remove_tool_guide_from_prompt(self.runtime.system_prompt),
+                )
+            except Exception:
+                batches = None
+            fingerprint = self._creation_fingerprint_from_batches(plan, phase, batches or [])
         if self._phase_creation_seen(plan, phase, fingerprint=fingerprint):
             self._log_workflow(
                 "task creation skipped phase=%s fingerprint=%s already attempted", phase.id, fingerprint,
@@ -2363,7 +2393,9 @@ class MultiAgentWorkflowController:
                 created_count=0, attempts=0, batch_count=1,
                 failure_reason="creation fingerprint already attempted",
             )
-        outcome = self._create_tasks(plan, phase)
+        outcome = self._create_tasks(plan, phase, batches=batches) if batches is not None else self._create_tasks(
+            plan, phase,
+        )
         try:
             self.state.record_phase_creation_attempt(
                 phase.id, fingerprint, exhausted=not outcome.made_progress,
@@ -3369,7 +3401,23 @@ class MultiAgentWorkflowController:
                     return
                 continue
 
-            if pending_task is None and self._supplemental_mapping_unassigned(plan, phase):
+            # Intentional deterministic bypass of the phase-evaluator task:
+            # _supplemental_mapping_unassigned proves, from structured contract
+            # metadata and a done supplemental-inventory task, that mapping
+            # work for unassigned supplemental items is required, and a
+            # creator attempt that creates no task for those items is a
+            # terminal mapping gap. Routing through _evaluate_phase could
+            # only return continue (which would re-enter this path and loop)
+            # or a terminal verdict the controller already knows, so the
+            # partial_failure verdict and supplemental_mapping_gap event are
+            # deterministic. Only classify once inputs are ready (or every
+            # prior phase is terminal, so no input can still arrive); a
+            # not-ready phase falls through to the input-readiness deferral.
+            if (
+                pending_task is None
+                and (self._phase_input_ready(plan, phase) or self._all_prior_phases_terminal(plan, phase))
+                and self._supplemental_mapping_unassigned(plan, phase)
+            ):
                 creation = self._create_tasks(plan, phase)
                 if creation.created_count:
                     continue
@@ -3527,6 +3575,19 @@ class MultiAgentWorkflowController:
                 creation_summary += f" Coverage incomplete: {creation.failure_reason}"
             self._log_workflow("%s", creation_summary)
             self._emit_workflow_event({"type": "output", "content": creation_summary})
+            # Intentional deterministic bypass of the phase-evaluator task:
+            # batch_count == 0 means the deterministic batch computation
+            # found no hypothesis-covered inventory groups, so
+            # _create_tasks_in_trace returned before invoking the creator at
+            # all. Input readiness and creator eligibility were already
+            # established above, so this is not a premature classification.
+            # An evaluator could only return continue (forced to
+            # partial_failure by the empty-creation rule) or diverge to
+            # done/not_applicable, which _guard_phase_terminal_decision
+            # permits for a phase with no work -- a model call with no
+            # decision value that would risk weakening the deterministic
+            # partial_failure verdict. A non-zero batch with zero creations
+            # still routes through _select_after_creation below.
             if phase.task_creation_mode == "hypothesis_dependent" and creation.batch_count == 0:
                 self._log_workflow(
                     "closing hypothesis-dependent phase=%s status=partial_failure reason=%s",
@@ -19088,15 +19149,19 @@ Return only the requested JSON decision, with at most three concrete evidence ga
             return system_prompt
         return f"{system_prompt}\n\n## Module Termination Policy\n{termination_policy}"
 
-    def _create_tasks(self, plan: OperationPlan, phase: PlanPhase) -> TaskCreationOutcome:
+    def _create_tasks(
+        self, plan: OperationPlan, phase: PlanPhase, *, batches: list[TaskCreationBatch] | None = None,
+    ) -> TaskCreationOutcome:
         with self._planning_trace_context("planning_update", **{"workflow.phase.id": phase.id}) as span:
-            outcome = self._create_tasks_in_trace(plan, phase)
+            outcome = self._create_tasks_in_trace(plan, phase, batches=batches)
             span.set_attribute("workflow.planning.created_count", outcome.created_count)
             if outcome.failure_reason:
                 span.set_status(otel_trace.Status(otel_trace.StatusCode.ERROR, outcome.failure_reason))
             return outcome
 
-    def _create_tasks_in_trace(self, plan: OperationPlan, phase: PlanPhase) -> TaskCreationOutcome:
+    def _create_tasks_in_trace(
+        self, plan: OperationPlan, phase: PlanPhase, *, batches: list[TaskCreationBatch] | None = None,
+    ) -> TaskCreationOutcome:
         if phase.dynamic_kind:
             return TaskCreationOutcome(
                 created_count=0,
@@ -19115,7 +19180,8 @@ Return only the requested JSON decision, with at most three concrete evidence ga
         before_actionable_count = len(
             self.state.list_tasks(phase=phase.id, status=["active", "pending"])
         )
-        batches = self._task_creation_batches(plan, phase, system_prompt)
+        if batches is None:
+            batches = self._task_creation_batches(plan, phase, system_prompt)
         if phase.task_creation_mode == "hypothesis_dependent" and not batches:
             return TaskCreationOutcome(
                 created_count=0,

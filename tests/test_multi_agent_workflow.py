@@ -7054,6 +7054,230 @@ def test_creation_fingerprint_stable_and_attempt_recorded_once(monkeypatch):
     assert second.created_count == 0 and create.call_count == 1
 
 
+def test_creation_fingerprint_golden_values_for_representative_phases():
+    from modules.operation_plugins.planning_contracts import PhaseTaskContract
+
+    def standard():
+        plan = OperationPlan(objective="assess", total_phases=1, phases=[PlanPhase(id=1, title="Recon")])
+        return plan, plan.phases[0], _selector_controller(plan, [])
+
+    def snapshot_dependent():
+        plan = OperationPlan(objective="assess", total_phases=2, phases=[
+            PlanPhase(id=1, title="Recon"),
+            PlanPhase(id=2, title="Map", task_creation_mode="snapshot_dependent"),
+        ])
+        return plan, plan.phases[1], _selector_controller(plan, [])
+
+    def hypothesis_dependent():
+        plan = OperationPlan(objective="assess", total_phases=2, phases=[
+            PlanPhase(id=1, title="Hypotheses", produces_hypotheses=True),
+            PlanPhase(id=2, title="Test", task_creation_mode="hypothesis_dependent"),
+        ])
+        return plan, plan.phases[1], _selector_controller(plan, [])
+
+    def hypothesis_dependent_bound():
+        plan = OperationPlan(objective="assess", total_phases=2, phases=[
+            PlanPhase(id=1, title="Hypotheses", produces_hypotheses=True,
+                      source_manifest_refs=("artifact:inv.json",)),
+            PlanPhase(id=2, title="Test", task_creation_mode="hypothesis_dependent"),
+        ])
+        return plan, plan.phases[1], _selector_controller(plan, [])
+
+    def finding_dependent():
+        plan = OperationPlan(objective="assess", total_phases=1, phases=[
+            PlanPhase(id=1, title="Confirm", task_creation_mode="finding_dependent"),
+        ])
+        state = FakeState(plan, finding_records=[
+            {"finding_uid": "f1", "resolution": "verified"},
+            {"finding_uid": "f2", "resolution": "pending"},
+            {"finding_uid": "f3", "resolution": "verified"},
+        ])
+        runtime = _runtime()
+        runtime.config.module = "web"
+        controller = MultiAgentWorkflowController(
+            runtime=runtime, budget=BudgetConfig(max_duration_minutes=60), state_store=state,
+        )
+        return plan, plan.phases[0], controller
+
+    def objective_dependent():
+        plan = OperationPlan(objective="assess", total_phases=1, phases=[
+            PlanPhase(id=1, title="Flag", task_creation_mode="objective_dependent"),
+        ])
+        state = FakeState(plan)
+        state.client.list_objective_candidates = lambda operation_id: [
+            {"candidate_uid": "obj-2"}, {"candidate_uid": "obj-1"}, {"no_uid": True},
+        ]
+        runtime = _runtime()
+        runtime.config.module = "web"
+        controller = MultiAgentWorkflowController(
+            runtime=runtime, budget=BudgetConfig(max_duration_minutes=60), state_store=state,
+        )
+        return plan, plan.phases[0], controller
+
+    def contract_snapshot_dependent():
+        plan = OperationPlan(objective="assess", total_phases=2, phases=[
+            PlanPhase(id=1, title="Recon", terminal_status="done", provided_workstreams=("recon",)),
+            PlanPhase(id=2, title="Map", task_creation_mode="snapshot_dependent"),
+        ])
+        controller = _selector_controller(plan, [])
+        controller._phase_task_contract = lambda _phase: PhaseTaskContract(
+            module="web", phase_id=2, mode="fanout", min_mapping_tasks=1,
+            mapping_workstreams=frozenset({"recon"}), prerequisite_workstreams=frozenset({"recon"}),
+        )
+        return plan, plan.phases[1], controller
+
+    def standard_requires_finding_candidates():
+        plan = OperationPlan(objective="assess", total_phases=1, phases=[
+            PlanPhase(id=1, title="Confirm", requires_finding_candidates=True),
+        ])
+        state = FakeState(plan, finding_records=[{"finding_uid": "fc1", "resolution": "verified"}])
+        runtime = _runtime()
+        runtime.config.module = "web"
+        controller = MultiAgentWorkflowController(
+            runtime=runtime, budget=BudgetConfig(max_duration_minutes=60), state_store=state,
+        )
+        return plan, plan.phases[0], controller
+
+    golden = {
+        "standard": ("ee06447c8cff5c0cd8581dc29b66f5cead7138e3434c0acf67de1d07b73a6a74", standard),
+        "snapshot_dependent": ("6835fb2a52934277dbe83f04660e0f4e9080b39605ae79d7fd5fff1d3eeea5be", snapshot_dependent),
+        "hypothesis_dependent": ("723cac101f9a8cd1164bdab1c62539616fca0cd1e49ecca8d950ca05708d5133", hypothesis_dependent),
+        "hypothesis_dependent_bound": ("b32e2e9035bc478c3889028570483077e26bd5a8ddd68a6b7b3c4dcbc62c7dd8", hypothesis_dependent_bound),
+        "finding_dependent": ("864ed85b0df0537d34287b03fb9f51c036d7f4308df7342b583ac588a5881c7d", finding_dependent),
+        "objective_dependent": ("8b1090916aa7b3e3796dff14a2923703882e9606ecde4faa8fddc38a1b848303", objective_dependent),
+        "contract_snapshot_dependent": ("d4746de4ef4439335f07b90725168dbd568937624b7f6690f119826e7f137225", contract_snapshot_dependent),
+        "standard_requires_finding_candidates": ("ab06bcac00a0e81f400c3b0f1dc621e9398db152d0eaeb82caf11cfaf15264dc", standard_requires_finding_candidates),
+    }
+    for name, (expected, builder) in golden.items():
+        plan, phase, controller = builder()
+        assert controller._creation_fingerprint(plan, phase) == expected, name
+
+
+def test_creation_fingerprint_from_batches_hashes_batch_groups_and_item_ids():
+    plan = _selector_plan(phases=1)
+    controller = _selector_controller(plan, [])
+    empty = controller._creation_fingerprint_from_batches(plan, plan.phases[0], [])
+    batches = [TaskCreationBatch(1, 1, None, (("target-1", "route", "label", ("item-2", "item-1")),), 0)]
+    with_groups = controller._creation_fingerprint_from_batches(plan, plan.phases[0], batches)
+    payload = {
+        "phase_id": 1,
+        "task_creation_mode": "standard",
+        "batch_groups": [["target-1", "route", "label", ["item-1", "item-2"]]],
+        "hypothesis_inventory_refs": [],
+        "finding_candidate_uids": [],
+        "objective_candidate_uids": [],
+        "completed_provider_workstreams": {},
+    }
+    expected = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    assert with_groups == expected
+    # Volatile batch fields (index/total/estimate) are not fingerprint inputs.
+    assert with_groups == controller._creation_fingerprint_from_batches(
+        plan, plan.phases[0], [TaskCreationBatch(9, 9, "artifact:x", batches[0].groups, 123)],
+    )
+    assert with_groups != empty
+
+
+def test_attempt_phase_creation_computes_batches_once_and_threads_them(monkeypatch):
+    from modules.agents.multi_agent_workflow import TaskCreationOutcome
+
+    plan = _selector_plan(phases=1)
+    controller = _selector_controller(plan, [])
+    real_batches = controller._task_creation_batches
+    computed = []
+
+    def counting_batches(*args):
+        result = real_batches(*args)
+        computed.append(result)
+        return result
+
+    monkeypatch.setattr(controller, "_task_creation_batches", counting_batches)
+    create = Mock(return_value=TaskCreationOutcome(created_count=1, attempts=1))
+    monkeypatch.setattr(controller, "_create_tasks", create)
+    outcome = controller._attempt_phase_creation(plan, plan.phases[0])
+    assert outcome.created_count == 1
+    assert len(computed) == 1
+    create.assert_called_once_with(plan, plan.phases[0], batches=computed[0])
+    assert controller.state.get_phase_creation_attempt(1) == (
+        controller._creation_fingerprint_from_batches(plan, plan.phases[0], computed[0]), False,
+    )
+
+
+def test_attempt_phase_creation_seen_reentry_computes_batches_once_and_skips_creation(monkeypatch):
+    from modules.agents.multi_agent_workflow import TaskCreationOutcome
+
+    plan = _selector_plan(phases=1)
+    controller = _selector_controller(plan, [])
+    real_batches = controller._task_creation_batches
+    calls = []
+
+    def counting_batches(*args):
+        calls.append(args)
+        return real_batches(*args)
+
+    monkeypatch.setattr(controller, "_task_creation_batches", counting_batches)
+    create = Mock(return_value=TaskCreationOutcome(created_count=0, attempts=1))
+    monkeypatch.setattr(controller, "_create_tasks", create)
+    assert controller._attempt_phase_creation(plan, plan.phases[0]).created_count == 0
+    assert len(calls) == 1 and create.call_count == 1
+    second = controller._attempt_phase_creation(plan, plan.phases[0])
+    assert second.created_count == 0 and second.attempts == 0
+    assert second.failure_reason == "creation fingerprint already attempted"
+    assert create.call_count == 1
+    assert len(calls) == 2
+
+
+def test_attempt_phase_creation_supplied_fingerprint_defers_batch_computation(monkeypatch):
+    from modules.agents.multi_agent_workflow import TaskCreationOutcome
+
+    plan = _selector_plan(phases=1)
+    controller = _selector_controller(plan, [])
+    monkeypatch.setattr(
+        controller, "_task_creation_batches", Mock(side_effect=AssertionError("batches must not be computed")),
+    )
+    create = Mock(return_value=TaskCreationOutcome(created_count=1, attempts=1))
+    monkeypatch.setattr(controller, "_create_tasks", create)
+    assert controller._attempt_phase_creation(plan, plan.phases[0], fingerprint="supplied").created_count == 1
+    create.assert_called_once_with(plan, plan.phases[0])
+    controller.state.record_phase_creation_attempt(1, "supplied", exhausted=True)
+    second = controller._attempt_phase_creation(plan, plan.phases[0], fingerprint="supplied")
+    assert second.created_count == 0
+    assert create.call_count == 1
+
+
+def test_attempt_phase_creation_failed_batch_computation_falls_back_to_creation(monkeypatch):
+    from modules.agents.multi_agent_workflow import TaskCreationOutcome
+
+    plan = _selector_plan(phases=1)
+    controller = _selector_controller(plan, [])
+    batches = Mock(side_effect=ValueError("no inventory"))
+    monkeypatch.setattr(controller, "_task_creation_batches", batches)
+    create = Mock(return_value=TaskCreationOutcome(created_count=0, attempts=1))
+    monkeypatch.setattr(controller, "_create_tasks", create)
+    assert controller._attempt_phase_creation(plan, plan.phases[0]).created_count == 0
+    assert batches.call_count == 1
+    create.assert_called_once_with(plan, plan.phases[0])
+    assert controller.state.get_phase_creation_attempt(1) == (
+        controller._creation_fingerprint_from_batches(plan, plan.phases[0], []), True,
+    )
+
+
+def test_create_tasks_uses_supplied_batches_without_recomputing(monkeypatch):
+    plan = OperationPlan(objective="assess", total_phases=2, phases=[
+        PlanPhase(id=1, title="Hypotheses", produces_hypotheses=True),
+        PlanPhase(id=2, title="Test", task_creation_mode="hypothesis_dependent"),
+    ])
+    controller = _selector_controller(plan, [])
+    batches = Mock(side_effect=AssertionError("batches must not be recomputed"))
+    monkeypatch.setattr(controller, "_task_creation_batches", batches)
+    outcome = controller._create_tasks(plan, plan.phases[1], batches=[])
+    assert outcome.batch_count == 0 and outcome.created_count == 0
+    batches.assert_not_called()
+    # Without supplied batches, creation computes them itself.
+    monkeypatch.setattr(controller, "_task_creation_batches", Mock(return_value=[]))
+    assert controller._create_tasks(plan, plan.phases[1]).batch_count == 0
+    controller._task_creation_batches.assert_called_once()
+
+
 def test_creation_fingerprint_change_reenables_and_success_blocks_replan_reentry(monkeypatch):
     from modules.agents.multi_agent_workflow import TaskCreationOutcome
 
@@ -7475,6 +7699,285 @@ def test_run_controller_owned_classification_defers_until_provider_terminal(monk
     # "continue" decision is deterministically forced to partial_failure.
     assert evaluations == [(1, (None, None)), (2, ("done", None))]
     assert [phase.terminal_status for phase in state.plan.phases] == ["done", "partial_failure"]
+    assert runtime.callback_handler.termination_events
+
+
+def _batch_zero_hypothesis_plan():
+    return OperationPlan(
+        objective="assess", total_phases=2,
+        phases=[
+            PlanPhase(
+                id=1, title="Hypotheses", produces_hypotheses=True, terminal_status="done",
+                source_manifest_refs=("artifact:artifacts/inventory.json",),
+            ),
+            PlanPhase(id=2, title="Test", task_creation_mode="hypothesis_dependent"),
+        ],
+    )
+
+
+def test_run_hypothesis_zero_batch_bypasses_evaluator_deterministically(monkeypatch):
+    from modules.agents.multi_agent_workflow import TaskCreationOutcome
+
+    plan = _batch_zero_hypothesis_plan()
+    state = _PreservingRunState(plan)
+    runtime = _runtime()
+    runtime.config.module = "web"
+    controller = MultiAgentWorkflowController(
+        runtime=runtime, budget=BudgetConfig(max_duration_minutes=60), state_store=state, max_iterations=10,
+    )
+    _stub_run_reconciles(monkeypatch, controller)
+    controller._phase_task_contract = lambda _phase: None
+    controller._hypothesis_testing_unnecessary = lambda _plan, _phase: False
+    controller._task_creation_batches = Mock(return_value=[])
+    create = Mock(return_value=TaskCreationOutcome(
+        created_count=0, attempts=1, batch_count=0,
+        failure_reason="No completed hypothesis-covered inventory groups are available for testing.",
+    ))
+    controller._create_tasks = create
+    controller._evaluate_phase = Mock(side_effect=AssertionError("zero-batch phase must not be evaluated"))
+    controller._create_phase_evaluator_task = Mock(
+        side_effect=AssertionError("zero-batch phase must not get an evaluator task"),
+    )
+
+    controller.run()
+
+    assert state.plan.phases[1].terminal_status == "partial_failure"
+    create.assert_called_once()
+    controller._evaluate_phase.assert_not_called()
+    controller._create_phase_evaluator_task.assert_not_called()
+    assert runtime.callback_handler.termination_events
+
+
+def test_run_hypothesis_nonzero_batch_zero_creation_routes_through_evaluator(monkeypatch):
+    from modules.agents.multi_agent_workflow import TaskCreationOutcome, WorkflowDecision
+
+    plan = _batch_zero_hypothesis_plan()
+    state = _PreservingRunState(plan)
+    runtime = _runtime()
+    runtime.config.module = "web"
+    controller = MultiAgentWorkflowController(
+        runtime=runtime, budget=BudgetConfig(max_duration_minutes=60), state_store=state, max_iterations=10,
+    )
+    _stub_run_reconciles(monkeypatch, controller)
+    controller._phase_task_contract = lambda _phase: None
+    controller._hypothesis_testing_unnecessary = lambda _plan, _phase: False
+    controller._task_creation_batches = Mock(return_value=[])
+    controller._create_tasks = Mock(return_value=TaskCreationOutcome(
+        created_count=0, attempts=1, batch_count=1, failure_reason="creator created no actionable work",
+    ))
+    controller._run_task = _evaluator_only_run_task(controller)
+    evaluations = []
+
+    def evaluate(current_plan, phase):
+        evaluations.append(phase.id)
+        return WorkflowDecision(status="continue", reason="no runnable work")
+
+    controller._evaluate_phase = evaluate
+
+    controller.run()
+
+    # A batch existed but the creator made no work: the evaluator runs, and
+    # its continue after an empty creation is forced to partial_failure.
+    assert evaluations == [2]
+    assert state.plan.phases[1].terminal_status == "partial_failure"
+    assert any(task.kind == "phase_evaluator" and task.status == "done" for task in state.tasks)
+
+
+def test_run_hypothesis_not_ready_phase_is_not_classified(monkeypatch):
+    plan = OperationPlan(
+        objective="assess", total_phases=2,
+        phases=[
+            # The producer is itself input-not-ready (no prior phase), so no
+            # phase is creator-eligible or drainable and selection falls
+            # through to the hypothesis-dependent phase for deferral.
+            PlanPhase(id=1, title="Hypotheses", produces_hypotheses=True, task_creation_mode="snapshot_dependent"),
+            PlanPhase(id=2, title="Test", task_creation_mode="hypothesis_dependent"),
+        ],
+    )
+    state = _PreservingRunState(plan)
+    runtime = _runtime()
+    runtime.config.module = "web"
+    controller = MultiAgentWorkflowController(
+        runtime=runtime, budget=BudgetConfig(max_duration_minutes=60), state_store=state,
+        work_selection="impact", max_iterations=4,
+    )
+    _stub_run_reconciles(monkeypatch, controller)
+    controller._phase_task_contract = lambda _phase: None
+    controller._hypothesis_testing_unnecessary = lambda _plan, _phase: False
+    controller._attempt_phase_creation = Mock(
+        side_effect=AssertionError("not-ready phase must not attempt creation"),
+    )
+    controller._evaluate_phase = Mock(side_effect=AssertionError("not-ready phase must not be evaluated"))
+
+    controller.run()
+
+    assert [phase.terminal_status for phase in state.plan.phases] == [None, None]
+    controller._attempt_phase_creation.assert_not_called()
+    controller._evaluate_phase.assert_not_called()
+    assert runtime.callback_handler.termination_events
+
+
+def _supplemental_gap_plan():
+    return OperationPlan(
+        objective="assess", total_phases=2,
+        phases=[
+            PlanPhase(id=1, title="Recon", terminal_status="done"),
+            PlanPhase(id=2, title="Map", task_creation_mode="snapshot_dependent"),
+        ],
+    )
+
+
+def test_run_supplemental_mapping_gap_bypasses_evaluator_when_inputs_ready(monkeypatch):
+    from modules.agents.multi_agent_workflow import TaskCreationOutcome
+
+    plan = _supplemental_gap_plan()
+    state = _PreservingRunState(plan, tasks=[
+        _selector_task("supplemental-1", 2, status="done",
+                       recovery_context={"supplemental_inventory": {"role": "user"}}),
+    ])
+    runtime = _runtime()
+    runtime.config.module = "web"
+    controller = MultiAgentWorkflowController(
+        runtime=runtime, budget=BudgetConfig(max_duration_minutes=60), state_store=state, max_iterations=10,
+    )
+    _stub_run_reconciles(monkeypatch, controller)
+    controller._phase_task_contract = lambda _phase: None
+    controller._supplemental_mapping_unassigned = Mock(return_value=True)
+    controller._create_tasks = Mock(return_value=TaskCreationOutcome(
+        created_count=0, attempts=1, failure_reason="unassigned_supplemental_inventory",
+    ))
+    controller._evaluate_phase = Mock(side_effect=AssertionError("supplemental gap must not be evaluated"))
+    controller._create_phase_evaluator_task = Mock(
+        side_effect=AssertionError("supplemental gap must not get an evaluator task"),
+    )
+
+    controller.run()
+
+    assert state.plan.phases[1].terminal_status == "partial_failure"
+    event = next(e for e in runtime.callback_handler.events if e["type"] == "supplemental_mapping_gap")
+    assert event == {
+        "type": "supplemental_mapping_gap", "phase": 2, "reason": "unassigned_supplemental_inventory",
+    }
+    controller._evaluate_phase.assert_not_called()
+    controller._create_phase_evaluator_task.assert_not_called()
+
+
+def test_run_supplemental_mapping_gap_when_all_prior_phases_terminal(monkeypatch):
+    from modules.agents.multi_agent_workflow import TaskCreationOutcome
+
+    plan = OperationPlan(
+        objective="assess", total_phases=2,
+        phases=[
+            PlanPhase(id=1, title="Recon", terminal_status="partial_failure"),
+            PlanPhase(id=2, title="Map", task_creation_mode="snapshot_dependent"),
+        ],
+    )
+    state = _PreservingRunState(plan, tasks=[
+        _selector_task("supplemental-1", 2, status="done",
+                       recovery_context={"supplemental_inventory": {"role": "user"}}),
+    ])
+    runtime = _runtime()
+    runtime.config.module = "web"
+    controller = MultiAgentWorkflowController(
+        runtime=runtime, budget=BudgetConfig(max_duration_minutes=60), state_store=state, max_iterations=10,
+    )
+    _stub_run_reconciles(monkeypatch, controller)
+    controller._phase_task_contract = lambda _phase: None
+    # Contract prerequisites never complete, so input readiness is False;
+    # every prior phase is terminal, so no input can still arrive.
+    controller._contract_prerequisite_workstreams = (
+        lambda phase: frozenset({"provider_workstream"}) if phase.id == 2 else frozenset()
+    )
+    controller._completed_provider_workstream_map = lambda _plan, _phase, required: {
+        workstream: set() for workstream in required
+    }
+    controller._supplemental_mapping_unassigned = Mock(return_value=True)
+    controller._create_tasks = Mock(return_value=TaskCreationOutcome(
+        created_count=0, attempts=1, failure_reason="unassigned_supplemental_inventory",
+    ))
+
+    controller.run()
+
+    assert state.plan.phases[1].terminal_status == "partial_failure"
+    assert any(e["type"] == "supplemental_mapping_gap" for e in runtime.callback_handler.events)
+
+
+def test_run_supplemental_mapping_creation_then_gap(monkeypatch):
+    from modules.agents.multi_agent_workflow import TaskCreationOutcome
+
+    plan = _supplemental_gap_plan()
+    state = _PreservingRunState(plan, tasks=[
+        _selector_task("supplemental-1", 2, status="done",
+                       recovery_context={"supplemental_inventory": {"role": "user"}}),
+    ])
+    runtime = _runtime()
+    runtime.config.module = "web"
+    controller = MultiAgentWorkflowController(
+        runtime=runtime, budget=BudgetConfig(max_duration_minutes=60), state_store=state, max_iterations=10,
+    )
+    _stub_run_reconciles(monkeypatch, controller)
+    controller._phase_task_contract = lambda _phase: None
+    controller._supplemental_mapping_unassigned = Mock(return_value=True)
+    calls = []
+
+    def create_tasks(_plan, _phase):
+        calls.append(len(calls))
+        if len(calls) == 1:
+            state.store_task(_selector_task("mapping-1", 2))
+            return TaskCreationOutcome(created_count=1, attempts=1)
+        return TaskCreationOutcome(created_count=0, attempts=1, failure_reason="gap")
+
+    controller._create_tasks = create_tasks
+
+    def run_task(current_plan, phase, task):
+        assert task.task_uid == "mapping-1"
+        state.mark_task(task, "done", "mapped")
+
+    controller._run_task = run_task
+
+    controller.run()
+
+    # First attempt created work, so the phase continued; only the later
+    # zero-creation attempt closed it as a supplemental mapping gap.
+    assert len(calls) == 2
+    assert state.plan.phases[1].terminal_status == "partial_failure"
+
+
+def test_run_supplemental_mapping_gap_defers_when_inputs_not_ready(monkeypatch):
+    plan = OperationPlan(
+        objective="assess", total_phases=2,
+        phases=[
+            # The prior phase is itself input-not-ready (no prior phase), so
+            # neither phase is creator-eligible or drainable and selection
+            # falls through to phase 2 for deferral.
+            PlanPhase(id=1, title="Recon", task_creation_mode="snapshot_dependent"),
+            PlanPhase(id=2, title="Map", task_creation_mode="snapshot_dependent"),
+        ],
+    )
+    state = _PreservingRunState(plan, tasks=[
+        _selector_task("done-1", 1, status="done"),
+        _selector_task("supplemental-1", 2, status="done",
+                       recovery_context={"supplemental_inventory": {"role": "user"}}),
+    ])
+    runtime = _runtime()
+    runtime.config.module = "web"
+    controller = MultiAgentWorkflowController(
+        runtime=runtime, budget=BudgetConfig(max_duration_minutes=60), state_store=state,
+        work_selection="impact", max_iterations=4,
+    )
+    _stub_run_reconciles(monkeypatch, controller)
+    controller._phase_task_contract = lambda _phase: None
+    supplemental = Mock(return_value=True)
+    controller._supplemental_mapping_unassigned = supplemental
+    controller._create_tasks = Mock(side_effect=AssertionError("not-ready phase must not create supplemental tasks"))
+    controller._evaluate_phase = Mock(side_effect=AssertionError("not-ready phase must not be evaluated"))
+
+    controller.run()
+
+    assert [phase.terminal_status for phase in state.plan.phases] == [None, None]
+    supplemental.assert_not_called()
+    controller._create_tasks.assert_not_called()
+    controller._evaluate_phase.assert_not_called()
     assert runtime.callback_handler.termination_events
 
 
@@ -27293,7 +27796,7 @@ def test_task_creation_reports_aggregate_persisted_count_once(monkeypatch, caplo
         max_iterations=2 if not created_count else sys.maxsize,
     )
 
-    def create(_plan, _phase):
+    def create(_plan, _phase, *, batches=None):
         for index in range(created_count):
             state.store_task(Task(f"new-{index}", "New task", "Assigned work", phase=1, status="pending"))
         return workflow_mod.TaskCreationOutcome(

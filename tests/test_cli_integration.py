@@ -387,6 +387,120 @@ def test_main_continue_ctf_preserves_persisted_flag_config_with_empty_env(monkey
     )
 
 
+def _mock_continue_ctf_main(monkeypatch, tmp_path, *, persisted=None, env=None):
+    """Mock main() for a continuation, with per-field CTF env control.
+
+    ``env`` maps each of CYBER_CTF / CYBER_FLAG_FORMAT / CYBER_FLAG_LENGTH
+    to the value to set; names absent from ``env`` (or when ``env`` is None)
+    are deleted, so a test can supply exactly one non-empty explicit value
+    while the other fields must be inherited from ``persisted``.
+    """
+    server_config = SimpleNamespace(
+        output=SimpleNamespace(base_dir=str(tmp_path)),
+        llm=SimpleNamespace(model_id="test-model", temperature=0.0, max_tokens=100, top_p=None),
+        embedding=SimpleNamespace(model_id="test-embedding"),
+    )
+    fake_manager = SimpleNamespace(
+        get_server_config=Mock(return_value=server_config),
+        get_mcp_config=Mock(return_value=SimpleNamespace(enabled=False, connections=[])),
+        get_default_region=Mock(return_value="us-east-1"),
+        get_provider=Mock(return_value="bedrock"),
+    )
+    store = MagicMock()
+    store.get_operation_ctf_config.return_value = (
+        {"ctf_mode": True, "flag_format": r"ZZ-\d+", "flag_length": 6} if persisted is None else persisted
+    )
+    store.set_operation_ctf_config.reset_mock()
+    monkeypatch.setattr(cyberautoagent, "get_config_manager", lambda: fake_manager)
+    monkeypatch.setattr(cyberautoagent, "setup_logging", Mock(return_value=Mock()))
+    monkeypatch.setattr(cyberautoagent, "ensure_workspace_marker_files", Mock())
+    monkeypatch.setattr(cyberautoagent, "restore_continuation_state", Mock(return_value=("test", None)))
+    monkeypatch.setattr(cyberautoagent, "create_application_store", Mock(return_value=store))
+    monkeypatch.setattr(cyberautoagent, "get_application_database_path", lambda _cfg: str(tmp_path / "app.db"))
+    monkeypatch.setattr(
+        cyberautoagent, "update_latest_output_pointer",
+        Mock(return_value=SimpleNamespace(success=False, pointer_path="", message="")),
+    )
+    monkeypatch.setattr(cyberautoagent, "setup_telemetry", Mock(side_effect=_StopAfterReset))
+    monkeypatch.setenv("CYBER_AGENT_OUTPUT_DIR", str(tmp_path))
+    for name in ("CYBER_CTF", "CYBER_FLAG_FORMAT", "CYBER_FLAG_LENGTH"):
+        if env and name in env:
+            monkeypatch.setenv(name, env[name])
+        else:
+            monkeypatch.delenv(name, raising=False)
+    return store
+
+
+def _continue_argv(tmp_path, *extra):
+    return [
+        "cyberautoagent", "--target", "example.com", "--objective", "test",
+        "--region", "us-east-1", "--output-dir", str(tmp_path),
+        "--continue", "OP_PERSISTED", *extra,
+    ]
+
+
+def test_main_continue_flag_length_cli_overrides_persisted_length_only(monkeypatch, tmp_path):
+    """--flag-length alone wins over persisted flag_length; format and ctf_mode are inherited."""
+    store = _mock_continue_ctf_main(monkeypatch, tmp_path)
+    monkeypatch.setattr(cyberautoagent.sys, "argv", _continue_argv(tmp_path, "--flag-length", "12"))
+    with pytest.raises(_StopAfterReset):
+        cyberautoagent.main()
+    store.get_operation_ctf_config.assert_called_once_with("OP_PERSISTED")
+    store.set_operation_ctf_config.assert_called_once_with(
+        "OP_PERSISTED", ctf_mode=True, flag_format=r"ZZ-\d+", flag_length=12,
+    )
+
+
+def test_main_continue_flag_format_env_overrides_persisted_format_only(monkeypatch, tmp_path):
+    """Non-empty CYBER_FLAG_FORMAT wins; persisted flag_length and ctf_mode are inherited."""
+    store = _mock_continue_ctf_main(monkeypatch, tmp_path, env={"CYBER_FLAG_FORMAT": r"AA-\d+"})
+    monkeypatch.setattr(cyberautoagent.sys, "argv", _continue_argv(tmp_path))
+    with pytest.raises(_StopAfterReset):
+        cyberautoagent.main()
+    store.get_operation_ctf_config.assert_called_once_with("OP_PERSISTED")
+    store.set_operation_ctf_config.assert_called_once_with(
+        "OP_PERSISTED", ctf_mode=True, flag_format=r"AA-\d+", flag_length=6,
+    )
+
+
+def test_main_continue_flag_format_cli_overrides_persisted_format_only(monkeypatch, tmp_path):
+    """--flag-format alone wins over persisted flag_format; length and ctf_mode are inherited."""
+    store = _mock_continue_ctf_main(monkeypatch, tmp_path)
+    monkeypatch.setattr(cyberautoagent.sys, "argv", _continue_argv(tmp_path, "--flag-format", r"BB-\d+"))
+    with pytest.raises(_StopAfterReset):
+        cyberautoagent.main()
+    store.get_operation_ctf_config.assert_called_once_with("OP_PERSISTED")
+    store.set_operation_ctf_config.assert_called_once_with(
+        "OP_PERSISTED", ctf_mode=True, flag_format=r"BB-\d+", flag_length=6,
+    )
+
+
+def test_main_continue_flag_length_env_overrides_persisted_length_only(monkeypatch, tmp_path):
+    """Non-empty CYBER_FLAG_LENGTH wins; persisted flag_format and ctf_mode are inherited."""
+    store = _mock_continue_ctf_main(monkeypatch, tmp_path, env={"CYBER_FLAG_LENGTH": "9"})
+    monkeypatch.setattr(cyberautoagent.sys, "argv", _continue_argv(tmp_path))
+    with pytest.raises(_StopAfterReset):
+        cyberautoagent.main()
+    store.get_operation_ctf_config.assert_called_once_with("OP_PERSISTED")
+    store.set_operation_ctf_config.assert_called_once_with(
+        "OP_PERSISTED", ctf_mode=True, flag_format=r"ZZ-\d+", flag_length=9,
+    )
+
+
+def test_main_continue_ctf_flag_length_cli_inherits_format_only(monkeypatch, tmp_path):
+    """--ctf --flag-length overrides only the length; persisted flag_format is inherited."""
+    store = _mock_continue_ctf_main(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        cyberautoagent.sys, "argv", _continue_argv(tmp_path, "--ctf", "--flag-length", "42")
+    )
+    with pytest.raises(_StopAfterReset):
+        cyberautoagent.main()
+    store.get_operation_ctf_config.assert_called_once_with("OP_PERSISTED")
+    store.set_operation_ctf_config.assert_called_once_with(
+        "OP_PERSISTED", ctf_mode=True, flag_format=r"ZZ-\d+", flag_length=42,
+    )
+
+
 def test_work_selection_env_is_documented_and_forwarded():
     root = Path(__file__).resolve().parent.parent
     env_example = (root / ".env.example").read_text(encoding="utf-8")
