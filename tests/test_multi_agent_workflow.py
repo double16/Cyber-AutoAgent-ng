@@ -3,6 +3,7 @@ import asyncio
 import hashlib
 import inspect
 import json
+import sys
 from contextlib import contextmanager
 from dataclasses import replace
 from email.message import Message
@@ -101,16 +102,25 @@ def _acceptance(criterion_id="task-outcome"):
     )
 
 
-def test_replanned_phase_bypasses_phase_evaluation_for_fresh_task_creation():
-    replanned_task = SimpleNamespace(status="replanned")
-    controller = object.__new__(MultiAgentWorkflowController)
-    controller.state = SimpleNamespace(
-        list_tasks=lambda *, phase=None, status=None: [] if status else [replanned_task],
+def test_replanned_tasks_do_not_count_as_drained_work():
+    # Replanned tasks are archived, not current-workflow work, so a phase
+    # holding only replanned tasks has not drained current work; only an
+    # explicit zero-creation attempt counts as a drain.
+    plan = OperationPlan(
+        objective="assess",
+        total_phases=1,
+        phases=[PlanPhase(id=1, title="Recon",)],
     )
-    controller._log_workflow = Mock()
+    replanned = Task(
+        task_uid="archived", title="Archived", objective="run", acceptance=_acceptance("archived"),
+        phase=1, status="replanned",
+    )
+    controller = _selector_controller(plan, [replanned])
 
-    assert controller._should_evaluate_phase(PlanPhase(id=3, title="Validate", status="active")) is False
-    controller._log_workflow.assert_called_once()
+    assert controller._create_phase_evaluator_task(plan, plan.phases[0]) is None
+    assert controller._create_phase_evaluator_task(
+        plan, plan.phases[0], empty_creation=True, task_uid="explicit-empty",
+    ) is not None
 
 
 def test_replanned_tasks_are_excluded_from_phase_evaluator_and_coverage():
@@ -304,9 +314,8 @@ def test_shell_outcome_retains_existing_declared_output_artifact(monkeypatch, tm
 def test_journaled_katana_outcome_satisfies_crawl_execution_requirement(monkeypatch, tmp_path):
     plan = OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=1,
-        phases=[PlanPhase(id=1, title="Recon", status="active")],
+        phases=[PlanPhase(id=1, title="Recon",)],
         targets=[OperationTarget("target-1", "http://target.test", "network")],
     )
     criterion = AcceptanceCriterion(
@@ -1089,7 +1098,7 @@ def test_invalid_credential_schedules_prioritized_same_role_registration(monkeyp
         "role": "member",
         "blocked_task_uid": "authenticated-task",
     }
-    assert controller._get_pending_task(1).task_uid == replacement.task_uid
+    assert controller._select_pending_task(plan).task_uid == replacement.task_uid
     store.record_credential_status.assert_called_once_with(
         "OP_TEST", "credential-1", "invalid", "operation", "mapped login endpoint returned HTTP 401",
         ["artifact://login.har"],
@@ -2968,9 +2977,8 @@ def test_artifact_retention_preserves_execution_receipts_from_fresher_task_state
 def test_controller_seeds_secret_candidate_only_from_target_scoped_tool_outcomes(monkeypatch):
     plan = OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=1,
-        phases=[PlanPhase(id=1, title="Recon", status="active")],
+        phases=[PlanPhase(id=1, title="Recon",)],
         targets=[OperationTarget(target_id="target-1", value="http://target.test", type="network")],
     )
     task = Task(
@@ -3037,9 +3045,8 @@ def test_controller_seeds_secret_candidate_only_from_target_scoped_tool_outcomes
 def test_controller_skips_unavailable_artifact_during_secret_candidate_seeding(monkeypatch):
     plan = OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=1,
-        phases=[PlanPhase(id=1, title="Recon", status="active")],
+        phases=[PlanPhase(id=1, title="Recon",)],
         targets=[OperationTarget(target_id="target-1", value="http://target.test", type="network")],
     )
     task = Task(
@@ -3315,13 +3322,11 @@ def test_destination_snapshot_failure_marks_task_partial_without_agent_repair(mo
 def test_finding_dependent_phase_closes_without_verified_candidates(monkeypatch, finding_records):
     plan = OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=1,
         phases=[
             PlanPhase(
                 id=1,
                 title="Correlation",
-                status="active",
                 requires_finding_candidates=True,
             ),
         ],
@@ -3338,12 +3343,11 @@ def test_finding_dependent_phase_closes_without_verified_candidates(monkeypatch,
         transitions.append((phase_id, status))
         updated = OperationPlan(
             objective=current_plan.objective,
-            current_phase=phase_id,
             total_phases=1,
             phases=[PlanPhase(
                 id=1,
                 title="Correlation",
-                status=status,
+                terminal_status=status,
                 requires_finding_candidates=True,
             )],
         )
@@ -3366,7 +3370,6 @@ def test_phase_title_does_not_override_structured_candidate_dependency_metadata(
     phase = PlanPhase(
         id=1,
         title="Impact Demonstration",
-        status="active",
         criteria="Demonstrate impact",
         requires_finding_candidates=False,
     )
@@ -3491,6 +3494,7 @@ class FakeState:
                  objective_records=None):
         self.plan = plan
         self.tasks = list(tasks or [])
+        self.creation_ledger = {}
         self.acceptance_complete = acceptance_complete
         self.acceptance_results = {}
         self.finding_records = list(finding_records or [])
@@ -3597,6 +3601,16 @@ class FakeState:
     def list_finding_records(self):
         return list(self.finding_records)
 
+    def get_phase_creation_attempt(self, phase_id):
+        return self.creation_ledger.get(phase_id)
+
+    def record_phase_creation_attempt(self, phase_id, fingerprint, *, exhausted):
+        self.creation_ledger[phase_id] = (fingerprint, bool(exhausted))
+
+    def clear_phase_creation_attempts(self, phase_ids):
+        for phase_id in phase_ids:
+            self.creation_ledger.pop(phase_id, None)
+
     def rebind_finding_verification_task(self, task, replacement):
         for record in self.finding_records:
             if (
@@ -3659,83 +3673,24 @@ class FakeState:
         raise ValueError("unknown finding")
 
     def activate_task(self, task):
-        return self.store_task(Task(
-            task_uid=task.task_uid,
-            title=task.title,
-            objective=task.objective,
-            acceptance=task.acceptance,
-            phase=task.phase,
-            status="active",
-            status_reason="activated",
-            evidence=task.evidence,
-            created_at=task.created_at,
-            kind=task.kind,
-            reference_id=task.reference_id,
-            replacement_of=task.replacement_of,
-            supersedes_criteria=task.supersedes_criteria,
-            recovery_context=task.recovery_context,
-            target_scope=task.target_scope,
-            target_ids=task.target_ids,
-        ))
+        return self.store_task(replace(task, status="active", status_reason="activated"))
 
     def mark_task(self, task, status, reason=""):
-        return self.store_task(Task(
-            task_uid=task.task_uid,
-            title=task.title,
-            objective=task.objective,
-            acceptance=task.acceptance,
-            phase=task.phase,
-            status=status,
-            status_reason=reason,
-            evidence=task.evidence,
-            created_at=task.created_at,
-            kind=task.kind,
-            reference_id=task.reference_id,
-            replacement_of=task.replacement_of,
-            supersedes_criteria=task.supersedes_criteria,
-            recovery_context=task.recovery_context,
-        ))
+        return self.store_task(replace(task, status=status, status_reason=reason))
 
     def defer_task(self, task, reason=""):
-        return self.store_task(Task(
-            task_uid=task.task_uid,
-            title=task.title,
-            objective=task.objective,
-            acceptance=task.acceptance,
-            phase=task.phase,
-            status="pending",
-            status_reason=reason,
-            evidence=task.evidence,
-            created_at=task.created_at,
-            kind=task.kind,
-            reference_id=task.reference_id,
-            target_scope=task.target_scope,
-            target_ids=task.target_ids,
-        ))
+        return self.store_task(replace(task, status="pending", status_reason=reason))
 
     def reassign_task_phase(self, task, phase_id):
-        return self.store_task(Task(
-            task_uid=task.task_uid,
-            title=task.title,
-            objective=task.objective,
-            acceptance=task.acceptance,
-            phase=phase_id,
-            status=task.status,
-            status_reason=task.status_reason,
-            evidence=task.evidence,
-            created_at=task.created_at,
-            kind=task.kind,
-            reference_id=task.reference_id,
-        ))
+        return self.store_task(replace(task, phase=phase_id))
 
     def mark_phase(self, plan, phase_id, status):
         phases = [
-            PlanPhase(id=phase.id, title=phase.title, status=status if phase.id == phase_id else phase.status)
+            PlanPhase(id=phase.id, title=phase.title, terminal_status=status if phase.id == phase_id else phase.terminal_status)
             for phase in plan.phases
         ]
         self.plan = OperationPlan(
             objective=plan.objective,
-            current_phase=phase_id,
             total_phases=len(phases),
             phases=phases,
             constraints=plan.constraints,
@@ -3743,17 +3698,13 @@ class FakeState:
         )
         return self.plan
 
-    def ensure_active_phase(self, plan):
-        return plan
-
     def reopen_plan(self, plan):
         phases = [
-            PlanPhase(id=phase.id, title=phase.title, status="active" if index == 0 else "pending")
-            for index, phase in enumerate(plan.phases)
+            PlanPhase(id=phase.id, title=phase.title, terminal_status=None)
+            for phase in plan.phases
         ]
         self.plan = OperationPlan(
             objective=plan.objective,
-            current_phase=1,
             total_phases=len(phases),
             phases=phases,
             constraints=plan.constraints,
@@ -3763,11 +3714,8 @@ class FakeState:
 
     def create_plan_from_dict(self, plan_data):
         phases = [PlanPhase.from_obj(phase) for phase in plan_data["phases"]]
-        if not any(phase.status == "active" for phase in phases):
-            phases[0] = PlanPhase(id=phases[0].id, title=phases[0].title, status="active")
         self.plan = OperationPlan(
             objective=plan_data["objective"],
-            current_phase=1,
             total_phases=len(phases),
             phases=phases,
             constraints=plan_data.get("constraints", []),
@@ -3796,29 +3744,19 @@ class AdvancingFakeState(FakeState):
             PlanPhase(
                 id=phase.id,
                 title=phase.title,
-                status=status if phase.id == phase_id else phase.status,
+                terminal_status=status if phase.id == phase_id else phase.terminal_status,
                 criteria=phase.criteria,
             )
             for phase in plan.phases
         ]
-        next_phase = next((phase for phase in phases if phase.status == "pending"), None)
-        if next_phase:
-            phases = [
-                PlanPhase(
-                    id=phase.id,
-                    title=phase.title,
-                    status="active" if phase.id == next_phase.id else phase.status,
-                    criteria=phase.criteria,
-                )
-                for phase in phases
-            ]
         self.plan = OperationPlan(
             objective=plan.objective,
-            current_phase=next_phase.id if next_phase else phase_id,
             total_phases=len(phases),
             phases=phases,
             constraints=plan.constraints,
-            assessment_complete=next_phase is None,
+            assessment_complete=all(
+                phase.terminal_status in {"done", "partial_failure", "blocked", "not_applicable"} for phase in phases
+            ),
         )
         return self.plan
 
@@ -3826,9 +3764,8 @@ class AdvancingFakeState(FakeState):
 def _plan():
     return OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=1,
-        phases=[PlanPhase(id=1, title="Recon", status="active")],
+        phases=[PlanPhase(id=1, title="Recon",)],
         constraints=["Stay within the authorized target scope"],
         assessment_complete=False,
     )
@@ -3880,9 +3817,8 @@ def _runtime(progress=0, env_ints=None, env_floats=None):
 def test_phase_contract_prompt_distinguishes_controller_and_executor_synthesis():
     plan = OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=1,
-        phases=[PlanPhase(id=1, title="Mapping", status="active")],
+        phases=[PlanPhase(id=1, title="Mapping",)],
     )
     runtime = _runtime()
     runtime.config.module = "web"
@@ -3894,7 +3830,15 @@ def test_phase_contract_prompt_distinguishes_controller_and_executor_synthesis()
 
     assert "controller-owned inventory synthesis" in controller._phase_task_contract_prompt(plan.phases[0])
 
-    runtime.config.module = "ctf"
+    # No shipped module now declares executor-owned synthesis (the former ctf
+    # contract is replaced by the CTF overlay), so inject an executor contract.
+    from modules.operation_plugins.planning_contracts import PhaseTaskContract
+
+    controller._phase_task_contract = lambda _phase: PhaseTaskContract(
+        module="fixture", phase_id=1, mode="fanout_with_synthesis", min_mapping_tasks=3,
+        mapping_workstreams=frozenset({"a", "b", "c"}), synthesis_workstream="surface",
+        synthesis_output_kind="artifact", synthesis_execution="executor",
+    )
     assert "executor-owned synthesis" in controller._phase_task_contract_prompt(plan.phases[0])
 
 
@@ -3918,9 +3862,8 @@ def test_controller_resolves_task_local_request_artifact_as_execution_evidence(
 ):
     plan = OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=1,
-        phases=[PlanPhase(id=1, title="Test", status="active")],
+        phases=[PlanPhase(id=1, title="Test",)],
         targets=[OperationTarget("target-1", "http://target.test", "network")],
     )
     criterion = AcceptanceCriterion(
@@ -4004,9 +3947,8 @@ def test_controller_resolves_task_local_request_artifact_as_execution_evidence(
 def test_controller_binds_later_editor_artifact_to_subject_matched_request(monkeypatch, tmp_path):
     plan = OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=1,
-        phases=[PlanPhase(id=1, title="Test", status="active")],
+        phases=[PlanPhase(id=1, title="Test",)],
         targets=[OperationTarget("target-1", "http://target.test", "network")],
     )
     criterion = AcceptanceCriterion(
@@ -4101,9 +4043,8 @@ def test_controller_binds_later_editor_artifact_to_subject_matched_request(monke
 def test_execution_recovery_tools_preserve_authorized_request_providers():
     plan = OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=1,
-        phases=[PlanPhase(id=1, title="Test", status="active")],
+        phases=[PlanPhase(id=1, title="Test",)],
         targets=[OperationTarget("target-1", "http://target.test", "network")],
     )
     task = TaskModel(
@@ -4150,9 +4091,8 @@ def test_execution_recovery_tools_preserve_authorized_request_providers():
 def test_credential_provisioning_recovery_preserves_registration_capabilities():
     plan = OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=1,
-        phases=[PlanPhase(id=1, title="Credential Provisioning", status="active")],
+        phases=[PlanPhase(id=1, title="Credential Provisioning",)],
         targets=[OperationTarget("target-1", "http://target.test", "network")],
     )
     task = TaskModel(
@@ -4204,9 +4144,8 @@ def test_credential_provisioning_recovery_preserves_registration_capabilities():
 def test_credential_provisioning_output_recovery_requests_retry_and_coverage_gap():
     plan = OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=1,
-        phases=[PlanPhase(id=1, title="Credential Provisioning", status="active")],
+        phases=[PlanPhase(id=1, title="Credential Provisioning",)],
         targets=[OperationTarget("target-1", "http://target.test", "network")],
     )
     task = TaskModel(
@@ -4253,9 +4192,8 @@ def test_same_cycle_acceptance_resolves_live_http_request_evidence(monkeypatch, 
     )
     plan = OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=1,
-        phases=[PlanPhase(id=1, title="Recon", status="active")],
+        phases=[PlanPhase(id=1, title="Recon",)],
         targets=[OperationTarget("target-1", "http://target.test", "network")],
     )
     task = Task(
@@ -4365,9 +4303,8 @@ def test_controller_does_not_match_root_requirement_to_another_route(monkeypatch
     )
     plan = OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=1,
-        phases=[PlanPhase(id=1, title="Recon", status="active")],
+        phases=[PlanPhase(id=1, title="Recon",)],
         targets=[OperationTarget("target-1", "http://target.test", "network")],
     )
     task = Task(
@@ -4422,9 +4359,8 @@ def test_task_prompt_builder_rejects_task_from_another_phase():
 def test_controller_reconciles_curl_evidence_before_loop_replacement(monkeypatch, tmp_path):
     plan = OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=1,
-        phases=[PlanPhase(id=1, title="Test", status="active")],
+        phases=[PlanPhase(id=1, title="Test",)],
         targets=[OperationTarget("target-1", "http://target.test", "network")],
     )
     criterion = AcceptanceCriterion(
@@ -4484,9 +4420,8 @@ def test_controller_reconciles_curl_evidence_before_loop_replacement(monkeypatch
 def test_controller_aggregates_request_receipts_into_enumeration_evidence(monkeypatch, tmp_path, tool_name):
     plan = OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=1,
-        phases=[PlanPhase(id=1, title="Test", status="active")],
+        phases=[PlanPhase(id=1, title="Test",)],
         targets=[OperationTarget("target-1", "http://target.test", "network")],
     )
     criterion = AcceptanceCriterion(
@@ -4560,9 +4495,8 @@ def test_controller_aggregates_request_receipts_into_enumeration_evidence(monkey
 def test_controller_does_not_infer_enumeration_from_duplicate_request_receipts(monkeypatch, tmp_path, tool_name):
     plan = OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=1,
-        phases=[PlanPhase(id=1, title="Test", status="active")],
+        phases=[PlanPhase(id=1, title="Test",)],
         targets=[OperationTarget("target-1", "http://target.test", "network")],
     )
     criterion = AcceptanceCriterion(
@@ -4626,9 +4560,8 @@ def test_controller_does_not_use_unrelated_analysis_artifact_as_execution_eviden
 ):
     plan = OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=1,
-        phases=[PlanPhase(id=1, title="Test", status="active")],
+        phases=[PlanPhase(id=1, title="Test",)],
         targets=[OperationTarget("target-1", "http://target.test", "network")],
     )
     criterion = AcceptanceCriterion(
@@ -4693,9 +4626,8 @@ def test_controller_does_not_use_unrelated_analysis_artifact_as_execution_eviden
 def test_controller_matches_target_execution_subject_to_concrete_target_value():
     plan = OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=1,
-        phases=[PlanPhase(id=1, title="Test", status="active")],
+        phases=[PlanPhase(id=1, title="Test",)],
         targets=[OperationTarget("target-1", "/workspace/source", "filesystem")],
     )
     task = TaskModel(
@@ -4728,9 +4660,8 @@ def test_controller_matches_target_execution_subject_to_concrete_target_value():
 def test_controller_matches_root_route_to_target_url_without_trailing_slash():
     plan = OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=1,
-        phases=[PlanPhase(id=1, title="Test", status="active")],
+        phases=[PlanPhase(id=1, title="Test",)],
         targets=[OperationTarget("target-1", "http://target.test:8080", "network")],
     )
     task = TaskModel(
@@ -5164,9 +5095,8 @@ def test_execution_source_bindings_preserve_case_and_directory_boundaries(path, 
 def test_controller_matches_root_url_with_trailing_slash_from_structured_shell_input():
     plan = OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=1,
-        phases=[PlanPhase(id=1, title="Test", status="active")],
+        phases=[PlanPhase(id=1, title="Test",)],
         targets=[OperationTarget("target-1", "http://192.168.253.101:3001", "network")],
     )
     task = TaskModel(
@@ -5205,9 +5135,8 @@ def test_controller_matches_root_url_with_trailing_slash_from_structured_shell_i
 def test_controller_keeps_root_execution_subject_scope_exact(tool_url):
     plan = OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=1,
-        phases=[PlanPhase(id=1, title="Test", status="active")],
+        phases=[PlanPhase(id=1, title="Test",)],
         targets=[OperationTarget("target-1", "http://192.168.253.101:3001", "network")],
     )
     task = TaskModel(
@@ -5236,9 +5165,8 @@ def test_controller_keeps_root_execution_subject_scope_exact(tool_url):
 def test_controller_does_not_match_root_route_from_artifact_path_alone():
     plan = OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=1,
-        phases=[PlanPhase(id=1, title="Test", status="active")],
+        phases=[PlanPhase(id=1, title="Test",)],
         targets=[OperationTarget("target-1", "http://target.test", "network")],
     )
     task = TaskModel(
@@ -5266,9 +5194,8 @@ def test_controller_does_not_match_root_route_from_artifact_path_alone():
 def test_controller_accepts_valid_inventory_manifest_from_unknown_mcp_producer(monkeypatch, tmp_path):
     plan = OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=1,
-        phases=[PlanPhase(id=1, title="Inventory", status="active")],
+        phases=[PlanPhase(id=1, title="Inventory",)],
         targets=[OperationTarget("target-1", "http://target.test", "network")],
     )
     criterion = AcceptanceCriterion(
@@ -5340,9 +5267,8 @@ def test_controller_accepts_valid_inventory_manifest_from_unknown_mcp_producer(m
 def test_controller_links_inventory_converter_to_subject_bound_recon_execution(monkeypatch, tmp_path):
     plan = OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=1,
-        phases=[PlanPhase(id=1, title="Inventory", status="active")],
+        phases=[PlanPhase(id=1, title="Inventory",)],
         targets=[OperationTarget("target-1", "http://target.test", "network")],
     )
     criterion = AcceptanceCriterion(
@@ -5435,8 +5361,8 @@ def test_controller_links_inventory_converter_to_subject_bound_recon_execution(m
 
 def _inventory_chain_context(monkeypatch, tmp_path, *, inventory_valid=True):
     plan = OperationPlan(
-        objective="assess", current_phase=1, total_phases=1,
-        phases=[PlanPhase(id=1, title="Inventory", status="active")],
+        objective="assess", total_phases=1,
+        phases=[PlanPhase(id=1, title="Inventory",)],
         targets=[OperationTarget("target-1", "http://target.test", "network")],
     )
     task = TaskModel(
@@ -5889,8 +5815,8 @@ def test_publication_only_recovery_tools_offer_browser_inventory_converter():
 
 def test_execution_recovery_tools_offer_browser_inventory_converter_for_interactive_procedure():
     plan = OperationPlan(
-        objective="assess", current_phase=1, total_phases=1,
-        phases=[PlanPhase(id=1, title="Inventory", status="active")],
+        objective="assess", total_phases=1,
+        phases=[PlanPhase(id=1, title="Inventory",)],
         targets=[OperationTarget("target-1", "http://target.test", "network")],
     )
     task = TaskModel(
@@ -5984,8 +5910,8 @@ def test_real_browser_inventory_output_resolves_interactive_requirement(monkeypa
     assert goto_lineage
 
     plan = OperationPlan(
-        objective="assess", current_phase=1, total_phases=1,
-        phases=[PlanPhase(id=1, title="Inventory", status="active")],
+        objective="assess", total_phases=1,
+        phases=[PlanPhase(id=1, title="Inventory",)],
         targets=[OperationTarget("target-1", "http://target.test", "network")],
     )
     requirement = ExecutionRequirement(
@@ -6107,9 +6033,8 @@ def test_inventory_chain_rejects_malformed_and_mis_scoped_identity_context(monke
 def test_controller_accepts_target_bound_artifact_from_unknown_mcp_producer(monkeypatch, tmp_path):
     plan = OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=1,
-        phases=[PlanPhase(id=1, title="Analysis", status="active")],
+        phases=[PlanPhase(id=1, title="Analysis",)],
         targets=[OperationTarget("target-1", "http://target.test", "network")],
     )
     criterion = AcceptanceCriterion(
@@ -6175,9 +6100,8 @@ def test_controller_accepts_target_bound_artifact_from_unknown_mcp_producer(monk
 def test_controller_excludes_editor_from_execution_receipts(monkeypatch, tmp_path):
     plan = OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=1,
-        phases=[PlanPhase(id=1, title="Analysis", status="active")],
+        phases=[PlanPhase(id=1, title="Analysis",)],
         targets=[OperationTarget("target-1", "/workspace/source", "filesystem")],
     )
     criterion = AcceptanceCriterion(
@@ -6256,9 +6180,8 @@ def test_controller_does_not_resolve_unknown_execution_capability(monkeypatch, t
     )
     plan = OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=1,
-        phases=[PlanPhase(id=1, title="Test", status="active")],
+        phases=[PlanPhase(id=1, title="Test",)],
         targets=[OperationTarget("target-1", "target.test", "network")],
     )
     state = FakeState(plan, tasks=[task])
@@ -6373,9 +6296,8 @@ def test_controller_acceptance_replay_clears_pending_payload_after_success():
 def test_controller_reconciles_same_cycle_inventory_evidence_before_acceptance_recovery(monkeypatch, tmp_path):
     plan = OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=1,
-        phases=[PlanPhase(id=1, title="Inventory", status="active")],
+        phases=[PlanPhase(id=1, title="Inventory",)],
         targets=[OperationTarget("target-1", "http://target.test", "network")],
     )
     criterion = AcceptanceCriterion(
@@ -6478,9 +6400,8 @@ def test_controller_reconciles_same_cycle_inventory_evidence_before_acceptance_r
 def test_controller_keeps_pending_acceptance_when_same_cycle_evidence_is_invalid(monkeypatch, tmp_path):
     plan = OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=1,
-        phases=[PlanPhase(id=1, title="Inventory", status="active")],
+        phases=[PlanPhase(id=1, title="Inventory",)],
         targets=[OperationTarget("target-1", "http://target.test", "network")],
     )
     criterion = AcceptanceCriterion(
@@ -6574,9 +6495,8 @@ def test_controller_keeps_pending_acceptance_when_same_cycle_evidence_is_invalid
 def test_output_prerequisite_requires_typed_current_operation_artifact(monkeypatch, tmp_path):
     plan = OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=1,
-        phases=[PlanPhase(id=1, title="Inventory", status="active")],
+        phases=[PlanPhase(id=1, title="Inventory",)],
         targets=[OperationTarget("target-1", "http://target.test", "network")],
     )
     requirement = ExecutionRequirement(
@@ -6662,9 +6582,1043 @@ def test_output_prerequisite_prompt_keeps_acceptance_replay_controller_owned():
 
 
 def test_plan_phase_accepts_partial_failure_and_blocked_statuses():
-    assert PlanPhase(id=1, title="Phase", status="partial_failure").status == "partial_failure"
-    assert PlanPhase(id=2, title="Phase", status="blocked").status == "blocked"
-    assert PlanPhase(id=3, title="Phase", status="not_applicable").status == "not_applicable"
+    assert PlanPhase(id=1, title="Phase", terminal_status="partial_failure").terminal_status == "partial_failure"
+    assert PlanPhase(id=2, title="Phase", terminal_status="blocked").terminal_status == "blocked"
+    assert PlanPhase(id=3, title="Phase", terminal_status="not_applicable").terminal_status == "not_applicable"
+
+
+def test_plan_phase_terminal_status_defaults_to_unevaluated_and_rejects_sequencing_values():
+    assert PlanPhase(id=1, title="Phase").terminal_status is None
+    assert PlanPhase(id=2, title="Phase", terminal_status="complete").terminal_status == "done"
+    with pytest.raises(ValueError, match="terminal_status"):
+        PlanPhase(id=3, title="Phase", terminal_status="active")
+    with pytest.raises(ValueError, match="terminal_status"):
+        PlanPhase(id=4, title="Phase", terminal_status="pending")
+    assert PlanPhase.from_obj(
+        {"id": 5, "title": "Phase", "produces_hypotheses": False}
+    ).terminal_status is None
+
+
+def _selector_controller(plan, tasks, *, work_selection=None, module="web", fraction=None, ctf_mode=None):
+    runtime = _runtime()
+    runtime.config.module = module
+    controller = MultiAgentWorkflowController(
+        runtime=runtime,
+        budget=BudgetConfig(max_duration_minutes=60),
+        state_store=FakeState(plan, tasks),
+        work_selection=work_selection,
+        ctf_mode=ctf_mode,
+    )
+    if fraction is not None:
+        # Untruncated fraction, while FakeCallbackHandler.get_budget_progress
+        # keeps returning its integer (truncated) value.
+        runtime.callback_handler.get_budget_progress_fraction = lambda fraction=fraction: fraction
+    return controller
+
+
+def _selector_plan(phases=3):
+    return OperationPlan(
+        objective="assess",
+        total_phases=phases,
+        phases=[PlanPhase(id=index, title=f"Phase {index}") for index in range(1, phases + 1)],
+    )
+
+
+def _selector_task(uid, phase, *, status="pending", created_at="2026-01-01T00:00:00",
+                   kind="standard", priority=100, recovery_context=None):
+    return Task(
+        task_uid=uid, title=uid, objective="run", acceptance=_acceptance(uid),
+        phase=phase, status=status, created_at=created_at, kind=kind,
+        priority=priority, recovery_context=recovery_context or {},
+    )
+
+
+def test_global_selector_prefers_active_task_regardless_of_phase():
+    plan = _selector_plan()
+    tasks = [
+        _selector_task("p1", 1),
+        _selector_task("a3", 3, status="active"),
+    ]
+    phase, task = _selector_controller(plan, tasks)._select_next_task(plan)
+    assert (phase.id, task.task_uid) == (3, "a3")
+    assert _selector_controller(plan, tasks)._select_target_phase(plan).id == 3
+
+
+def test_global_selector_prefers_active_task_in_terminal_phase():
+    plan = _selector_plan()
+    plan.phases[0] = replace(plan.phases[0], terminal_status="partial_failure")
+    tasks = [_selector_task("p2", 2), _selector_task("a1", 1, status="active")]
+    phase, task = _selector_controller(plan, tasks)._select_next_task(plan)
+    assert (phase.id, task.task_uid) == (1, "a1")
+    assert _selector_controller(plan, tasks)._select_target_phase(plan).id == 1
+
+
+def test_global_selector_returns_no_phase_when_all_terminal_and_no_active():
+    plan = _selector_plan()
+    plan.phases = [replace(phase, terminal_status="done") for phase in plan.phases]
+    assert _selector_controller(plan, [])._select_next_task(plan) == (None, None)
+    assert _selector_controller(plan, [])._select_target_phase(plan) is None
+
+
+def test_global_selector_ignores_pending_tasks_in_terminal_phases():
+    plan = _selector_plan()
+    plan.phases[0] = replace(plan.phases[0], terminal_status="done")
+    pending = _selector_task("p1", 1)
+    assert _selector_controller(plan, [pending])._select_pending_task(plan) is None
+    phase, task = _selector_controller(plan, [pending])._select_next_task(plan)
+    assert (phase.id, task) == (2, None)
+
+
+@pytest.mark.parametrize(
+    ("mode", "pending_phase", "active_phase", "active_phase_terminal", "expected_phase"),
+    [
+        ("coverage", 2, None, False, 2),
+        ("impact", 2, None, False, 2),
+        ("impact", 1, None, False, 1),
+        ("coverage", 3, None, False, 3),
+        ("coverage", 1, 2, False, 2),
+        ("impact", 2, 1, True, 1),
+    ],
+)
+def test_select_target_phase_matches_selector_for_pending_and_active_work(
+    mode, pending_phase, active_phase, active_phase_terminal, expected_phase,
+):
+    # Health prediction delegates to _select_target_phase, so it must return
+    # the selector's phase even when pending work sits in a non-extremal
+    # phase, and an active task must anchor it even in a terminal phase.
+    plan = _selector_plan()
+    if active_phase_terminal and active_phase is not None:
+        plan.phases[active_phase - 1] = replace(plan.phases[active_phase - 1], terminal_status="done")
+    tasks = [_selector_task(f"p{pending_phase}", pending_phase)]
+    if active_phase is not None:
+        tasks.append(_selector_task(f"a{active_phase}", active_phase, status="active"))
+    controller = _selector_controller(plan, tasks, work_selection=mode)
+    assert controller._select_target_phase(plan).id == expected_phase
+    phase, task = controller._select_next_task(plan)
+    assert phase.id == expected_phase
+    assert task.task_uid == (f"a{active_phase}" if active_phase is not None else f"p{pending_phase}")
+    assert {item.task_uid: item.status for item in controller.state.tasks} == {
+        item.task_uid: item.status for item in tasks
+    }
+
+
+def test_select_target_phase_mirrors_creator_and_drainable_fallbacks():
+    # No pending work: health prediction must anchor to the same phase the
+    # selector would create work for or drain, not a mode-directed open phase.
+    plan = OperationPlan(
+        objective="assess", total_phases=2,
+        phases=[
+            PlanPhase(id=1, title="Recon"),
+            PlanPhase(id=2, title="Map", task_creation_mode="snapshot_dependent"),
+        ],
+    )
+    controller = _selector_controller(plan, [_selector_task("done-1", 1, status="done")], work_selection="impact")
+    assert controller._select_next_task(plan)[0].id == 1
+    assert controller._select_target_phase(plan).id == 1
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected_uid", "expected_phase"),
+    [
+        ("coverage", "p1", 1),
+        ("impact", "p3", 3),
+    ],
+)
+def test_global_selector_phase_direction(mode, expected_uid, expected_phase):
+    plan = _selector_plan()
+    tasks = [_selector_task("p1", 1), _selector_task("p3", 3)]
+    phase, task = _selector_controller(plan, tasks, work_selection=mode)._select_next_task(plan)
+    assert (task.task_uid, phase.id) == (expected_uid, expected_phase)
+
+
+@pytest.mark.parametrize(
+    ("first_kwargs", "second_kwargs", "winner", "description"),
+    [
+        (
+            {"recovery_context": {"credential_replacement": {"credential_id": "c1"}}},
+            {},
+            "first",
+            "credential-replacement beats a plain task",
+        ),
+        (
+            {"kind": "finding_validation"},
+            {},
+            "first",
+            "validation kind beats a plain task",
+        ),
+        (
+            {"kind": "finding_validation"},
+            {"recovery_context": {"credential_replacement": {"credential_id": "c1"}}},
+            "second",
+            "credential-replacement beats validation kind",
+        ),
+        (
+            {"priority": 200},
+            {"priority": 100},
+            "first",
+            "higher priority wins within a bucket",
+        ),
+        (
+            {"priority": 100, "recovery_context": {"phase_task_contract": {"task_role": "synthesis"}}},
+            {"priority": 100},
+            "second",
+            "synthesis runs last within a priority bucket",
+        ),
+        (
+            {"priority": 200, "recovery_context": {"phase_task_contract": {"task_role": "synthesis"}}},
+            {"priority": 100},
+            "first",
+            "priority outranks synthesis-last",
+        ),
+        (
+            {"created_at": "2026-01-01T00:00:00"},
+            {"created_at": "2026-01-02T00:00:00"},
+            "first",
+            "oldest created_at wins a full tie",
+        ),
+    ],
+)
+def test_global_selector_sort_keys(first_kwargs, second_kwargs, winner, description):
+    # Both tasks live in the same phase so only the named key can decide.
+    first = _selector_task("first", 2, **first_kwargs)
+    second = _selector_task("second", 2, **second_kwargs)
+    plan = _selector_plan()
+    selected = _selector_controller(plan, [first, second], work_selection="coverage")._select_pending_task(plan)
+    assert selected.task_uid == winner, description
+
+
+def test_global_selector_phase_direction_outranks_structural_keys():
+    plan = _selector_plan()
+    # The later-phase task is a credential replacement; direction still wins.
+    tasks = [
+        _selector_task("p1", 1),
+        _selector_task("repl", 3, recovery_context={"credential_replacement": {}}),
+    ]
+    assert _selector_controller(plan, tasks, work_selection="coverage")._select_pending_task(plan).task_uid == "p1"
+    assert _selector_controller(plan, tasks, work_selection="impact")._select_pending_task(plan).task_uid == "repl"
+
+
+def test_global_selector_does_not_activate_a_second_task():
+    plan = _selector_plan()
+    tasks = [_selector_task("a1", 1, status="active"), _selector_task("p2", 2)]
+    controller = _selector_controller(plan, tasks)
+    assert controller._activate_next_task(plan).task_uid == "a1"
+    assert [task.status for task in controller.state.tasks if task.task_uid == "p2"] == ["pending"]
+
+
+def test_global_selector_activates_only_the_chosen_pending_task():
+    plan = _selector_plan()
+    tasks = [_selector_task("p1", 1), _selector_task("p3", 3)]
+    controller = _selector_controller(plan, tasks, work_selection="impact")
+    assert controller._activate_next_task(plan).task_uid == "p3"
+    statuses = {task.task_uid: task.status for task in controller.state.tasks}
+    assert statuses == {"p1": "pending", "p3": "active"}
+
+
+def test_global_selector_defers_evaluator_until_creation_drains(monkeypatch):
+    # A phase with only done tasks is a drain, not a creator trigger; the
+    # earliest input-ready empty phase (phase 2) is the creation target,
+    # and no evaluator is created on first sight of a drain.
+    plan = _selector_plan()
+    controller = _selector_controller(plan, [_selector_task("done1", 1, status="done")])
+    recording = Mock(wraps=controller._create_phase_evaluator_task)
+    monkeypatch.setattr(controller, "_create_phase_evaluator_task", recording)
+    phase, task = controller._select_next_task(plan)
+    assert (phase.id, task) == (2, None)
+    recording.assert_not_called()
+
+
+def test_global_selector_creates_evaluator_after_creation_drains_with_explicit_gates(monkeypatch):
+    plan = _selector_plan()
+    controller = _selector_controller(plan, [_selector_task("done1", 1, status="done")])
+    created = []
+    original = controller._create_phase_evaluator_task
+
+    def recording(*args, **kwargs):
+        created.append(kwargs)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(controller, "_create_phase_evaluator_task", recording)
+    task = controller._select_after_creation(plan, plan.phases[0])
+    assert task is not None and task.kind == "phase_evaluator" and task.status == "pending"
+    assert created == [{"creator_eligible": False, "input_ready": True, "empty_creation": True}]
+
+
+def test_global_selector_after_creation_prefers_new_pending_work():
+    plan = _selector_plan()
+    controller = _selector_controller(plan, [_selector_task("new", 2)])
+    task = controller._select_after_creation(plan, plan.phases[0])
+    assert task.task_uid == "new" and task.status == "active"
+
+
+def test_global_selector_after_consumed_evaluator_goes_through_creation():
+    plan = _selector_plan()
+    evaluator = _selector_task(
+        "evaluated", 1, status="done", kind="phase_evaluator", priority=-1,
+        recovery_context={"phase_evaluator": True},
+    )
+    tasks = [_selector_task("done1", 1, status="done"), evaluator]
+    phase, task = _selector_controller(plan, tasks)._select_next_task(plan)
+    # No fresh evaluator before a creation attempt; the earliest empty
+    # input-ready phase is the creation target, not the drained phase.
+    assert (phase.id, task) == (2, None)
+
+
+def test_integration_selection_ctf_deferral_and_evaluator_fresh_per_drain(monkeypatch):
+    """Tie the epic's selection model together with faked state only.
+
+    CTF defaults to impact; coverage/impact ordering and the auto 30%
+    switch pick the pending task; an objective_dependent phase defers
+    until candidates exist or prior phases are terminal; a drained phase
+    yields a fresh priority -1 evaluator only after creation drains.
+    """
+    plan = _selector_plan(phases=3)
+    tasks = [_selector_task("p1", 1), _selector_task("p3", 3)]
+    assert _selector_controller(plan, tasks, work_selection="coverage")._select_pending_task(plan).task_uid == "p1"
+    assert _selector_controller(plan, tasks, work_selection="impact")._select_pending_task(plan).task_uid == "p3"
+    assert _selector_controller(plan, tasks, fraction=0.709)._effective_work_selection() == "impact"
+    assert _selector_controller(plan, tasks, fraction=0.70)._effective_work_selection() == "coverage"
+
+    monkeypatch.delenv("CYBER_WORK_SELECTION", raising=False)
+    monkeypatch.delenv("CYBER_CTF", raising=False)
+    ctf = _selector_controller(plan, tasks, module="code_security", ctf_mode=True)
+    assert ctf._configured_work_selection() == "impact"
+    assert ctf._select_pending_task(plan).task_uid == "p3"
+
+    ctf_plan = OperationPlan(
+        objective="capture flag", total_phases=2,
+        phases=[
+            PlanPhase(id=1, title="Mapping"),
+            PlanPhase(id=2, title="Flag confirmation", task_creation_mode="objective_dependent"),
+        ],
+    )
+    deferred = _selector_controller(ctf_plan, [], ctf_mode=True)
+    assert deferred._phase_input_ready(ctf_plan, ctf_plan.phases[1]) is False
+    assert deferred._select_next_task(ctf_plan)[0].id == 1
+    deferred._objective_candidate_uids = lambda: ["cand-1"]
+    assert deferred._phase_input_ready(ctf_plan, ctf_plan.phases[1]) is True
+
+    drained_plan = _selector_plan(phases=1)
+    drained = _selector_controller(drained_plan, [_selector_task("done-1", 1, status="done")])
+    phase, task = drained._select_next_task(drained_plan)
+    assert (phase.id, task) == (1, None)  # creation target first, no evaluator yet
+    evaluator = drained._select_after_creation(drained_plan, drained_plan.phases[0])
+    assert evaluator.kind == "phase_evaluator" and evaluator.priority == -1 and evaluator.status == "pending"
+    # A consumed evaluator does not suppress a fresh one on the next drain.
+    consumed = _selector_task(
+        "eval-1", 1, status="done", kind="phase_evaluator", priority=-1,
+        recovery_context={"phase_evaluator": True},
+    )
+    again = _selector_controller(
+        drained_plan, [_selector_task("done-1", 1, status="done"), consumed],
+    )
+    fresh = again._select_after_creation(drained_plan, drained_plan.phases[0])
+    assert fresh is not None and fresh.task_uid != "eval-1" and fresh.kind == "phase_evaluator"
+
+
+def test_global_selector_does_not_create_evaluator_without_prior_work():
+    plan = _selector_plan()
+    phase, task = _selector_controller(plan, [])._select_next_task(plan)
+    assert (phase.id, task) == (1, None)
+
+
+def test_creator_eligible_only_replanned_and_live_evaluator():
+    plan = _selector_plan(phases=1)
+    tasks = [
+        _selector_task("archived", 1, status="replanned"),
+        _selector_task("eval", 1, status="pending", kind="phase_evaluator", priority=-1),
+    ]
+    assert _selector_controller(plan, tasks)._creator_eligible_phase(plan, plan.phases[0]) is True
+    for blocking in ("pending", "active", "done", "superseded", "partial_failure"):
+        controller = _selector_controller(plan, [_selector_task("t", 1, status=blocking)])
+        assert controller._creator_eligible_phase(plan, plan.phases[0]) is False, blocking
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected"), [("coverage", 1), ("impact", 1)],
+)
+def test_creator_scan_earliest_input_ready_empty_phase_regardless_of_mode(mode, expected):
+    plan = _selector_plan(phases=3)
+    controller = _selector_controller(plan, [], work_selection=mode)
+    assert controller._select_creator_eligible_phase(plan).id == expected
+    phase, task = controller._select_next_task(plan)
+    assert (phase.id, task) == (expected, None)
+
+
+def test_snapshot_input_readiness_defers_until_prior_phase_done():
+    plan = OperationPlan(
+        objective="assess", total_phases=2,
+        phases=[
+            PlanPhase(id=1, title="Recon"),
+            PlanPhase(id=2, title="Map", task_creation_mode="snapshot_dependent"),
+        ],
+    )
+    controller = _selector_controller(plan, [])
+    assert controller._phase_input_ready(plan, plan.phases[1]) is False
+    assert controller._creator_eligible_phase(plan, plan.phases[1]) is False
+    assert controller.state.get_phase_creation_attempt(2) is None
+    plan.phases[0] = replace(plan.phases[0], terminal_status="done")
+    controller = _selector_controller(plan, [])
+    assert controller._phase_input_ready(plan, plan.phases[1]) is True
+    assert controller._creator_eligible_phase(plan, plan.phases[1]) is True
+
+
+def test_selector_impact_prefers_drainable_earlier_phase_over_not_ready_late_phase():
+    # Phase 1 is done-only (drainable) and Phase 2 is snapshot_dependent
+    # while Phase 1 is still open. Impact mode must drain Phase 1 first
+    # instead of selecting the not-ready late phase.
+    plan = OperationPlan(
+        objective="assess", total_phases=2,
+        phases=[
+            PlanPhase(id=1, title="Recon"),
+            PlanPhase(id=2, title="Map", task_creation_mode="snapshot_dependent"),
+        ],
+    )
+    controller = _selector_controller(
+        plan, [_selector_task("done-1", 1, status="done")], work_selection="impact",
+    )
+    assert controller._phase_input_ready(plan, plan.phases[1]) is False
+    phase, task = controller._select_next_task(plan)
+    assert (phase.id, task) == (1, None)
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected_phase"),
+    [("coverage", 1), ("impact", 2)],
+)
+def test_selector_drainable_direction_among_drainable_phases(mode, expected_phase):
+    plan = _selector_plan(phases=2)
+    tasks = [
+        _selector_task("done-1", 1, status="done"),
+        _selector_task("done-2", 2, status="done"),
+    ]
+    phase, task = _selector_controller(plan, tasks, work_selection=mode)._select_next_task(plan)
+    assert (phase.id, task) == (expected_phase, None)
+
+
+def test_hypothesis_input_readiness_requires_done_bound_producer(monkeypatch):
+    plan = OperationPlan(
+        objective="assess", total_phases=2,
+        phases=[
+            PlanPhase(id=1, title="Hypotheses", produces_hypotheses=True),
+            PlanPhase(id=2, title="Test", task_creation_mode="hypothesis_dependent"),
+        ],
+    )
+    controller = _selector_controller(plan, [])
+    assert controller._phase_input_ready(plan, plan.phases[1]) is False
+    plan.phases[0] = replace(plan.phases[0], terminal_status="done")
+    controller = _selector_controller(plan, [])
+    monkeypatch.setattr(controller, "_bind_hypothesis_inventory", lambda _p, _ph: plan)
+    assert controller._phase_input_ready(plan, plan.phases[1]) is False
+    plan.phases[0] = replace(plan.phases[0], terminal_status="done", source_manifest_refs=("artifact:inv.json",))
+    assert controller._phase_input_ready(plan, plan.phases[1]) is True
+
+
+def test_finding_input_readiness_candidates_or_all_producers_terminal():
+    plan = OperationPlan(
+        objective="assess", total_phases=2,
+        phases=[
+            PlanPhase(id=1, title="Hunt"),
+            PlanPhase(id=2, title="Confirm", task_creation_mode="finding_dependent"),
+        ],
+    )
+    controller = _selector_controller(plan, [])
+    assert controller._phase_input_ready(plan, plan.phases[1]) is False
+    plan.phases[0] = replace(plan.phases[0], terminal_status="partial_failure")
+    controller = _selector_controller(plan, [])
+    assert controller._phase_input_ready(plan, plan.phases[1]) is True
+    state = FakeState(plan, finding_records=[{"finding_uid": "f1", "resolution": "verified"}])
+    runtime = _runtime()
+    runtime.config.module = "web"
+    ready = MultiAgentWorkflowController(
+        runtime=runtime, budget=BudgetConfig(max_duration_minutes=60), state_store=state,
+    )
+    assert ready._phase_input_ready(plan, plan.phases[1]) is True
+
+
+def test_creation_fingerprint_stable_and_attempt_recorded_once(monkeypatch):
+    from modules.agents.multi_agent_workflow import TaskCreationOutcome
+
+    plan = _selector_plan(phases=1)
+    controller = _selector_controller(plan, [])
+    fingerprint = controller._creation_fingerprint(plan, plan.phases[0])
+    assert fingerprint == controller._creation_fingerprint(plan, plan.phases[0])
+    create = Mock(return_value=TaskCreationOutcome(created_count=0, attempts=1))
+    monkeypatch.setattr(controller, "_create_tasks", create)
+    outcome = controller._attempt_phase_creation(plan, plan.phases[0])
+    assert outcome.created_count == 0
+    assert controller.state.get_phase_creation_attempt(1) == (fingerprint, True)
+    assert controller._is_phase_creation_exhausted(plan, plan.phases[0]) is True
+    assert controller._creator_eligible_phase(plan, plan.phases[0]) is False
+    second = controller._attempt_phase_creation(plan, plan.phases[0])
+    assert second.created_count == 0 and create.call_count == 1
+
+
+def test_creation_fingerprint_change_reenables_and_success_blocks_replan_reentry(monkeypatch):
+    from modules.agents.multi_agent_workflow import TaskCreationOutcome
+
+    plan = _selector_plan(phases=1)
+    controller = _selector_controller(plan, [])
+    create = Mock(return_value=TaskCreationOutcome(created_count=1, attempts=1))
+    monkeypatch.setattr(controller, "_create_tasks", create)
+    assert controller._attempt_phase_creation(plan, plan.phases[0]).created_count == 1
+    assert controller.state.get_phase_creation_attempt(1)[1] is False
+    # Tasks created then replanned: same fingerprint, no second invocation.
+    controller.state.store_task(_selector_task("created", 1, status="replanned"))
+    assert controller._attempt_phase_creation(plan, plan.phases[0]).created_count == 0
+    assert create.call_count == 1
+    # A different recorded fingerprint (inputs changed) re-enables creation.
+    controller.state.record_phase_creation_attempt(1, "different-fingerprint", exhausted=True)
+    assert controller._attempt_phase_creation(plan, plan.phases[0]).created_count == 1
+    assert create.call_count == 2
+
+
+def test_all_phases_exhausted_yields_no_creator_target():
+    plan = _selector_plan(phases=2)
+    controller = _selector_controller(plan, [])
+    for phase in plan.phases:
+        controller.state.record_phase_creation_attempt(phase.id, "fp", exhausted=True)
+    # Fingerprints above do not match computed ones, so use computed values.
+    for phase in plan.phases:
+        controller.state.record_phase_creation_attempt(
+            phase.id, controller._creation_fingerprint(plan, phase), exhausted=True,
+        )
+    assert controller._select_creator_eligible_phase(plan) is None
+
+
+@pytest.mark.parametrize("phase_kwargs", [
+    {"dynamic_kind": "credential_provisioning"},
+    {"task_creation_mode": "finding_validation"},
+])
+def test_controller_owned_phases_are_never_creator_eligible(phase_kwargs):
+    plan = OperationPlan(objective="assess", total_phases=1, phases=[PlanPhase(id=1, title="Owned", **phase_kwargs)])
+    assert _selector_controller(plan, []). _creator_eligible_phase(plan, plan.phases[0]) is False
+
+
+def test_global_controller_owned_resolution_claims_every_validation_phase(monkeypatch):
+    plan = OperationPlan(
+        objective="assess", total_phases=3,
+        phases=[
+            PlanPhase(id=1, title="Hunt"),
+            PlanPhase(id=2, title="Validate A", task_creation_mode="finding_validation"),
+            PlanPhase(id=3, title="Validate B", task_creation_mode="finding_validation"),
+        ],
+    )
+    controller = _selector_controller(plan, [])
+    claimed, recovered = [], []
+    monkeypatch.setattr(controller, "_claim_finding_validation_tasks", lambda ph: claimed.append(ph.id))
+    monkeypatch.setattr(controller, "_recover_missing_finding_validation_tasks", lambda ph: recovered.append(ph.id))
+    assert controller._resolve_controller_owned_phases(plan) is plan
+    assert claimed == [2, 3] and recovered == [2, 3]
+
+
+def test_global_controller_owned_credential_defers_while_provider_open(monkeypatch):
+    plan = OperationPlan(
+        objective="assess", total_phases=2,
+        phases=[
+            PlanPhase(id=1, title="Recon"),
+            PlanPhase(id=2, title="Credentials", dynamic_kind="credential_provisioning"),
+        ],
+    )
+    controller = _selector_controller(plan, [], module="web")
+    apply = Mock(return_value=plan)
+    monkeypatch.setattr(controller, "_apply_conditional_credential_provisioning_phase", apply)
+    assert controller._resolve_controller_owned_phases(plan) is plan
+    apply.assert_not_called()
+    plan.phases[0] = replace(plan.phases[0], terminal_status="done")
+    controller._resolve_controller_owned_phases(plan)
+    apply.assert_called_once()
+
+
+def test_controller_owned_drained_phase_uses_direct_evaluation(monkeypatch):
+    from modules.agents.multi_agent_workflow import WorkflowDecision
+
+    plan = OperationPlan(
+        objective="assess", total_phases=1,
+        phases=[PlanPhase(id=1, title="Validate", task_creation_mode="finding_validation")],
+    )
+    controller = _selector_controller(plan, [_selector_task("done", 1, status="done")])
+    controller._evaluate_phase = Mock(return_value=WorkflowDecision(status="done", reason="validated"))
+    assert controller._classify_controller_owned_drained_phase(plan, plan.phases[0]) is True
+    assert controller._evaluate_phase.call_count == 1
+    # Non-controller phases and pending work never take this path.
+    generic = _selector_plan(phases=1)
+    generic_controller = _selector_controller(generic, [])
+    assert generic_controller._classify_controller_owned_drained_phase(generic, generic.phases[0]) is False
+    pending_controller = _selector_controller(plan, [_selector_task("p", 1, status="pending")])
+    pending_controller._evaluate_phase = Mock()
+    assert pending_controller._classify_controller_owned_drained_phase(plan, plan.phases[0]) is False
+    pending_controller._evaluate_phase.assert_not_called()
+
+
+def test_controller_owned_drained_phase_defers_while_providers_open(monkeypatch):
+    from modules.agents.multi_agent_workflow import WorkflowDecision
+
+    plan = OperationPlan(
+        objective="assess", total_phases=2,
+        phases=[
+            PlanPhase(id=1, title="Provider"),
+            PlanPhase(id=2, title="Credentials", dynamic_kind="credential_provisioning"),
+        ],
+    )
+    controller = _selector_controller(plan, [_selector_task("done-2", 2, status="done")])
+    # Prerequisites incomplete while the provider is open.
+    monkeypatch.setattr(controller, "_controller_owned_input_ready", lambda _plan, _phase: False)
+    controller._evaluate_phase = Mock(return_value=WorkflowDecision(status="done", reason="ready"))
+    assert controller._classify_controller_owned_drained_phase(plan, plan.phases[1]) is False
+    controller._evaluate_phase.assert_not_called()
+    # Once every prior phase is terminal, the same phase classifies.
+    plan.phases[0] = replace(plan.phases[0], terminal_status="done")
+    assert controller._classify_controller_owned_drained_phase(plan, plan.phases[1]) is True
+    assert controller._evaluate_phase.call_count == 1
+
+
+def test_creation_fingerprint_reenables_on_real_finding_candidate_input(monkeypatch):
+    from modules.agents.multi_agent_workflow import TaskCreationOutcome
+
+    plan = OperationPlan(
+        objective="assess", total_phases=1,
+        phases=[PlanPhase(id=1, title="Confirm", task_creation_mode="finding_dependent")],
+    )
+    state = FakeState(plan)
+    runtime = _runtime()
+    runtime.config.module = "web"
+    controller = MultiAgentWorkflowController(
+        runtime=runtime, budget=BudgetConfig(max_duration_minutes=60), state_store=state,
+    )
+    create = Mock(side_effect=[
+        TaskCreationOutcome(created_count=0, attempts=1),
+        TaskCreationOutcome(created_count=1, attempts=1),
+    ])
+    monkeypatch.setattr(controller, "_create_tasks", create)
+    assert controller._attempt_phase_creation(plan, plan.phases[0]).created_count == 0
+    assert controller._creator_eligible_phase(plan, plan.phases[0]) is False
+    # A real new input arrives: a verified finding candidate UID. The
+    # fingerprint changes from that input alone; no ledger entry is
+    # hand-edited to a different fingerprint.
+    state.finding_records.append({"finding_uid": "finding-new", "resolution": "verified"})
+    assert controller._creator_eligible_phase(plan, plan.phases[0]) is True
+    assert controller._attempt_phase_creation(plan, plan.phases[0]).created_count == 1
+    assert create.call_count == 2
+
+
+def test_run_reconciliations_target_pending_task_phase():
+    plan = OperationPlan(
+        objective="assess", total_phases=2,
+        phases=[PlanPhase(id=1, title="Recon"), PlanPhase(id=2, title="Validate")],
+    )
+    state = FakeState(plan, tasks=[_selector_task("pending-2", 2)])
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(), budget=BudgetConfig(max_duration_minutes=60), state_store=state,
+        text_runner=lambda *args: pytest.fail("worker must not run"),
+        work_runner=lambda *args: pytest.fail("worker must not run"),
+        max_iterations=1,
+    )
+    seen = []
+    controller._reconcile_authentication_comparisons = lambda _p, ph: seen.append(("auth", ph.id))
+    controller._reconcile_interactive_discovery = lambda _p, ph: seen.append(("interactive", ph.id))
+    with pytest.raises(WorkflowInvariantError, match="Workflow iteration limit reached"):
+        controller.run()
+    assert seen == [("auth", 2), ("interactive", 2)]
+    assert state.tasks[0].status == "active"
+
+
+class _PreservingRunState(FakeState):
+    """FakeState whose mark_phase preserves all PlanPhase metadata."""
+
+    def mark_phase(self, plan, phase_id, status):
+        phases = [
+            replace(phase, terminal_status=status if phase.id == phase_id else phase.terminal_status)
+            for phase in plan.phases
+        ]
+        self.plan = replace(
+            plan,
+            phases=phases,
+            assessment_complete=all(
+                phase.terminal_status in {"done", "partial_failure", "blocked", "not_applicable"}
+                for phase in phases
+            ),
+        )
+        return self.plan
+
+
+def _stub_run_reconciles(monkeypatch, controller):
+    monkeypatch.setattr(
+        workflow_mod, "_get_database_store",
+        lambda: SimpleNamespace(reset_interrupted_tasks=lambda _operation_id: []),
+    )
+    controller._reconcile_credential_replacements = lambda _plan: None
+    controller._reconcile_authentication_comparisons = lambda _plan, _phase: None
+    controller._reconcile_interactive_discovery = lambda _plan, _phase: None
+
+
+def _evaluator_only_run_task(controller):
+    def run_task(current_plan, phase, task):
+        if task.kind != "phase_evaluator":
+            raise AssertionError(f"unexpected task {task.task_uid} kind={task.kind}")
+        controller._run_phase_evaluator_task(current_plan, phase, task)
+
+    return run_task
+
+
+def test_run_impact_mode_drains_earlier_phase_before_not_ready_late_phase(monkeypatch):
+    from modules.agents.multi_agent_workflow import TaskCreationOutcome, WorkflowDecision
+
+    plan = OperationPlan(
+        objective="assess", total_phases=2,
+        phases=[
+            PlanPhase(id=1, title="Recon"),
+            PlanPhase(id=2, title="Map", task_creation_mode="snapshot_dependent"),
+        ],
+    )
+    state = _PreservingRunState(plan, tasks=[_selector_task("done-1", 1, status="done")])
+    runtime = _runtime()
+    runtime.config.module = "web"
+    controller = MultiAgentWorkflowController(
+        runtime=runtime, budget=BudgetConfig(max_duration_minutes=60), state_store=state,
+        work_selection="impact", max_iterations=10,
+    )
+    _stub_run_reconciles(monkeypatch, controller)
+    controller._phase_task_contract = lambda _phase: None
+    controller._run_task = _evaluator_only_run_task(controller)
+    evaluations = []
+
+    def evaluate(current_plan, phase):
+        evaluations.append((phase.id, tuple(item.terminal_status for item in current_plan.phases)))
+        return WorkflowDecision(status="done", reason="evaluated")
+
+    controller._evaluate_phase = evaluate
+    creations = []
+
+    def create_tasks(_current_plan, phase):
+        creations.append(phase.id)
+        return TaskCreationOutcome(created_count=0, attempts=1)
+
+    controller._create_tasks = create_tasks
+
+    controller.run()
+
+    assert [call[0] for call in evaluations] == [1, 2]
+    assert evaluations[0][1][0] is None  # phase 1 drained while still open
+    assert creations == [2]  # late-phase creation only after phase 1 evaluated
+    assert [phase.terminal_status for phase in state.plan.phases] == ["done", "done"]
+    assert runtime.callback_handler.termination_events[0][0] == "complete"
+
+
+def test_run_not_ready_late_phase_reenables_after_provider_task_completes(monkeypatch):
+    from modules.agents.multi_agent_workflow import TaskCreationOutcome, WorkflowDecision
+
+    plan = OperationPlan(
+        objective="assess", total_phases=2,
+        phases=[
+            PlanPhase(id=1, title="Recon"),
+            PlanPhase(id=2, title="Map", task_creation_mode="snapshot_dependent"),
+        ],
+    )
+    state = _PreservingRunState(plan, tasks=[_selector_task("work-1", 1, status="pending")])
+    runtime = _runtime()
+    runtime.config.module = "web"
+    controller = MultiAgentWorkflowController(
+        runtime=runtime, budget=BudgetConfig(max_duration_minutes=60), state_store=state,
+        work_selection="impact", max_iterations=10,
+    )
+    _stub_run_reconciles(monkeypatch, controller)
+    controller._phase_task_contract = lambda _phase: None
+
+    def run_task(current_plan, phase, task):
+        if task.kind == "phase_evaluator":
+            controller._run_phase_evaluator_task(current_plan, phase, task)
+        elif task.task_uid == "work-1":
+            state.mark_task(task, "done", "provider work completed")
+        else:
+            raise AssertionError(f"unexpected task {task.task_uid}")
+
+    controller._run_task = run_task
+    evaluations = []
+
+    def evaluate(current_plan, phase):
+        evaluations.append(phase.id)
+        return WorkflowDecision(status="done", reason="evaluated")
+
+    controller._evaluate_phase = evaluate
+    creations = []
+
+    def create_tasks(_current_plan, phase):
+        creations.append((phase.id, len(evaluations)))
+        return TaskCreationOutcome(created_count=0, attempts=1)
+
+    controller._create_tasks = create_tasks
+
+    controller.run()
+
+    assert evaluations == [1, 2]
+    # Phase 2 creation fired only after phase 1 had been evaluated terminal.
+    assert creations == [(2, 1)]
+    assert [phase.terminal_status for phase in state.plan.phases] == ["done", "done"]
+    assert runtime.callback_handler.termination_events[0][0] == "complete"
+
+
+def test_run_not_ready_phase_terminates_without_classifying_when_all_providers_terminal(monkeypatch):
+    plan = OperationPlan(
+        objective="assess", total_phases=2,
+        phases=[
+            PlanPhase(id=1, title="Recon", terminal_status="partial_failure"),
+            PlanPhase(id=2, title="Map", task_creation_mode="snapshot_dependent"),
+        ],
+    )
+    state = _PreservingRunState(plan)
+    runtime = _runtime()
+    runtime.config.module = "web"
+    controller = MultiAgentWorkflowController(
+        runtime=runtime, budget=BudgetConfig(max_duration_minutes=60), state_store=state,
+        work_selection="impact", max_iterations=4,
+    )
+    _stub_run_reconciles(monkeypatch, controller)
+    controller._phase_task_contract = lambda _phase: None
+    controller.state.record_phase_creation_attempt(
+        2, controller._creation_fingerprint(plan, plan.phases[1]), exhausted=True,
+    )
+    create = Mock(side_effect=AssertionError("exhausted not-ready phase must not be created"))
+    evaluate = Mock(side_effect=AssertionError("not-ready phase must not be evaluated"))
+    controller._create_tasks = create
+    controller._evaluate_phase = evaluate
+
+    controller.run()
+
+    create.assert_not_called()
+    evaluate.assert_not_called()
+    assert state.plan.phases[1].terminal_status is None
+    assert runtime.callback_handler.termination_events
+
+
+def test_run_exhausted_fingerprints_terminate_via_evaluator_without_recreation(monkeypatch):
+    from modules.agents.multi_agent_workflow import WorkflowDecision
+
+    plan = _selector_plan(phases=2)
+    state = _PreservingRunState(plan)
+    runtime = _runtime()
+    runtime.config.module = "web"
+    controller = MultiAgentWorkflowController(
+        runtime=runtime, budget=BudgetConfig(max_duration_minutes=60), state_store=state,
+        work_selection="impact", max_iterations=10,
+    )
+    _stub_run_reconciles(monkeypatch, controller)
+    controller._phase_task_contract = lambda _phase: None
+    for phase in plan.phases:
+        controller.state.record_phase_creation_attempt(
+            phase.id, controller._creation_fingerprint(plan, phase), exhausted=True,
+        )
+    controller._run_task = _evaluator_only_run_task(controller)
+    evaluations = []
+
+    def evaluate(current_plan, phase):
+        evaluations.append(phase.id)
+        return WorkflowDecision(status="done", reason="evaluated")
+
+    controller._evaluate_phase = evaluate
+    create = Mock(side_effect=AssertionError("exhausted phases must not be recreated"))
+    controller._create_tasks = create
+
+    controller.run()
+
+    create.assert_not_called()
+    assert sorted(evaluations) == [1, 2]
+    assert [phase.terminal_status for phase in state.plan.phases] == ["done", "done"]
+    assert runtime.callback_handler.termination_events[0][0] == "complete"
+
+
+def test_run_controller_owned_classification_defers_until_provider_terminal(monkeypatch):
+    from modules.agents.multi_agent_workflow import WorkflowDecision
+
+    plan = OperationPlan(
+        objective="assess", total_phases=2,
+        phases=[
+            PlanPhase(id=1, title="Provider"),
+            PlanPhase(id=2, title="Credentials", dynamic_kind="credential_provisioning"),
+        ],
+    )
+    state = _PreservingRunState(plan, tasks=[
+        _selector_task("done-1", 1, status="done"),
+        _selector_task("done-2", 2, status="done"),
+    ])
+    runtime = _runtime()
+    runtime.config.module = "web"
+    controller = MultiAgentWorkflowController(
+        runtime=runtime, budget=BudgetConfig(max_duration_minutes=60), state_store=state,
+        work_selection="impact", max_iterations=10,
+    )
+    _stub_run_reconciles(monkeypatch, controller)
+    controller._contract_prerequisite_workstreams = (
+        lambda phase: frozenset({"provider_workstream"}) if phase.id == 2 else frozenset()
+    )
+
+    def completed(_plan, phase, required):
+        if "provider_workstream" in required and any(
+            item.id < phase.id and item.terminal_status == "done" for item in _plan.phases
+        ):
+            return {"provider_workstream": {1}}
+        return {workstream: set() for workstream in required}
+
+    controller._completed_provider_workstream_map = completed
+    controller._run_task = _evaluator_only_run_task(controller)
+    evaluations = []
+
+    def evaluate(current_plan, phase):
+        evaluations.append((phase.id, tuple(item.terminal_status for item in current_plan.phases)))
+        return WorkflowDecision(status="continue" if phase.id == 2 else "done", reason="test evaluation")
+
+    controller._evaluate_phase = evaluate
+
+    controller.run()
+
+    # Phase 2 is classified only after phase 1 is terminal; its
+    # "continue" decision is deterministically forced to partial_failure.
+    assert evaluations == [(1, (None, None)), (2, ("done", None))]
+    assert [phase.terminal_status for phase in state.plan.phases] == ["done", "partial_failure"]
+    assert runtime.callback_handler.termination_events
+
+
+@pytest.mark.parametrize(
+    ("explicit", "env_value", "module", "ctf_mode", "fraction", "expected_configured", "expected"),
+    [
+        ("coverage", "impact", "web", True, 0.9, "coverage", "coverage"),   # flag beats env and CTF
+        (None, "impact", "web", None, 0.0, "impact", "impact"),          # env beats auto
+        (None, "coverage", "web", True, 0.9, "coverage", "coverage"),      # env beats CTF default
+        (None, "", "web", True, 0.0, "impact", "impact"),                # CTF default
+        (None, "", "web", None, 0.0, "auto", "coverage"),              # auto, budget intact
+        (None, "", "web", None, 0.70, "auto", "coverage"),             # exactly 30% remaining
+        (None, "", "web", None, 0.709, "auto", "impact"),              # 70.9% consumed, 29.1% remains
+        (None, "", "web", None, 0.69, "auto", "coverage"),
+        (None, "", "web", None, 0.71, "auto", "impact"),
+        ("impact", "", "web", None, 0.0, "impact", "impact"),            # explicit overrides threshold
+        ("coverage", "", "web", None, 0.99, "coverage", "coverage"),       # explicit overrides threshold
+    ],
+)
+def test_work_selection_resolution_precedence_and_threshold(
+    monkeypatch, explicit, env_value, module, ctf_mode, fraction, expected_configured, expected,
+):
+    if env_value:
+        monkeypatch.setenv("CYBER_WORK_SELECTION", env_value)
+    else:
+        monkeypatch.delenv("CYBER_WORK_SELECTION", raising=False)
+    monkeypatch.delenv("CYBER_CTF", raising=False)
+    controller = _selector_controller(
+        _selector_plan(), [], work_selection=explicit, module=module, fraction=fraction, ctf_mode=ctf_mode,
+    )
+    assert controller._configured_work_selection() == expected_configured
+    assert controller._effective_work_selection() == expected
+
+
+def test_effective_work_selection_reevaluates_auto_per_iteration(monkeypatch):
+    monkeypatch.delenv("CYBER_WORK_SELECTION", raising=False)
+    controller = _selector_controller(_selector_plan(), [], fraction=0.0)
+    fraction = {"value": 0.0}
+    # Keep the truncated integer percent at the 30%-remaining boundary, so
+    # only the untruncated fraction source can drive the switch.
+    controller.runtime.callback_handler.progress = 70
+    controller.runtime.callback_handler.get_budget_progress_fraction = lambda: fraction["value"]
+    assert controller._configured_work_selection() == "auto"
+    assert controller._effective_work_selection() == "coverage"
+    fraction["value"] = 0.709
+    assert controller._configured_work_selection() == "auto"
+    assert controller._effective_work_selection() == "impact"
+    fraction["value"] = 0.69
+    assert controller._effective_work_selection() == "coverage"
+    fraction["value"] = 0.71
+    assert controller._effective_work_selection() == "impact"
+
+
+def test_work_selection_invalid_env_errors(monkeypatch):
+    monkeypatch.setenv("CYBER_WORK_SELECTION", "bogus")
+    controller = _selector_controller(_selector_plan(), [], module="web", fraction=0.0)
+    with pytest.raises(ValueError, match="CYBER_WORK_SELECTION"):
+        controller._configured_work_selection()
+    with pytest.raises(ValueError, match="CYBER_WORK_SELECTION"):
+        controller._effective_work_selection()
+
+
+def test_work_selection_invalid_flag_errors():
+    with pytest.raises(ValueError, match="--work-selection"):
+        _selector_controller(_selector_plan(), [], work_selection="bogus")
+
+
+def test_work_selection_invalid_env_ignored_when_flag_set(monkeypatch):
+    monkeypatch.setenv("CYBER_WORK_SELECTION", "bogus")
+    controller = _selector_controller(_selector_plan(), [], work_selection="coverage")
+    assert controller._effective_work_selection() == "coverage"
+
+
+def test_work_selection_env_is_case_insensitive(monkeypatch):
+    monkeypatch.setenv("CYBER_WORK_SELECTION", " IMPACT ")
+    controller = _selector_controller(_selector_plan(), [])
+    assert controller._effective_work_selection() == "impact"
+
+
+def test_work_selection_config_manager_env_takes_precedence_over_os_environ(monkeypatch):
+    monkeypatch.setenv("CYBER_WORK_SELECTION", "impact")
+    runtime = _runtime()
+    runtime.config.module = "web"
+    runtime.config_manager = SimpleNamespace(
+        getenv=lambda name, default="": "coverage" if name == "CYBER_WORK_SELECTION" else default,
+        getenv_int=lambda name, default=0: default,
+        getenv_float=lambda name, default=0.0: default,
+    )
+    controller = MultiAgentWorkflowController(
+        runtime=runtime, budget=BudgetConfig(max_duration_minutes=60), state_store=FakeState(_selector_plan(), []),
+    )
+    assert controller._effective_work_selection() == "coverage"
+
+
+def test_ctf_env_enables_impact_default(monkeypatch):
+    monkeypatch.delenv("CYBER_WORK_SELECTION", raising=False)
+    monkeypatch.setenv("CYBER_CTF", "true")
+    controller = _selector_controller(_selector_plan(), [], module="code_security")
+    assert controller._configured_work_selection() == "impact"
+
+
+def test_objective_dependent_phase_defers_until_candidates_or_producers_terminal():
+    plan = OperationPlan(
+        objective="assess",
+        total_phases=2,
+        phases=[
+            PlanPhase(id=1, title="Mapping"),
+            PlanPhase(id=2, title="Flag confirmation", task_creation_mode="objective_dependent"),
+        ],
+    )
+    controller = _selector_controller(plan, [])
+    assert controller._phase_input_ready(plan, plan.phases[1]) is False
+
+    done_plan = replace(plan, phases=[replace(plan.phases[0], terminal_status="done"), plan.phases[1]])
+    assert controller._phase_input_ready(done_plan, done_plan.phases[1]) is True
+
+    controller._objective_candidate_uids = lambda: ["candidate-1"]
+    assert controller._phase_input_ready(plan, plan.phases[1]) is True
+
+
+def test_non_ctf_plan_downgrades_objective_dependent_phases():
+    from modules.agents.multi_agent_workflow import WorkflowStateStore
+
+    store = object.__new__(WorkflowStateStore)
+    store.operation_targets = []
+    store.ctf_mode = False
+    store.store_plan = lambda plan: plan
+    plan = store.create_plan_from_dict({
+        "objective": "assess",
+        "phases": [
+            {"id": 1, "title": "Mapping", "produces_hypotheses": False, "criteria": "Map"},
+            {"id": 2, "title": "Flag confirmation", "produces_hypotheses": False,
+             "criteria": "Confirm", "task_creation_mode": "objective_dependent"},
+        ],
+    })
+    assert plan.phases[1].task_creation_mode == "standard"
+
+
+def test_budget_progress_fraction_falls_back_to_truncated_int():
+    # Legacy handler without a fraction source: truncated int is the only signal.
+    controller = _selector_controller(_selector_plan(), [])
+    assert controller._budget_progress_fraction() == 0.0
+    assert controller._effective_work_selection(progress_fraction=0.709) == "impact"
+    assert controller._effective_work_selection(progress_fraction=0.70) == "coverage"
 
 
 @pytest.mark.parametrize(
@@ -7199,14 +8153,14 @@ def test_pending_finding_validation_is_prioritized_and_events_include_scope():
         state_store=state,
     )
 
-    assert controller._get_pending_task(1) == validation
+    assert controller._select_pending_task(plan) == validation
 
     controller._emit_task_started(validation)
     event = runtime.callback_handler.events[-1]
     assert event["target_scope"] == "subset"
     assert event["target_ids"] == ["target-1"]
 
-    assert PlanPhase(id=3, title="Phase", status="complete").status == "done"
+    assert PlanPhase(id=3, title="Phase", terminal_status="complete").terminal_status == "done"
 
 
 def test_extract_json_object_handles_fences_embedded_json_and_invalid_values():
@@ -7301,9 +8255,8 @@ def test_task_evaluator_retry_recreates_its_tool_state_after_max_tokens():
 def test_taxonomy_annotator_retry_recreates_bounded_artifact_reader_after_max_tokens(monkeypatch):
     plan = OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=1,
-        phases=[PlanPhase(id=1, title="Validation", status="done")],
+        phases=[PlanPhase(id=1, title="Validation", terminal_status="done")],
         assessment_complete=True,
     )
     state = FakeState(
@@ -7364,9 +8317,8 @@ def test_taxonomy_annotator_retry_recreates_bounded_artifact_reader_after_max_to
 def test_attack_enricher_retry_recreates_bounded_artifact_reader_after_max_tokens(monkeypatch):
     plan = OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=1,
-        phases=[PlanPhase(id=1, title="Validation", status="done")],
+        phases=[PlanPhase(id=1, title="Validation", terminal_status="done")],
         assessment_complete=True,
     )
     state = FakeState(
@@ -7496,9 +8448,8 @@ def test_taxonomy_annotator_runs_once_at_terminal_completion(monkeypatch):
 
     plan = OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=1,
-        phases=[PlanPhase(id=1, title="Validation", status="done")],
+        phases=[PlanPhase(id=1, title="Validation", terminal_status="done")],
         assessment_complete=True,
     )
     state = FakeState(
@@ -7562,9 +8513,8 @@ def test_taxonomy_annotator_runs_once_at_terminal_completion(monkeypatch):
 def test_taxonomy_annotator_marks_terminal_failure_without_blocking_completion(monkeypatch):
     plan = OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=1,
-        phases=[PlanPhase(id=1, title="Validation", status="done")],
+        phases=[PlanPhase(id=1, title="Validation", terminal_status="done")],
         assessment_complete=True,
     )
     state = FakeState(
@@ -7603,9 +8553,8 @@ def test_taxonomy_annotator_marks_terminal_failure_without_blocking_completion(m
 def test_final_attack_enrichment_runs_before_completion_and_preserves_cwe(monkeypatch):
     plan = OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=1,
-        phases=[PlanPhase(id=1, title="Validation", status="done")],
+        phases=[PlanPhase(id=1, title="Validation", terminal_status="done")],
         assessment_complete=True,
     )
     task = Task("task-1", "Exploit validation", "Confirm shell execution", 1, "done")
@@ -7726,9 +8675,8 @@ def test_final_attack_enrichment_omits_unconfirmed_findings_and_waits_for_termin
 def test_final_attack_enrichment_completes_without_model_when_no_durable_evidence():
     plan = OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=1,
-        phases=[PlanPhase(id=1, title="Validation", status="done")],
+        phases=[PlanPhase(id=1, title="Validation", terminal_status="done")],
         assessment_complete=True,
     )
     state = FakeState(
@@ -7785,9 +8733,8 @@ def test_t1190_is_rejected_for_private_or_missing_preflight_context():
 def test_final_attack_enrichment_retries_once_on_resume(monkeypatch):
     plan = OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=1,
-        phases=[PlanPhase(id=1, title="Validation", status="done")],
+        phases=[PlanPhase(id=1, title="Validation", terminal_status="done")],
         assessment_complete=True,
     )
     state = FakeState(
@@ -7838,9 +8785,8 @@ def test_final_attack_enrichment_retries_once_on_resume(monkeypatch):
 def test_taxonomy_annotator_retries_invalid_response_with_previous_result(monkeypatch):
     plan = OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=1,
-        phases=[PlanPhase(id=1, title="Validation", status="done")],
+        phases=[PlanPhase(id=1, title="Validation", terminal_status="done")],
         assessment_complete=True,
     )
     state = FakeState(
@@ -8403,12 +9349,11 @@ def test_non_provisioning_prompt_rejects_registration_email_tool():
 def test_credential_provisioning_phase_closure_requires_all_role_quotas(monkeypatch):
     plan = OperationPlan(
         objective="assess",
-        current_phase=2,
         total_phases=3,
         phases=[
-            PlanPhase(id=1, title="Mapping", status="done"),
-            PlanPhase(id=2, title="Credential Provisioning", status="active", dynamic_kind="credential_provisioning"),
-            PlanPhase(id=3, title="Coverage", status="pending"),
+            PlanPhase(id=1, title="Mapping", terminal_status="done"),
+            PlanPhase(id=2, title="Credential Provisioning", dynamic_kind="credential_provisioning"),
+            PlanPhase(id=3, title="Coverage",),
         ],
     )
     task = Task(
@@ -8432,7 +9377,7 @@ def test_credential_provisioning_phase_closure_requires_all_role_quotas(monkeypa
 
     updated = controller._mark_phase(plan, 2, "done")
 
-    assert updated.phases[1].status == "partial_failure"
+    assert updated.phases[1].terminal_status == "partial_failure"
     persisted = next(item for item in controller.state.tasks if item.task_uid == task.task_uid)
     assert persisted.recovery_context["unresolved_credential_deficits"]["missing_by_role"] == {"user": 1}
     assert any(event["type"] == "credential_provisioning_deficit" for event in controller.runtime.callback_handler.events)
@@ -8441,12 +9386,11 @@ def test_credential_provisioning_phase_closure_requires_all_role_quotas(monkeypa
 def test_credential_provisioning_phase_closure_aggregates_slot_deficits(monkeypatch):
     plan = OperationPlan(
         objective="assess",
-        current_phase=2,
         total_phases=3,
         phases=[
-            PlanPhase(id=1, title="Mapping", status="done"),
-            PlanPhase(id=2, title="Credential Provisioning", status="active", dynamic_kind="credential_provisioning"),
-            PlanPhase(id=3, title="Coverage", status="pending"),
+            PlanPhase(id=1, title="Mapping", terminal_status="done"),
+            PlanPhase(id=2, title="Credential Provisioning", dynamic_kind="credential_provisioning"),
+            PlanPhase(id=3, title="Coverage",),
         ],
     )
     flow = {
@@ -8477,7 +9421,7 @@ def test_credential_provisioning_phase_closure_aggregates_slot_deficits(monkeypa
     event = next(
         event for event in controller.runtime.callback_handler.events if event["type"] == "credential_provisioning_deficit"
     )
-    assert updated.phases[1].status == "partial_failure"
+    assert updated.phases[1].terminal_status == "partial_failure"
     assert event["deficits"] == [{
         "target": "https://target.test",
         "url": "https://target.test/register",
@@ -8488,12 +9432,11 @@ def test_credential_provisioning_phase_closure_aggregates_slot_deficits(monkeypa
 def test_authenticated_coverage_guidance_includes_unresolved_credential_role_gaps():
     plan = OperationPlan(
         objective="assess",
-        current_phase=3,
         total_phases=3,
         phases=[
-            PlanPhase(id=1, title="Mapping", status="done"),
-            PlanPhase(id=2, title="Credential Provisioning", status="partial_failure"),
-            PlanPhase(id=3, title="Coverage", status="active"),
+            PlanPhase(id=1, title="Mapping", terminal_status="done"),
+            PlanPhase(id=2, title="Credential Provisioning", terminal_status="partial_failure"),
+            PlanPhase(id=3, title="Coverage",),
         ],
     )
     provisioning = Task(
@@ -8553,7 +9496,10 @@ def test_controller_runs_existing_active_task_before_pending_task():
         state_store=state,
         text_runner=text_runner,
         work_runner=work_runner,
-        max_iterations=5,
+        # Evaluator tasks are dispatched through the loop, so a drain
+        # takes create -> activate -> run iterations beyond the old inline
+        # phase-evaluation path.
+        max_iterations=8,
     )
 
     controller.run()
@@ -8580,11 +9526,10 @@ def test_controller_runs_existing_active_task_before_pending_task():
 def test_controller_resumes_prior_contracted_mapping_before_later_task_creation(monkeypatch):
     plan = OperationPlan(
         objective="assess",
-        current_phase=2,
         total_phases=2,
         phases=[
-            PlanPhase(id=1, title="Attack Surface Mapping", status="partial_failure"),
-            PlanPhase(id=2, title="Attack Hypothesis Generation", status="active"),
+            PlanPhase(id=1, title="Attack Surface Mapping", terminal_status="partial_failure"),
+            PlanPhase(id=2, title="Attack Hypothesis Generation",),
         ],
     )
     contract_context = {
@@ -8635,7 +9580,7 @@ def test_controller_resumes_prior_contracted_mapping_before_later_task_creation(
         controller,
         "_run_task",
         lambda current_plan, phase, task: resumed.append(
-            (current_plan.current_phase, phase.id, task.task_uid, task.status)
+            (next(item.id for item in current_plan.phases if item.terminal_status is None), phase.id, task.task_uid, task.status)
         ),
     )
     monkeypatch.setattr(controller, "_create_tasks", lambda *_args: pytest.fail("task creator must not run"))
@@ -8661,11 +9606,10 @@ def test_controller_resumes_prior_contracted_mapping_before_later_task_creation(
 def test_contract_prerequisite_resume_ignores_terminal_mapping_failures_and_ready_producers():
     plan = OperationPlan(
         objective="assess",
-        current_phase=2,
         total_phases=2,
         phases=[
-            PlanPhase(id=1, title="Challenge Surface", status="partial_failure"),
-            PlanPhase(id=2, title="Exploit", status="active"),
+            PlanPhase(id=1, title="Challenge Surface", terminal_status="partial_failure"),
+            PlanPhase(id=2, title="Exploit",),
         ],
     )
     runtime = _runtime()
@@ -8736,11 +9680,10 @@ def test_contract_prerequisite_resume_ignores_terminal_mapping_failures_and_read
 def test_contract_prerequisite_resume_replaces_terminal_synthesis_in_owner_phase():
     plan = OperationPlan(
         objective="assess",
-        current_phase=2,
         total_phases=2,
         phases=[
-            PlanPhase(id=1, title="Attack Surface Mapping", status="partial_failure"),
-            PlanPhase(id=2, title="Attack Hypothesis Generation", status="active"),
+            PlanPhase(id=1, title="Attack Surface Mapping", terminal_status="partial_failure"),
+            PlanPhase(id=2, title="Attack Hypothesis Generation",),
         ],
     )
     failed_synthesis = Task(
@@ -8786,11 +9729,10 @@ def test_contract_prerequisite_resume_replaces_terminal_synthesis_in_owner_phase
 def test_completed_contract_synthesis_replacement_reconciles_owner_phase():
     plan = OperationPlan(
         objective="assess",
-        current_phase=2,
         total_phases=2,
         phases=[
-            PlanPhase(id=1, title="Attack Surface Mapping", status="partial_failure"),
-            PlanPhase(id=2, title="Attack Hypothesis Generation", status="active"),
+            PlanPhase(id=1, title="Attack Surface Mapping", terminal_status="partial_failure"),
+            PlanPhase(id=2, title="Attack Hypothesis Generation",),
         ],
     )
     contract_context = {
@@ -8843,17 +9785,16 @@ def test_completed_contract_synthesis_replacement_reconciles_owner_phase():
     controller._reconcile_completed_contract_prerequisite(plan, completed_replacement)
 
     assert next(task for task in state.tasks if task.task_uid == "failed-synthesis").status == "superseded"
-    assert [phase.status for phase in state.plan.phases] == ["done", "active"]
+    assert [phase.terminal_status for phase in state.plan.phases] == ["done", None]
 
 
 def test_completed_original_contract_synthesis_reconciles_owner_phase():
     plan = OperationPlan(
         objective="assess",
-        current_phase=2,
         total_phases=2,
         phases=[
-            PlanPhase(id=1, title="Attack Surface Mapping", status="partial_failure"),
-            PlanPhase(id=2, title="Attack Hypothesis Generation", status="active"),
+            PlanPhase(id=1, title="Attack Surface Mapping", terminal_status="partial_failure"),
+            PlanPhase(id=2, title="Attack Hypothesis Generation",),
         ],
     )
     contract_context = {
@@ -8900,17 +9841,16 @@ def test_completed_original_contract_synthesis_reconciles_owner_phase():
     completed_synthesis = state.mark_task(synthesis, "done", "Inventory manifest created")
     controller._reconcile_completed_contract_prerequisite(plan, completed_synthesis)
 
-    assert [phase.status for phase in state.plan.phases] == ["done", "active"]
+    assert [phase.terminal_status for phase in state.plan.phases] == ["done", None]
 
 
 def test_completed_original_contract_synthesis_keeps_owner_phase_partial_when_work_remains():
     plan = OperationPlan(
         objective="assess",
-        current_phase=2,
         total_phases=2,
         phases=[
-            PlanPhase(id=1, title="Attack Surface Mapping", status="partial_failure"),
-            PlanPhase(id=2, title="Attack Hypothesis Generation", status="active"),
+            PlanPhase(id=1, title="Attack Surface Mapping", terminal_status="partial_failure"),
+            PlanPhase(id=2, title="Attack Hypothesis Generation",),
         ],
     )
     pending_mapping = Task(
@@ -8946,17 +9886,16 @@ def test_completed_original_contract_synthesis_keeps_owner_phase_partial_when_wo
 
     controller._reconcile_completed_contract_prerequisite(plan, synthesis)
 
-    assert [phase.status for phase in state.plan.phases] == ["partial_failure", "active"]
+    assert [phase.terminal_status for phase in state.plan.phases] == ["partial_failure", None]
 
 
 def test_contract_prerequisite_repairs_failed_synthesis_from_retained_recon_evidence(monkeypatch):
     plan = OperationPlan(
         objective="assess",
-        current_phase=2,
         total_phases=2,
         phases=[
-            PlanPhase(id=1, title="Attack Surface Mapping", status="partial_failure"),
-            PlanPhase(id=2, title="Attack Hypothesis Generation", status="active"),
+            PlanPhase(id=1, title="Attack Surface Mapping", terminal_status="partial_failure"),
+            PlanPhase(id=2, title="Attack Hypothesis Generation",),
         ],
     )
     contract_context = {
@@ -9040,7 +9979,7 @@ def test_contract_prerequisite_repairs_failed_synthesis_from_retained_recon_evid
     assert state.acceptance_results[replacement.task_uid][0].evidence_refs == (
         "artifact:artifacts/contract_recovery/inventory_manifest.json",
     )
-    assert [phase.status for phase in state.plan.phases] == ["done", "active"]
+    assert [phase.terminal_status for phase in state.plan.phases] == ["done", None]
     assert controller._repair_failed_contract_prerequisites(state.plan, state.plan.phases[1]) is False
     assert len([task for task in state.tasks if task.replacement_of == repaired.task_uid]) == 1
     assert repaired.acceptance == failed_synthesis.acceptance
@@ -9050,9 +9989,8 @@ def test_contract_prerequisite_repairs_failed_synthesis_from_retained_recon_evid
 def test_web_inventory_synthesis_runs_in_controller_without_prompt_or_executor(monkeypatch, lost_source):
     plan = OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=1,
-        phases=[PlanPhase(id=1, title="Attack Surface Mapping", status="active")],
+        phases=[PlanPhase(id=1, title="Attack Surface Mapping",)],
         targets=[OperationTarget("target-1", "https://target.test", "network")],
     )
     contract_context = {"module": "web", "phase_id": 1}
@@ -9170,9 +10108,9 @@ def test_inventory_synthesis_partial_policy_and_provider_gate(
     monkeypatch, mapping_status, allow_partial, expected_status,
 ):
     plan = OperationPlan(
-        objective="assess", current_phase=2, total_phases=2,
-        phases=[PlanPhase(id=1, title="Mapping", status="partial_failure"),
-                PlanPhase(id=2, title="Provision", status="active")],
+        objective="assess", total_phases=2,
+        phases=[PlanPhase(id=1, title="Mapping", terminal_status="partial_failure"),
+                PlanPhase(id=2, title="Provision",)],
         targets=[OperationTarget("target-1", "https://target.test", "network")],
     )
     context = {"module": "web", "phase_id": 1}
@@ -9218,7 +10156,7 @@ def test_inventory_synthesis_partial_policy_and_provider_gate(
     monkeypatch.setattr(workflow_mod, "canonical_artifact_reference", lambda reference: reference)
     controller._run_controller_inventory_synthesis(plan, plan.phases[0], synthesis)
     assert next(task for task in state.tasks if task.task_uid == "synthesis").status == expected_status
-    assert state.plan.phases[0].status == ("done" if mapping_status == "done" else "partial_failure")
+    assert state.plan.phases[0].terminal_status == ("done" if mapping_status == "done" else "partial_failure")
     providers = controller._completed_provider_workstreams(
         plan, 2, frozenset({"inventory_synthesis", "auth_workflow"}),
     )
@@ -9495,11 +10433,10 @@ def test_controller_web_baseline_ownership_requires_safe_executable_inventory(it
 def test_web_workflow_baseline_runs_in_controller_without_prompt_or_executor(monkeypatch, tmp_path):
     plan = OperationPlan(
         objective="assess",
-        current_phase=2,
         total_phases=2,
         phases=[
-            PlanPhase(id=1, title="Inventory", status="done"),
-            PlanPhase(id=2, title="Authentication Coverage", status="active"),
+            PlanPhase(id=1, title="Inventory", terminal_status="done"),
+            PlanPhase(id=2, title="Authentication Coverage",),
         ],
         targets=[OperationTarget("target-1", "https://target.test", "network")],
     )
@@ -9608,11 +10545,11 @@ def test_controller_authenticated_coverage_reuses_validated_context_without_exec
     monkeypatch, tmp_path, request_succeeds
 ):
     plan = OperationPlan(
-        objective="assess", current_phase=3, total_phases=3,
+        objective="assess", total_phases=3,
         phases=[
-            PlanPhase(id=1, title="Inventory", status="done"),
-            PlanPhase(id=2, title="Credential Provisioning", status="not_applicable"),
-            PlanPhase(id=3, title="Authentication Coverage", status="active"),
+            PlanPhase(id=1, title="Inventory", terminal_status="done"),
+            PlanPhase(id=2, title="Credential Provisioning", terminal_status="not_applicable"),
+            PlanPhase(id=3, title="Authentication Coverage",),
         ],
         targets=[OperationTarget("target-1", "https://target.test", "network")],
     )
@@ -9699,11 +10636,11 @@ def test_controller_authenticated_coverage_reuses_validated_context_without_exec
 
 def test_controller_authenticated_coverage_stops_when_authentication_is_unavailable(monkeypatch):
     plan = OperationPlan(
-        objective="assess", current_phase=3, total_phases=3,
+        objective="assess", total_phases=3,
         phases=[
-            PlanPhase(id=1, title="Inventory", status="done"),
-            PlanPhase(id=2, title="Credential Provisioning", status="not_applicable"),
-            PlanPhase(id=3, title="Authentication Coverage", status="active"),
+            PlanPhase(id=1, title="Inventory", terminal_status="done"),
+            PlanPhase(id=2, title="Credential Provisioning", terminal_status="not_applicable"),
+            PlanPhase(id=3, title="Authentication Coverage",),
         ],
         targets=[OperationTarget("target-1", "https://target.test", "network")],
     )
@@ -9746,12 +10683,11 @@ def test_controller_authenticated_coverage_stops_when_authentication_is_unavaila
 def test_controller_baseline_authentication_failure_stops_before_inventory_read(monkeypatch):
     plan = OperationPlan(
         objective="assess",
-        current_phase=3,
         total_phases=3,
         phases=[
-            PlanPhase(id=1, title="Inventory", status="done"),
-            PlanPhase(id=2, title="Credential Provisioning", status="not_applicable", dynamic_kind="credential_provisioning"),
-            PlanPhase(id=3, title="Authentication Coverage", status="active"),
+            PlanPhase(id=1, title="Inventory", terminal_status="done"),
+            PlanPhase(id=2, title="Credential Provisioning", terminal_status="not_applicable", dynamic_kind="credential_provisioning"),
+            PlanPhase(id=3, title="Authentication Coverage",),
         ],
         targets=[OperationTarget("target-1", "https://target.test", "network")],
     )
@@ -9808,12 +10744,11 @@ def test_controller_baseline_authentication_failure_stops_before_inventory_read(
 def test_web_baseline_records_request_errors_as_partial_failure(monkeypatch, tmp_path):
     plan = OperationPlan(
         objective="assess",
-        current_phase=3,
         total_phases=3,
         phases=[
-            PlanPhase(id=1, title="Inventory", status="done"),
-            PlanPhase(id=2, title="Credential Provisioning", status="not_applicable"),
-            PlanPhase(id=3, title="Coverage", status="active"),
+            PlanPhase(id=1, title="Inventory", terminal_status="done"),
+            PlanPhase(id=2, title="Credential Provisioning", terminal_status="not_applicable"),
+            PlanPhase(id=3, title="Coverage",),
         ],
         targets=[OperationTarget("target-1", "https://target.test", "network")],
     )
@@ -9881,18 +10816,17 @@ def test_web_baseline_records_request_errors_as_partial_failure(monkeypatch, tmp
 def test_controller_resolves_planned_credential_provisioning_phase(monkeypatch):
     plan = OperationPlan(
         objective="assess",
-        current_phase=3,
         total_phases=4,
         phases=[
             PlanPhase(
                 id=1,
                 title="Inventory",
-                status="done",
+                terminal_status="done",
                 provided_workstreams=("inventory_synthesis",),
             ),
-            PlanPhase(id=2, title="Authentication", status="done", provided_workstreams=("auth_workflow",)),
-            PlanPhase(id=3, title="Credential Provisioning", status="active", dynamic_kind="credential_provisioning"),
-            PlanPhase(id=4, title="Coverage", status="pending"),
+            PlanPhase(id=2, title="Authentication", terminal_status="done", provided_workstreams=("auth_workflow",)),
+            PlanPhase(id=3, title="Credential Provisioning", dynamic_kind="credential_provisioning"),
+            PlanPhase(id=4, title="Coverage",),
         ],
         targets=[OperationTarget("target-1", "https://target.test", "network")],
     )
@@ -9951,9 +10885,8 @@ def test_controller_resolves_planned_credential_provisioning_phase(monkeypatch):
 def test_credential_registration_uses_durable_descriptor_before_inventory_hints(monkeypatch, stale_version):
     plan = OperationPlan(
         objective="Test",
-        current_phase=1,
         total_phases=1,
-        phases=[PlanPhase(id=1, title="Provision", status="active")],
+        phases=[PlanPhase(id=1, title="Provision",)],
         targets=[OperationTarget("target-1", "https://target.test", "network")],
     )
     controller = MultiAgentWorkflowController(
@@ -10030,17 +10963,16 @@ def test_credential_provisioning_creates_one_task_per_missing_role_credential():
 def test_credential_provisioning_uses_completed_task_workstreams_when_phase_labels_are_display_names(monkeypatch):
     plan = OperationPlan(
         objective="assess",
-        current_phase=2,
         total_phases=3,
         phases=[
             PlanPhase(
                 id=1,
                 title="Mapping",
-                status="done",
+                terminal_status="done",
                 provided_workstreams=("inventory synthesis", "authentication/workflow mapping"),
             ),
-            PlanPhase(id=2, title="Credential Provisioning", status="active", dynamic_kind="credential_provisioning"),
-            PlanPhase(id=3, title="Coverage", status="pending"),
+            PlanPhase(id=2, title="Credential Provisioning", dynamic_kind="credential_provisioning"),
+            PlanPhase(id=3, title="Coverage",),
         ],
         targets=[OperationTarget("target-1", "https://target.test", "network")],
     )
@@ -10091,17 +11023,16 @@ def test_credential_provisioning_uses_completed_task_workstreams_when_phase_labe
 def test_credential_provisioning_replan_materializes_a_replacement_task(monkeypatch):
     plan = OperationPlan(
         objective="assess",
-        current_phase=2,
         total_phases=3,
         phases=[
             PlanPhase(
                 id=1,
                 title="Mapping",
-                status="done",
+                terminal_status="done",
                 provided_workstreams=("inventory_synthesis", "auth_workflow"),
             ),
-            PlanPhase(id=2, title="Credential Provisioning", status="active", dynamic_kind="credential_provisioning"),
-            PlanPhase(id=3, title="Coverage", status="pending"),
+            PlanPhase(id=2, title="Credential Provisioning", dynamic_kind="credential_provisioning"),
+            PlanPhase(id=3, title="Coverage",),
         ],
         targets=[OperationTarget("target-1", "https://target.test", "network")],
     )
@@ -10178,11 +11109,10 @@ def test_credential_provisioning_replan_materializes_a_replacement_task(monkeypa
 def test_credential_provisioning_does_not_replace_current_phase_tasks(monkeypatch):
     plan = OperationPlan(
         objective="assess",
-        current_phase=2,
         total_phases=2,
         phases=[
-            PlanPhase(id=1, title="Mapping", status="done", provided_workstreams=("inventory_synthesis",)),
-            PlanPhase(id=2, title="Credential Provisioning", status="active", dynamic_kind="credential_provisioning"),
+            PlanPhase(id=1, title="Mapping", terminal_status="done", provided_workstreams=("inventory_synthesis",)),
+            PlanPhase(id=2, title="Credential Provisioning", dynamic_kind="credential_provisioning"),
         ],
     )
     current_task = TaskModel(
@@ -10210,12 +11140,11 @@ def test_credential_provisioning_does_not_replace_current_phase_tasks(monkeypatc
 def test_credential_provisioning_ignores_non_successful_task_workstream_fallbacks(status):
     plan = OperationPlan(
         objective="assess",
-        current_phase=2,
         total_phases=3,
         phases=[
-            PlanPhase(id=1, title="Mapping", status="done", provided_workstreams=("inventory synthesis",)),
-            PlanPhase(id=2, title="Credential Provisioning", status="active", dynamic_kind="credential_provisioning"),
-            PlanPhase(id=3, title="Coverage", status="pending"),
+            PlanPhase(id=1, title="Mapping", terminal_status="done", provided_workstreams=("inventory synthesis",)),
+            PlanPhase(id=2, title="Credential Provisioning", dynamic_kind="credential_provisioning"),
+            PlanPhase(id=3, title="Coverage",),
         ],
     )
     inventory = TaskModel(
@@ -10246,23 +11175,22 @@ def test_credential_provisioning_ignores_non_successful_task_workstream_fallback
 
     updated = controller._apply_conditional_credential_provisioning_phase(plan, plan.phases[1])
 
-    assert updated.phases[1].status == "not_applicable"
+    assert updated.phases[1].terminal_status == "not_applicable"
 
 
 def test_planned_credential_provisioning_phase_becomes_not_applicable_without_deficits(monkeypatch):
     plan = OperationPlan(
         objective="assess",
-        current_phase=2,
         total_phases=3,
         phases=[
             PlanPhase(
                 id=1,
                 title="Mapping",
-                status="done",
+                terminal_status="done",
                 provided_workstreams=("inventory_synthesis", "auth_workflow"),
             ),
-            PlanPhase(id=2, title="Credential Provisioning", status="active", dynamic_kind="credential_provisioning"),
-            PlanPhase(id=3, title="Coverage", status="pending"),
+            PlanPhase(id=2, title="Credential Provisioning", dynamic_kind="credential_provisioning"),
+            PlanPhase(id=3, title="Coverage",),
         ],
     )
     inventory = TaskModel(task_uid="inventory", title="Inventory", objective="Synthesize", acceptance=_acceptance(), phase=1,
@@ -10280,19 +11208,18 @@ def test_planned_credential_provisioning_phase_becomes_not_applicable_without_de
 
     updated = controller._apply_conditional_credential_provisioning_phase(plan, plan.phases[1])
 
-    assert updated.phases[1].status == "not_applicable"
-    assert updated.phases[2].status == "pending"
+    assert updated.phases[1].terminal_status == "not_applicable"
+    assert updated.phases[2].terminal_status is None
 
 
 def test_planned_credential_provisioning_phase_becomes_not_applicable_without_auth_workflow():
     plan = OperationPlan(
         objective="assess",
-        current_phase=2,
         total_phases=3,
         phases=[
-            PlanPhase(id=1, title="Mapping", status="done", provided_workstreams=("inventory_synthesis",)),
-            PlanPhase(id=2, title="Credential Provisioning", status="active", dynamic_kind="credential_provisioning"),
-            PlanPhase(id=3, title="Coverage", status="pending"),
+            PlanPhase(id=1, title="Mapping", terminal_status="done", provided_workstreams=("inventory_synthesis",)),
+            PlanPhase(id=2, title="Credential Provisioning", dynamic_kind="credential_provisioning"),
+            PlanPhase(id=3, title="Coverage",),
         ],
     )
     inventory = TaskModel(
@@ -10314,7 +11241,7 @@ def test_planned_credential_provisioning_phase_becomes_not_applicable_without_au
 
     updated = controller._apply_conditional_credential_provisioning_phase(plan, plan.phases[1])
 
-    assert updated.phases[1].status == "not_applicable"
+    assert updated.phases[1].terminal_status == "not_applicable"
 
 
 def test_credential_flow_deficits_require_two_usable_credentials_per_role(monkeypatch):
@@ -10348,9 +11275,8 @@ def test_credential_flow_deficits_require_two_usable_credentials_per_role(monkey
 def test_web_inventory_synthesis_does_not_retry_unchanged_failed_inputs(monkeypatch, failed_before):
     plan = OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=1,
-        phases=[PlanPhase(id=1, title="Attack Surface Mapping", status="active")],
+        phases=[PlanPhase(id=1, title="Attack Surface Mapping",)],
         targets=[OperationTarget("target-1", "https://target.test", "network")],
     )
     contract_context = {"module": "web", "phase_id": 1}
@@ -10433,11 +11359,10 @@ def test_controller_inventory_correction_bypasses_controller_synthesis():
 def test_contract_prerequisite_failed_recovery_is_not_repeated_without_new_inputs(monkeypatch):
     plan = OperationPlan(
         objective="assess",
-        current_phase=2,
         total_phases=2,
         phases=[
-            PlanPhase(id=1, title="Attack Surface Mapping", status="partial_failure"),
-            PlanPhase(id=2, title="Attack Hypothesis Generation", status="active"),
+            PlanPhase(id=1, title="Attack Surface Mapping", terminal_status="partial_failure"),
+            PlanPhase(id=2, title="Attack Hypothesis Generation",),
         ],
     )
     failed_synthesis = Task(
@@ -10480,11 +11405,10 @@ def test_contract_prerequisite_failed_recovery_is_not_repeated_without_new_input
 def test_contract_prerequisite_blocks_dependent_task_creation_for_ambiguous_failed_synthesis(monkeypatch):
     plan = OperationPlan(
         objective="assess",
-        current_phase=2,
         total_phases=2,
         phases=[
-            PlanPhase(id=1, title="Attack Surface Mapping", status="partial_failure"),
-            PlanPhase(id=2, title="Attack Hypothesis Generation", status="active"),
+            PlanPhase(id=1, title="Attack Surface Mapping", terminal_status="partial_failure"),
+            PlanPhase(id=2, title="Attack Hypothesis Generation",),
         ],
     )
     base_acceptance = _acceptance("criterion-one")
@@ -10527,17 +11451,16 @@ def test_contract_prerequisite_blocks_dependent_task_creation_for_ambiguous_fail
     monkeypatch.setattr(controller, "_create_tasks", lambda *_args: pytest.fail("dependent task creation must not run"))
 
     controller.run()
-    assert controller.state.plan.phases[1].status == "blocked"
+    assert controller.state.plan.phases[1].terminal_status == "blocked"
 
 
 def test_contract_prerequisite_blocks_when_its_replacement_has_already_failed():
     plan = OperationPlan(
         objective="assess",
-        current_phase=2,
         total_phases=2,
         phases=[
-            PlanPhase(id=1, title="Attack Surface Mapping", status="partial_failure"),
-            PlanPhase(id=2, title="Attack Hypothesis Generation", status="active"),
+            PlanPhase(id=1, title="Attack Surface Mapping", terminal_status="partial_failure"),
+            PlanPhase(id=2, title="Attack Hypothesis Generation",),
         ],
     )
     contract_context = {
@@ -10585,11 +11508,10 @@ def test_contract_prerequisite_blocks_when_its_replacement_has_already_failed():
 def test_contract_prerequisite_resume_requires_valid_inventory_output(monkeypatch):
     plan = OperationPlan(
         objective="assess",
-        current_phase=2,
         total_phases=2,
         phases=[
-            PlanPhase(id=1, title="Attack Surface Mapping", status="partial_failure"),
-            PlanPhase(id=2, title="Attack Hypothesis Generation", status="active"),
+            PlanPhase(id=1, title="Attack Surface Mapping", terminal_status="partial_failure"),
+            PlanPhase(id=2, title="Attack Hypothesis Generation",),
         ],
     )
     runtime = _runtime()
@@ -11063,9 +11985,8 @@ def test_task_executor_contract_normalizes_legacy_http_enumeration_to_crawl(monk
     )
     plan = OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=1,
-        phases=[PlanPhase(id=1, title="Recon", status="active")],
+        phases=[PlanPhase(id=1, title="Recon",)],
         targets=[OperationTarget("target-1", "https://example.test:8443", "network")],
     )
     task = _execution_requirement_task(
@@ -13063,11 +13984,10 @@ def test_task_executor_omits_shell_command_context_for_missing_or_invalid_select
 def test_executor_follow_up_future_phase_requires_affirmative_classification(preserve, expected_phase):
     plan = OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=2,
         phases=[
-            PlanPhase(id=1, title="Discovery", status="active", criteria="Map endpoints"),
-            PlanPhase(id=2, title="Validation", status="pending", criteria="Validate mapped controls"),
+            PlanPhase(id=1, title="Discovery", criteria="Map endpoints"),
+            PlanPhase(id=2, title="Validation", criteria="Validate mapped controls"),
         ],
     )
     future_task = Task(
@@ -13104,11 +14024,10 @@ def test_executor_follow_up_future_phase_requires_affirmative_classification(pre
 def test_executor_follow_up_classifier_failure_reclassifies_to_active_phase():
     plan = OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=2,
         phases=[
-            PlanPhase(id=1, title="Discovery", status="active", criteria="Map endpoints"),
-            PlanPhase(id=2, title="Validation", status="pending", criteria="Validate controls"),
+            PlanPhase(id=1, title="Discovery", criteria="Map endpoints"),
+            PlanPhase(id=2, title="Validation", criteria="Validate controls"),
         ],
     )
     state = FakeState(
@@ -14550,7 +15469,7 @@ def test_partial_failure_is_superseded_when_split_replacements_resolve_all_crite
     assert "cookie-replacement" in updated_parent.status_reason
     assert "token-replacement" in updated_parent.status_reason
     assert "Original reason: Initial combined task exhausted its bounded recovery." in updated_parent.status_reason
-    assert updated_plan.phases[0].status == "done"
+    assert updated_plan.phases[0].terminal_status == "done"
 
     supersession_events = [
         event for event in controller.runtime.callback_handler.events if event["type"] == "task_superseded"
@@ -14600,7 +15519,7 @@ def test_phase_marking_promotes_recovered_task_even_if_evaluator_is_stale():
 
     assert decision.status == "partial_failure"
     assert next(task for task in state.tasks if task.task_uid == "parent").status == "superseded"
-    assert updated_plan.phases[0].status == "done"
+    assert updated_plan.phases[0].terminal_status == "done"
 
 
 def test_successful_replacement_reconciles_parent_before_phase_evaluation():
@@ -15109,7 +16028,10 @@ def test_evaluator_prompts_treat_artifact_backed_negative_results_as_assessed():
         assert "not assessed" in prompt
 
 
-def test_controller_closes_phase_but_preserves_pending_task_when_hard_budget_cap_reached():
+def test_pending_task_activates_when_progress_reaches_former_phase_cap():
+    # Global budget progress alone no longer closes or defers a phase: with
+    # the global limit not reached, a pending task activates even at 100%
+    # progress, which previously met the single-phase proportional cap.
     calls = []
     state = FakeState(
         _plan(),
@@ -15118,66 +16040,16 @@ def test_controller_closes_phase_but_preserves_pending_task_when_hard_budget_cap
 
     def text_runner(role, prompt, tools, system_prompt):
         calls.append(role)
-        assert role == "phase_evaluator"
-        assert "mandatory budget cap" in prompt
-        assert "continue|done" not in prompt
-        return '{"status":"partial_failure","reason":"hard budget cap reached"}'
+        pytest.fail("phase evaluator must not run while work is pending")
 
     controller = MultiAgentWorkflowController(
         runtime=_runtime(progress=100),
         budget=BudgetConfig(max_duration_minutes=60),
         state_store=state,
         text_runner=text_runner,
-        work_runner=lambda role, prompt, tools, system_prompt: None,
-        max_iterations=1,
-    )
-
-    controller.run()
-
-    assert calls == []
-    assert state.plan.assessment_complete is True
-    assert state.plan.phases[0].status == "partial_failure"
-    assert state.tasks[0].status == "pending"
-    assert not any(event["type"] in ("task_done", "task_deferred") for event in controller.runtime.callback_handler.events)
-    assert controller.runtime.callback_handler.termination_events[0][0] == "partial_failure"
-    coverage = next(
-        event
-        for event in controller.runtime.callback_handler.events
-        if event["type"] == "workflow_coverage_summary"
-    )
-    assert coverage["assessment_complete"] is False
-    assert coverage["actionable_task_count"] == 1
-    assert coverage["incomplete_phase_ids"] == [1]
-
-
-def test_phase_hard_cap_defers_active_task_without_running_worker_and_advances():
-    calls = []
-    plan = OperationPlan(
-        objective="assess",
-        current_phase=1,
-        total_phases=3,
-        phases=[
-            PlanPhase(id=1, title="Recon", status="active"),
-            PlanPhase(id=2, title="Validate", status="pending"),
-            PlanPhase(id=3, title="Exploit", status="pending"),
-        ],
-    )
-    active_task = Task(task_uid="active", title="Active", objective="run", phase=1, status="active")
-    pending_task = Task(task_uid="pending", title="Pending", objective="wait", phase=1, status="pending")
-    state = AdvancingFakeState(plan, tasks=[active_task, pending_task])
-
-    def text_runner(role, prompt, tools, system_prompt):
-        calls.append(role)
-        assert role == "phase_evaluator"
-        assert '"done|partial_failure|blocked"' in prompt
-        return '{"status":"done","reason":"enough evidence"}'
-
-    controller = MultiAgentWorkflowController(
-        runtime=_runtime(progress=34),
-        budget=BudgetConfig(max_duration_minutes=60),
-        state_store=state,
-        text_runner=text_runner,
-        work_runner=lambda *args: pytest.fail("capped task work must not run"),
+        work_runner=lambda role, prompt, tools, system_prompt: pytest.fail(
+            "task activation does not run a worker"
+        ),
         max_iterations=1,
     )
 
@@ -15185,34 +16057,56 @@ def test_phase_hard_cap_defers_active_task_without_running_worker_and_advances()
         controller.run()
 
     assert calls == []
-    assert state.plan.phases[0].status == "partial_failure"
-    assert state.plan.phases[1].status == "active"
-    assert next(task for task in state.tasks if task.task_uid == "active").status == "pending"
-    assert next(task for task in state.tasks if task.task_uid == "pending").status == "pending"
-    assert controller.runtime.callback_handler.events[0] == {
-        "type": "task_deferred",
-        "task_uid": "active",
-        "title": "Active",
-        "status": "pending",
-        "status_reason": next(task for task in state.tasks if task.task_uid == "active").status_reason,
-    }
-    plan_event = next(
-        event for event in controller.runtime.callback_handler.events
-        if event["type"] == "output" and event.get("metadata", {}).get("kind") == "plan"
+    assert state.plan.phases[0].terminal_status is None
+    assert state.tasks[0].status == "active"
+    assert not any(
+        event["type"] in ("task_done", "task_deferred", "phase_hard_cap", "phase_durable_state_classification")
+        for event in controller.runtime.callback_handler.events
     )
-    assert "[partial_failure] 1. Recon" in plan_event["content"]
-    assert "[active] 2. Validate" in plan_event["content"]
-    assert plan_event["metadata"] == {
-        "source": "workflow",
-        "kind": "plan",
-        "action": "updated",
-        "current_phase": 2,
-        "total_phases": 3,
-        "assessment_complete": False,
-    }
 
 
-def test_phase_hard_cap_defers_finding_validation_without_resolving_it(monkeypatch):
+def test_active_task_runs_when_progress_passes_former_phase_cap():
+    # Progress past the former phase-1 cap (33.33% of a 3-phase plan) no
+    # longer defers the active task or closes the phase; the active task is
+    # dispatched for execution as usual.
+    calls = []
+    plan = OperationPlan(
+        objective="assess",
+        total_phases=3,
+        phases=[
+            PlanPhase(id=1, title="Recon",),
+            PlanPhase(id=2, title="Validate",),
+            PlanPhase(id=3, title="Exploit",),
+        ],
+    )
+    active_task = Task(task_uid="active", title="Active", objective="run", phase=1, status="active")
+    pending_task = Task(task_uid="pending", title="Pending", objective="wait", phase=1, status="pending")
+    state = FakeState(plan, tasks=[active_task, pending_task])
+
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(progress=34),
+        budget=BudgetConfig(max_duration_minutes=60),
+        state_store=state,
+        text_runner=lambda *args: pytest.fail("phase evaluator must not run for an active task"),
+        work_runner=lambda *args: pytest.fail("mocked _run_task must not delegate to a worker"),
+        max_iterations=1,
+    )
+    controller._run_task = lambda plan, phase, task: calls.append(task.task_uid)
+
+    with pytest.raises(WorkflowInvariantError, match="Workflow iteration limit reached"):
+        controller.run()
+
+    assert calls == ["active"]
+    assert state.plan.phases[0].terminal_status is None
+    assert state.plan.phases[1].terminal_status is None
+    assert next(task for task in state.tasks if task.task_uid == "active").status == "active"
+    assert next(task for task in state.tasks if task.task_uid == "pending").status == "pending"
+    assert not any(
+        event["type"] in ("task_deferred", "phase_hard_cap") for event in controller.runtime.callback_handler.events
+    )
+
+
+def test_active_finding_validation_runs_without_cap_deferral(monkeypatch):
     task = Task(
         task_uid="validation",
         title="Verify finding",
@@ -15226,55 +16120,68 @@ def test_phase_hard_cap_defers_finding_validation_without_resolving_it(monkeypat
     monkeypatch.setattr(
         workflow_mod,
         "finalize_finding_validation",
-        lambda *args: pytest.fail("deferred validation must not be finalized"),
+        lambda *args: pytest.fail("validation must not be finalized before it runs"),
+    )
+    calls = []
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(progress=100),
+        budget=BudgetConfig(max_duration_minutes=60),
+        state_store=state,
+        text_runner=lambda *args: pytest.fail("phase evaluator must not run for an active task"),
+        work_runner=lambda *args: pytest.fail("mocked _run_task must not delegate to a worker"),
+        max_iterations=1,
+    )
+    controller._run_task = lambda plan, phase, task: calls.append(task.task_uid)
+
+    with pytest.raises(WorkflowInvariantError, match="Workflow iteration limit reached"):
+        controller.run()
+
+    assert calls == ["validation"]
+    assert state.tasks[0].status == "active"
+    assert not any(
+        event["type"] in ("task_deferred", "phase_hard_cap") for event in controller.runtime.callback_handler.events
+    )
+
+
+def test_durable_state_classification_returns_continue_for_pending_task():
+    # Pending work is actionable regardless of global budget progress, so
+    # durable-state classification must not force a terminal status.
+    state = FakeState(
+        _plan(),
+        tasks=[Task(task_uid="pending", title="Pending", objective="run", phase=1, status="pending")],
     )
     controller = MultiAgentWorkflowController(
         runtime=_runtime(progress=100),
         budget=BudgetConfig(max_duration_minutes=60),
         state_store=state,
-        text_runner=lambda *args: '{"status":"partial_failure","reason":"phase capped"}',
-        work_runner=lambda *args: pytest.fail("capped task work must not run"),
-        max_iterations=1,
+        text_runner=lambda *args: pytest.fail("durable-state classification must not call the evaluator"),
     )
 
-    controller.run()
+    decision, counts = controller._classify_phase_from_durable_state(state.plan.phases[0])
 
+    assert decision.status == "continue"
+    assert "actionable phase tasks remain" in decision.reason
+    assert counts == {"pending": 1}
     assert state.tasks[0].status == "pending"
-    assert controller.runtime.callback_handler.events[0]["type"] == "task_deferred"
-    assert controller.runtime.callback_handler.events[0]["task_kind"] == "finding_validation"
-    assert controller.runtime.callback_handler.events[0]["reference_id"] == "finding-1"
+    assert state.plan.phases[0].terminal_status is None
 
 
-def test_phase_hard_cap_uses_durable_state_without_evaluator():
+def test_durable_state_classification_returns_continue_for_active_task():
     state = FakeState(
         _plan(),
-        tasks=[Task(task_uid="pending", title="Pending", objective="run", phase=1, status="pending")],
+        tasks=[Task(task_uid="active", title="Active", objective="run", phase=1, status="active")],
     )
-    calls = []
-
-    def text_runner(role, prompt, tools, system_prompt):
-        calls.append(role)
-        return '{"status":"done","reason":"unexpected evaluator call"}'
-
     controller = MultiAgentWorkflowController(
-        runtime=_runtime(progress=100, env_ints={"CYBER_WORKFLOW_JSON_RETRIES": 0}),
+        runtime=_runtime(progress=100),
         budget=BudgetConfig(max_duration_minutes=60),
         state_store=state,
-        text_runner=text_runner,
-        work_runner=lambda *args: pytest.fail("capped task work must not run"),
-        max_iterations=1,
+        text_runner=lambda *args: pytest.fail("durable-state classification must not call the evaluator"),
     )
 
-    controller.run()
+    decision, counts = controller._classify_phase_from_durable_state(state.plan.phases[0])
 
-    assert calls == []
-    assert state.plan.phases[0].status == "partial_failure"
-    assert state.tasks[0].status == "pending"
-    classification = next(
-        event for event in controller.runtime.callback_handler.events
-        if event["type"] == "phase_durable_state_classification"
-    )
-    assert classification["status"] == "partial_failure"
+    assert decision.status == "continue"
+    assert counts == {"active": 1}
 
 
 @pytest.mark.parametrize("response", ["not json", '{"status":"invented","reason":"bad status"}'])
@@ -15375,11 +16282,10 @@ def test_repaired_evaluator_json_does_not_use_prose_fallback():
 def test_task_creator_prior_phase_context_exposes_terminal_results_without_full_contracts():
     plan = OperationPlan(
         objective="assess",
-        current_phase=2,
         total_phases=2,
         phases=[
-            PlanPhase(id=1, title="Attack Surface Mapping", status="done"),
-            PlanPhase(id=2, title="Exploit Chain Analysis", status="active"),
+            PlanPhase(id=1, title="Attack Surface Mapping", terminal_status="done"),
+            PlanPhase(id=2, title="Exploit Chain Analysis",),
         ],
     )
     prior = Task(
@@ -15443,14 +16349,15 @@ def test_acceptance_recovery_details_classifies_missing_execution_as_prerequisit
     assert details["code"] == "missing_execution_prerequisite"
 
 
-def test_advisory_checkpoint_can_continue_below_phase_hard_cap():
+def test_pending_task_activates_without_budget_checkpoint_evaluation():
+    # Budget checkpoints no longer defer pending work: a pending task is
+    # activated directly and the phase evaluator is not invoked.
     plan = OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=2,
         phases=[
-            PlanPhase(id=1, title="Recon", status="active"),
-            PlanPhase(id=2, title="Validate", status="pending"),
+            PlanPhase(id=1, title="Recon",),
+            PlanPhase(id=2, title="Validate",),
         ],
     )
     state = FakeState(
@@ -15462,7 +16369,7 @@ def test_advisory_checkpoint_can_continue_below_phase_hard_cap():
         runtime=_runtime(progress=20),
         budget=BudgetConfig(max_duration_minutes=60),
         state_store=state,
-        text_runner=lambda role, prompt, tools, system_prompt: '{"status":"continue","reason":"useful work remains"}',
+        text_runner=lambda *args: pytest.fail("phase evaluator must not run while work is pending"),
         work_runner=lambda *args: pytest.fail("task activation does not run a worker"),
         max_iterations=1,
     )
@@ -15471,10 +16378,9 @@ def test_advisory_checkpoint_can_continue_below_phase_hard_cap():
         controller.run()
 
     assert state.tasks[0].status == "active"
-    assert 20 in controller._crossed_checkpoints
 
 
-def test_global_budget_limit_still_preempts_phase_hard_cap_evaluation():
+def test_global_budget_limit_preempts_workflow_work():
     runtime = _runtime(progress=100)
     runtime.callback_handler.has_reached_limit = lambda: True
     controller = MultiAgentWorkflowController(
@@ -15489,55 +16395,236 @@ def test_global_budget_limit_still_preempts_phase_hard_cap_evaluation():
         controller.run()
 
 
-def test_controller_defers_phase_evaluation_at_python_checkpoint_when_tasks_are_pending():
-    calls = []
+def _drained_controller(tasks, plan=None, **controller_kwargs):
+    plan = plan or _plan()
+    state = FakeState(plan, tasks=tasks)
+    return (
+        MultiAgentWorkflowController(
+            runtime=_runtime(),
+            budget=BudgetConfig(max_duration_minutes=60),
+            state_store=state,
+            **controller_kwargs,
+        ),
+        state,
+    )
+
+
+def _done_task(task_uid="done-1", phase=1, status="done"):
+    return Task(
+        task_uid=task_uid, title="Done", objective="run", acceptance=_acceptance(task_uid),
+        phase=phase, status=status,
+    )
+
+
+def test_evaluator_task_created_only_on_drain_with_reserved_priority():
+    controller, state = _drained_controller([_done_task()])
+    created = controller._create_phase_evaluator_task(_plan(), _plan().phases[0])
+
+    assert created is not None
+    assert created.kind == "phase_evaluator"
+    assert created.priority == -1
+    assert created.status == "pending"
+    assert created.phase == 1
+    assert created.recovery_context["phase_evaluator"] is True
+    assert created.recovery_context["phase_evaluator_empty_creation"] is False
+    assert state.tasks[-1].task_uid == created.task_uid
+    # At most one live evaluator: a second creation is refused.
+    assert controller._create_phase_evaluator_task(_plan(), _plan().phases[0]) is None
+    assert len([task for task in state.tasks if task.kind == "phase_evaluator"]) == 1
+
+
+def test_evaluator_task_not_created_while_work_pending_or_active():
+    for status in ("pending", "active"):
+        controller, _state = _drained_controller([_done_task(status=status)])
+        assert controller._create_phase_evaluator_task(_plan(), _plan().phases[0]) is None
+
+
+def test_evaluator_creation_respects_creator_and_input_readiness_gates():
+    controller, _state = _drained_controller([_done_task()])
+    assert controller._create_phase_evaluator_task(
+        _plan(), _plan().phases[0], creator_eligible=True,
+    ) is None
+    assert controller._create_phase_evaluator_task(
+        _plan(), _plan().phases[0], input_ready=False,
+    ) is None
+    assert controller._create_phase_evaluator_task(_plan(), _plan().phases[0]) is not None
+
+
+@pytest.mark.parametrize(
+    ("phase_kwargs", "label"),
+    [
+        ({"dynamic_kind": "credential_provisioning"}, "dynamic_kind"),
+        ({"task_creation_mode": "finding_validation"}, "finding_validation"),
+    ],
+)
+def test_evaluator_task_never_created_for_controller_owned_phases(phase_kwargs, label):
     plan = OperationPlan(
         objective="assess",
-        current_phase=1,
-        total_phases=3,
-        phases=[
-            PlanPhase(id=1, title="Recon", status="active"),
-            PlanPhase(id=2, title="Validate", status="pending"),
-            PlanPhase(id=3, title="Report Prep", status="pending"),
-        ],
+        total_phases=1,
+        phases=[PlanPhase(id=1, title="Owned", **phase_kwargs)],
     )
-    state = FakeState(
-        plan,
-        tasks=[Task(task_uid="pending", title="Pending", objective="run pending", phase=1, status="pending")],
+    controller, state = _drained_controller([_done_task()], plan=plan)
+    assert controller._create_phase_evaluator_task(plan, plan.phases[0]) is None
+    assert controller._create_phase_evaluator_task(
+        plan, plan.phases[0], empty_creation=True,
+    ) is None
+    assert all(task.kind != "phase_evaluator" for task in state.tasks)
+
+
+def test_evaluator_task_not_created_for_terminal_phase_or_unknown_phase():
+    plan = _plan()
+    controller, _state = _drained_controller([_done_task()])
+    terminal = replace(plan.phases[0], terminal_status="done")
+    assert controller._create_phase_evaluator_task(plan, terminal) is None
+    assert controller._create_phase_evaluator_task(
+        plan, PlanPhase(id=99, title="Missing"),
+    ) is None
+
+
+def test_evaluator_recreation_after_consumption_gets_fresh_uid():
+    controller, state = _drained_controller([_done_task()])
+    first = controller._create_phase_evaluator_task(_plan(), _plan().phases[0])
+    assert first is not None
+    consumed = state.mark_task(first, "done", "evaluated")
+    assert consumed.priority == -1 and consumed.kind == "phase_evaluator"
+    second = controller._create_phase_evaluator_task(_plan(), _plan().phases[0])
+    assert second is not None
+    assert second.task_uid != first.task_uid
+    assert second.status == "pending"
+
+
+def test_evaluator_task_excluded_from_pending_selection_creator_checks():
+    # A live evaluator does not count as creator-trigger work: creation
+    # refuses a second evaluator, but a non-evaluator pending task blocks
+    # creation even when an evaluator is already live.
+    controller, state = _drained_controller([_done_task()])
+    first = controller._create_phase_evaluator_task(_plan(), _plan().phases[0])
+    assert first is not None
+    assert controller._create_phase_evaluator_task(_plan(), _plan().phases[0]) is None
+    pending = Task(
+        task_uid="pending", title="Pending", objective="run",
+        acceptance=_acceptance("pending"), phase=1, status="pending",
     )
+    state.store_task(pending)
+    # Structural selection prefers the real work over the evaluator.
+    assert controller._select_pending_task(_plan()).task_uid == "pending"
 
-    def text_runner(role, prompt, tools, system_prompt):
-        calls.append(role)
-        assert role == "phase_evaluator"
-        return '{"status":"done","reason":"checkpoint reached"}'
 
+def _evaluator_dispatch_controller(state, plan, decision, **kwargs):
     controller = MultiAgentWorkflowController(
-        runtime=_runtime(progress=20),
+        runtime=_runtime(),
         budget=BudgetConfig(max_duration_minutes=60),
         state_store=state,
-        text_runner=text_runner,
-        work_runner=lambda role, prompt, tools, system_prompt: None,
+        **kwargs,
+    )
+    controller._evaluate_phase = Mock(return_value=decision)
+    controller._mark_phase = Mock(side_effect=lambda _plan, _phase_id, status: replace(
+        plan, assessment_complete=False,
+        phases=[replace(phase, terminal_status=status) if phase.id == _phase_id else phase
+                for phase in plan.phases],
+    ))
+    controller._prepare_task_authentication = Mock(
+        side_effect=AssertionError("evaluator dispatch must bypass authentication setup"),
+    )
+    return controller
+
+
+def _evaluator_task(task_uid="evaluator-1", *, empty_creation=False, status="active"):
+    return Task(
+        task_uid=task_uid, title="Evaluate phase: Recon", objective="Controller phase evaluation",
+        acceptance=_acceptance("phase-evaluation"), phase=1, status=status,
+        kind="phase_evaluator", priority=-1,
+        recovery_context={
+            "phase_evaluator": True,
+            "phase_evaluator_empty_creation": empty_creation,
+        },
+    )
+
+
+def test_evaluator_dispatch_terminal_consumes_task_and_marks_phase():
+    plan = _plan()
+    evaluator = _evaluator_task()
+    state = FakeState(plan, tasks=[_done_task(), evaluator])
+    controller = _evaluator_dispatch_controller(
+        state, plan, workflow_mod.WorkflowDecision(status="done", reason="all work done"),
+    )
+
+    controller._run_task_in_trace(plan, plan.phases[0], evaluator)
+
+    controller._evaluate_phase.assert_called_once_with(plan, plan.phases[0])
+    stored = next(task for task in state.tasks if task.task_uid == "evaluator-1")
+    assert stored.status == "done"
+    assert stored.priority == -1
+    controller._mark_phase.assert_called_once_with(plan, 1, "done")
+
+
+def test_evaluator_dispatch_continue_consumes_task_without_marking():
+    plan = _plan()
+    evaluator = _evaluator_task()
+    state = FakeState(plan, tasks=[_done_task(), evaluator])
+    controller = _evaluator_dispatch_controller(
+        state, plan, workflow_mod.WorkflowDecision(status="continue", reason="more work may exist"),
+    )
+
+    controller._run_task_in_trace(plan, plan.phases[0], evaluator)
+
+    stored = next(task for task in state.tasks if task.task_uid == "evaluator-1")
+    assert stored.status == "done"
+    controller._mark_phase.assert_not_called()
+
+
+def test_evaluator_dispatch_continue_after_empty_creation_forces_partial_failure():
+    plan = _plan()
+    evaluator = _evaluator_task(empty_creation=True)
+    state = FakeState(plan, tasks=[_done_task(), evaluator])
+    controller = _evaluator_dispatch_controller(
+        state, plan, workflow_mod.WorkflowDecision(status="continue", reason="still uncertain"),
+    )
+
+    controller._run_task_in_trace(plan, plan.phases[0], evaluator)
+
+    stored = next(task for task in state.tasks if task.task_uid == "evaluator-1")
+    assert stored.status == "done"
+    controller._mark_phase.assert_called_once_with(plan, 1, "partial_failure")
+
+
+def test_evaluator_dispatch_continue_after_empty_creation_with_new_work_does_not_force():
+    plan = _plan()
+    evaluator = _evaluator_task(empty_creation=True)
+    state = FakeState(plan, tasks=[
+        _done_task(), evaluator,
+        Task(task_uid="new-work", title="New", objective="run",
+             acceptance=_acceptance("new-work"), phase=1, status="pending"),
+    ])
+    controller = _evaluator_dispatch_controller(
+        state, plan, workflow_mod.WorkflowDecision(status="continue", reason="new work exists"),
+    )
+
+    controller._run_task_in_trace(plan, plan.phases[0], evaluator)
+
+    controller._mark_phase.assert_not_called()
+
+
+def test_global_selector_loop_creates_evaluator_after_zero_creation_instead_of_raising():
+    plan = _plan()
+    state = FakeState(plan, tasks=[_done_task()])
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(),
+        budget=BudgetConfig(max_duration_minutes=60),
+        state_store=state,
         max_iterations=1,
     )
+    controller._create_tasks = Mock(return_value=workflow_mod.TaskCreationOutcome(
+        created_count=0, attempts=1, failure_reason="no actionable work",
+    ))
 
-    should_evaluate = controller._should_evaluate_phase(plan.phases[0])
+    with pytest.raises(WorkflowInvariantError, match="Workflow iteration limit reached"):
+        controller.run()
 
-    assert should_evaluate is False
-    assert calls == []
-    assert state.tasks[0].status == "pending"
-    assert 20 in controller._crossed_checkpoints
-
-
-def test_checkpoint_bands_are_consumed_once():
-    controller = MultiAgentWorkflowController(
-        runtime=_runtime(progress=45),
-        budget=BudgetConfig(max_duration_minutes=60),
-        state_store=FakeState(_plan()),
-        text_runner=lambda role, prompt, tools, system_prompt: "{}",
-    )
-
-    assert controller._consume_crossed_checkpoint() == 40
-    assert controller._consume_crossed_checkpoint() is None
+    evaluators = [task for task in state.tasks if task.kind == "phase_evaluator"]
+    assert len(evaluators) == 1
+    assert evaluators[0].priority == -1
+    assert evaluators[0].recovery_context["phase_evaluator_empty_creation"] is True
 
 
 def test_plan_creator_prompt_requests_inferred_operation_constraints():
@@ -15566,8 +16653,10 @@ def test_plan_creator_prompt_requests_inferred_operation_constraints():
     assert "Concise means avoiding" in prompt
     assert (
         '"task_creation_mode": '
-        '"standard|snapshot_dependent|hypothesis_dependent|finding_dependent|finding_validation"'
+        '"standard|snapshot_dependent|hypothesis_dependent|finding_dependent|finding_validation|objective_dependent"'
     ) in prompt
+    assert "objective_dependent for CTF flag-confirmation work" in prompt
+    assert "Use objective_dependent only in CTF mode" in prompt
     assert "not minimizing the number of phases" in prompt
     assert "recommended minimum phase contract" in prompt
     assert "advisory, not a" in prompt
@@ -15664,9 +16753,8 @@ def test_plan_critic_rejects_post_processing_phases_regardless_of_title():
         {
             "objective": "assess",
             "constraints": [],
-            "current_phase": 1,
             "phases": [
-                {"id": 1, "title": "Wrap up evidence", "status": "pending", "criteria": "Summarize findings", "produces_hypotheses": False}
+                {"id": 1, "title": "Wrap up evidence", "criteria": "Summarize findings", "produces_hypotheses": False}
             ],
         }
     )
@@ -15691,7 +16779,7 @@ def test_plan_critic_calibrates_semantic_equivalence_and_task_boundaries():
         text_runner=lambda role, prompt, tools, system_prompt: "{}",
     )
     prompt = controller._plan_critic_prompt(
-        {"objective": "assess", "constraints": [], "current_phase": 1, "phases": []},
+        {"objective": "assess", "constraints": [], "phases": []},
         ["Phase 1 must freeze the inventory"],
     )
 
@@ -15715,8 +16803,7 @@ def test_module_termination_policy_directs_plan_creation_and_review():
     plan_data = {
         "objective": "assess",
         "constraints": [],
-        "current_phase": 1,
-        "phases": [{"id": 1, "title": "Assess", "status": "pending", "criteria": "evidence", "produces_hypotheses": False}],
+        "phases": [{"id": 1, "title": "Assess", "criteria": "evidence", "produces_hypotheses": False}],
     }
 
     prompts = [
@@ -15741,8 +16828,7 @@ def test_planning_prompts_omit_empty_module_termination_policy_section():
     plan_data = {
         "objective": "assess",
         "constraints": [],
-        "current_phase": 1,
-        "phases": [{"id": 1, "title": "Assess", "status": "pending", "criteria": "evidence", "produces_hypotheses": False}],
+        "phases": [{"id": 1, "title": "Assess", "criteria": "evidence", "produces_hypotheses": False}],
     }
 
     assert "Module Completion Policy" not in controller._plan_creator_prompt()
@@ -15760,8 +16846,7 @@ def test_plan_revision_prompt_describes_advisory_phase_contract():
     plan_data = {
         "objective": "assess",
         "constraints": [],
-        "current_phase": 1,
-        "phases": [{"id": 1, "title": "Assess", "status": "pending", "criteria": "evidence", "produces_hypotheses": False}],
+        "phases": [{"id": 1, "title": "Assess", "criteria": "evidence", "produces_hypotheses": False}],
     }
 
     prompt = controller._plan_revision_prompt(plan_data, ["Preserve testing coverage"])
@@ -15785,13 +16870,17 @@ def test_plan_revision_prompt_keeps_complete_creator_instructions_ahead_of_feedb
     plan_data = {
         "objective": "assess",
         "constraints": [],
-        "current_phase": 1,
-        "phases": [{"id": 1, "title": "Assess", "status": "pending", "criteria": "evidence", "produces_hypotheses": False}],
+        "phases": [{"id": 1, "title": "Assess", "criteria": "evidence", "produces_hypotheses": False}],
     }
 
     prompt = controller._plan_revision_prompt(plan_data, ["Add a report phase"])
 
     assert controller._plan_creator_prompt() in prompt
+    assert (
+        '"task_creation_mode": '
+        '"standard|snapshot_dependent|hypothesis_dependent|finding_dependent|finding_validation|objective_dependent"'
+    ) in prompt
+    assert "objective_dependent for CTF flag-confirmation work" in prompt
     assert "critic feedback is additive corrective input" in prompt
     assert "If feedback conflicts with those instructions, follow the canonical instructions." in prompt
     assert "Preserve criteria that already address prior feedback" in prompt
@@ -15842,7 +16931,7 @@ def test_zero_plan_refinement_iterations_runs_only_initial_actor():
 
     def text_runner(role, prompt, tools, system_prompt):
         calls.append(role)
-        return '{"objective":"single pass","constraints":[],"current_phase":1,"phases":[{"id":1,"title":"Draft","status":"pending","produces_hypotheses":false}]}'
+        return '{"objective":"single pass","constraints":[],"phases":[{"id":1,"title":"Draft","produces_hypotheses":false}]}'
 
     controller = MultiAgentWorkflowController(
         runtime=_runtime(env_ints={"CYBER_WORKFLOW_PLAN_REFINEMENT_ITERATIONS": 0}),
@@ -15862,7 +16951,7 @@ def test_plan_critic_approval_skips_revision_and_persists_draft_once():
     def text_runner(role, prompt, tools, system_prompt):
         calls.append((role, prompt, tools, system_prompt))
         if role == "plan_creator":
-            return '{"objective":"draft","constraints":["Stay in scope"],"current_phase":1,"phases":[{"id":1,"title":"Recon","status":"pending","criteria":"Map scope","produces_hypotheses":false}]}'
+            return '{"objective":"draft","constraints":["Stay in scope"],"phases":[{"id":1,"title":"Recon","criteria":"Map scope","produces_hypotheses":false}]}'
         if role == "plan_critic":
             return '{"approved":true,"feedback":[]}'
         raise AssertionError(role)
@@ -15904,8 +16993,8 @@ def test_plan_critic_rejection_runs_revision_and_persists_only_revision():
     state = FakeState(None)
     actor_responses = iter(
         [
-            '{"objective":"draft","constraints":[],"current_phase":1,"phases":[{"id":1,"title":"Recon","status":"pending","criteria":"Map","produces_hypotheses":false}]}',
-            '{"objective":"revised","constraints":["Store evidence"],"current_phase":1,"phases":[{"id":1,"title":"Evidence-backed recon","status":"pending","criteria":"Artifact exists","produces_hypotheses":false}]}',
+            '{"objective":"draft","constraints":[],"phases":[{"id":1,"title":"Recon","criteria":"Map","produces_hypotheses":false}]}',
+            '{"objective":"revised","constraints":["Store evidence"],"phases":[{"id":1,"title":"Evidence-backed recon","criteria":"Artifact exists","produces_hypotheses":false}]}',
         ]
     )
     critic_responses = iter(
@@ -16012,8 +17101,8 @@ def test_plan_refinement_stops_after_later_approval():
     calls = []
     actor_responses = iter(
         [
-            '{"objective":"draft","constraints":[],"current_phase":1,"phases":[{"id":1,"title":"Draft","status":"pending","produces_hypotheses":false}]}',
-            '{"objective":"revised","constraints":[],"current_phase":1,"phases":[{"id":1,"title":"Revised","status":"pending","produces_hypotheses":false}]}',
+            '{"objective":"draft","constraints":[],"phases":[{"id":1,"title":"Draft","produces_hypotheses":false}]}',
+            '{"objective":"revised","constraints":[],"phases":[{"id":1,"title":"Revised","produces_hypotheses":false}]}',
         ]
     )
     critic_responses = iter(
@@ -16045,8 +17134,8 @@ def test_plan_refinement_fails_when_final_critic_rejects():
     calls = []
     actor_responses = iter(
         [
-            '{"objective":"draft","constraints":[],"current_phase":1,"phases":[{"id":1,"title":"Draft","status":"pending","produces_hypotheses":false}]}',
-            '{"objective":"revision one","constraints":[],"current_phase":1,"phases":[{"id":1,"title":"Revision one","status":"pending","produces_hypotheses":false}]}',
+            '{"objective":"draft","constraints":[],"phases":[{"id":1,"title":"Draft","produces_hypotheses":false}]}',
+            '{"objective":"revision one","constraints":[],"phases":[{"id":1,"title":"Revision one","produces_hypotheses":false}]}',
         ]
     )
     state = FakeState(None)
@@ -16090,7 +17179,7 @@ def test_invalid_plan_critic_contract_retries_without_persisting(critique):
     def text_runner(role, prompt, tools, system_prompt):
         calls.append(role)
         if role == "plan_creator":
-            return '{"objective":"draft","constraints":[],"current_phase":1,"phases":[{"id":1,"title":"Draft","status":"pending","produces_hypotheses":false}]}'
+            return '{"objective":"draft","constraints":[],"phases":[{"id":1,"title":"Draft","produces_hypotheses":false}]}'
         return critique
 
     controller = MultiAgentWorkflowController(
@@ -16127,7 +17216,7 @@ def test_controller_creates_plan_when_missing():
     def text_runner(role, prompt, tools, system_prompt):
         calls.append(role)
         if role == "plan_creator":
-            return '{"objective":"assess","constraints":["Stay in scope"],"current_phase":1,"phases":[{"id":1,"title":"Recon","status":"pending","produces_hypotheses":false}]}'
+            return '{"objective":"assess","constraints":["Stay in scope"],"phases":[{"id":1,"title":"Recon","produces_hypotheses":false}]}'
         if role == "plan_critic":
             return '{"approved":true,"feedback":[]}'
         if role == "task_prompt_builder":
@@ -16158,11 +17247,16 @@ def test_controller_creates_plan_when_missing():
         structured_runner=structured_runner,
         work_runner=work_runner,
         executor_session_factory=retained_work_runner(work_runner),
-        max_iterations=4,
+        max_iterations=8,
     )
+
+    created_once = []
 
     def bind_submitter(_phase, _batch, repair_guard=None):
         def submit(_tasks):
+            if created_once:
+                return '{"complete":true,"created_count":0,"duplicate_count":1}'
+            created_once.append(True)
             state.store_task(Task(task_uid="created", title="Created", objective="run recon", phase=1, status="pending"))
             return '{"complete":true,"created_count":1,"duplicate_count":0}'
 
@@ -16179,10 +17273,12 @@ def test_controller_creates_plan_when_missing():
         "task_prompt_builder",
         "task_executor",
         "task_evaluator",
+        # A done-only phase is a drain: the evaluator runs directly
+        # without a second creator attempt.
         "phase_evaluator",
     ]
     assert state.tasks[0].status == "done"
-    assert state.plan.phases[0].status == "done"
+    assert state.plan.phases[0].terminal_status == "done"
     assert controller.runtime.callback_handler.termination_events[0][0] == "complete"
     plan_events = [
         event
@@ -16192,11 +17288,10 @@ def test_controller_creates_plan_when_missing():
     assert [event["metadata"]["action"] for event in plan_events] == ["created", "updated"]
     assert plan_events[0]["content"] == (
         "Plan created\n"
-        "Objective: assess\n"
-        "Current phase: 1/1\n\n"
+        "Objective: assess\n\n"
         "Constraints:\n"
         "- Stay in scope\n\n"
-        "[active] 1. Recon"
+        "[unevaluated] 1. Recon"
     )
     assert "[done] 1. Recon" in plan_events[-1]["content"]
     assert plan_events[-1]["metadata"]["assessment_complete"] is True
@@ -16257,15 +17352,14 @@ def test_plan_output_emitter_failure_does_not_interrupt_workflow():
 def test_controller_reopens_completed_plan_only_at_start():
     completed_plan = OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=2,
         phases=[
-            PlanPhase(id=1, title="Recon", status="done"),
-            PlanPhase(id=2, title="Validate", status="done"),
+            PlanPhase(id=1, title="Recon", terminal_status="done"),
+            PlanPhase(id=2, title="Validate", terminal_status="done"),
         ],
         assessment_complete=True,
     )
-    state = FakeState(completed_plan)
+    state = AdvancingFakeState(completed_plan)
 
     def text_runner(role, prompt, tools, system_prompt):
         if role == "task_prompt_builder":
@@ -16294,11 +17388,16 @@ def test_controller_reopens_completed_plan_only_at_start():
         structured_runner=structured_runner,
         work_runner=work_runner,
         executor_session_factory=retained_work_runner(work_runner),
-        max_iterations=4,
+        max_iterations=12,
     )
+
+    created_once = []
 
     def bind_submitter(_phase, _batch, repair_guard=None):
         def submit(_tasks):
+            if created_once:
+                return '{"complete":true,"created_count":0,"duplicate_count":1}'
+            created_once.append(True)
             state.store_task(Task(task_uid="reopened", title="Reopened", objective="run reopened", phase=1, status="pending"))
             return '{"complete":true,"created_count":1,"duplicate_count":0}'
 
@@ -16308,18 +17407,18 @@ def test_controller_reopens_completed_plan_only_at_start():
 
     controller.run()
 
-    assert state.plan.phases[0].status == "done"
-    assert state.plan.phases[1].status == "pending"
+    assert state.plan.phases[0].terminal_status == "done"
+    assert state.plan.phases[1].terminal_status == "done"
     assert state.plan.assessment_complete is True
-    assert controller.runtime.callback_handler.termination_events[0][0] == "partial_failure"
+    assert controller.runtime.callback_handler.termination_events[0][0] == "complete"
     first_plan_event = next(
         event
         for event in controller.runtime.callback_handler.events
         if event.get("metadata", {}).get("kind") == "plan"
     )
     assert first_plan_event["metadata"]["action"] == "updated"
-    assert "[active] 1. Recon" in first_plan_event["content"]
-    assert "[pending] 2. Validate" in first_plan_event["content"]
+    assert "[unevaluated] 1. Recon" in first_plan_event["content"]
+    assert "[unevaluated] 2. Validate" in first_plan_event["content"]
 
 
 @pytest.mark.skip(reason="covered by structured task-submission failure tests")
@@ -16363,12 +17462,10 @@ def test_controller_marks_empty_phase_partial_when_task_creator_creates_no_tasks
 def test_controller_completes_empty_final_validation_phase_without_task_creator():
     plan = OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=1,
         phases=[PlanPhase(
             id=1,
             title="Impact Validation and Proof Generation",
-            status="active",
             criteria="Validate findings with proof",
             task_creation_mode="finding_validation",
         )],
@@ -16388,19 +17485,17 @@ def test_controller_completes_empty_final_validation_phase_without_task_creator(
 
     controller.run()
 
-    assert state.plan.phases[0].status == "done"
+    assert state.plan.phases[0].terminal_status == "done"
     assert state.plan.assessment_complete is True
 
 
 def test_empty_final_validation_phase_with_unresolved_finding_requires_tasks():
     plan = OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=1,
         phases=[PlanPhase(
             id=1,
             title="Impact Validation and Proof Generation",
-            status="active",
             criteria="Validate findings with proof",
             task_creation_mode="finding_validation",
         )],
@@ -16418,14 +17513,12 @@ def test_empty_final_validation_phase_with_unresolved_finding_requires_tasks():
 def test_empty_final_validation_phase_does_not_hide_incomplete_predecessor_work():
     plan = OperationPlan(
         objective="assess",
-        current_phase=2,
         total_phases=2,
         phases=[
-            PlanPhase(id=1, title="Assess routes", status="partial_failure"),
+            PlanPhase(id=1, title="Assess routes", terminal_status="partial_failure"),
             PlanPhase(
                 id=2,
                 title="Impact Validation and Proof Generation",
-                status="active",
                 criteria="Validate findings with proof",
                 task_creation_mode="finding_validation",
             ),
@@ -16447,14 +17540,12 @@ def test_empty_final_validation_phase_does_not_hide_incomplete_predecessor_work(
 def test_validation_phase_claims_existing_pending_verification_task_without_task_creator():
     plan = OperationPlan(
         objective="assess",
-        current_phase=2,
         total_phases=2,
         phases=[
-            PlanPhase(id=1, title="Assessment", status="partial_failure"),
+            PlanPhase(id=1, title="Assessment", terminal_status="partial_failure"),
             PlanPhase(
                 id=2,
                 title="Impact Validation and Proof Generation",
-                status="active",
                 criteria="Validate findings with proof",
                 task_creation_mode="finding_validation",
             ),
@@ -16505,20 +17596,17 @@ def test_validation_phase_claims_existing_pending_verification_task_without_task
 def test_intervening_finding_dependent_phase_does_not_claim_future_validation_task():
     plan = OperationPlan(
         objective="assess",
-        current_phase=2,
         total_phases=3,
         phases=[
-            PlanPhase(id=1, title="Discovery", status="done"),
+            PlanPhase(id=1, title="Discovery", terminal_status="done"),
             PlanPhase(
                 id=2,
                 title="Finding correlation",
-                status="active",
                 task_creation_mode="finding_dependent",
             ),
             PlanPhase(
                 id=3,
                 title="Finding validation",
-                status="pending",
                 task_creation_mode="finding_validation",
             ),
         ],
@@ -16547,9 +17635,8 @@ def test_intervening_finding_dependent_phase_does_not_claim_future_validation_ta
 def test_finding_validation_phase_requires_explicit_task_creation_mode():
     plan = OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=1,
-        phases=[PlanPhase(id=1, title="Finding Validation", status="active")],
+        phases=[PlanPhase(id=1, title="Finding Validation",)],
     )
 
     assert MultiAgentWorkflowController._is_finding_validation_phase(plan, plan.phases[0]) is False
@@ -16558,12 +17645,10 @@ def test_finding_validation_phase_requires_explicit_task_creation_mode():
 def test_validation_phase_marks_missing_verification_task_partial_without_task_creator():
     plan = OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=1,
         phases=[PlanPhase(
             id=1,
             title="Impact Validation and Proof Generation",
-            status="active",
             criteria="Validate findings with proof",
             task_creation_mode="finding_validation",
         )],
@@ -16587,19 +17672,17 @@ def test_validation_phase_marks_missing_verification_task_partial_without_task_c
 
     controller.run()
 
-    assert state.plan.phases[0].status == "partial_failure"
+    assert state.plan.phases[0].terminal_status == "partial_failure"
     assert state.plan.assessment_complete is True
 
 
 def test_validation_phase_recreates_missing_verification_task_from_persisted_packet():
     plan = OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=1,
         phases=[PlanPhase(
             id=1,
             title="Impact Validation and Proof Generation",
-            status="active",
             criteria="Validate findings with proof",
             task_creation_mode="finding_validation",
         )],
@@ -16630,12 +17713,10 @@ def test_validation_phase_recreates_missing_verification_task_from_persisted_pac
 def test_validation_phase_does_not_recover_contaminated_finding_packet():
     plan = OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=1,
         phases=[PlanPhase(
             id=1,
             title="Impact Validation and Proof Generation",
-            status="active",
             criteria="Validate findings with proof",
             task_creation_mode="finding_validation",
         )],
@@ -16666,12 +17747,10 @@ def test_validation_phase_does_not_recover_contaminated_finding_packet():
 def test_validation_phase_with_terminal_history_marks_missing_verification_task_partial():
     plan = OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=1,
         phases=[PlanPhase(
             id=1,
             title="Impact Validation and Proof Generation",
-            status="active",
             criteria="Validate findings with proof",
             task_creation_mode="finding_validation",
         )],
@@ -16708,18 +17787,17 @@ def test_validation_phase_with_terminal_history_marks_missing_verification_task_
 
     controller.run()
 
-    assert state.plan.phases[0].status == "partial_failure"
+    assert state.plan.phases[0].terminal_status == "partial_failure"
     assert state.plan.assessment_complete is True
 
 
 def test_completed_closure_phase_reports_unresolved_prior_work_and_partial_termination():
     plan = OperationPlan(
         objective="assess",
-        current_phase=2,
         total_phases=2,
         phases=[
-            PlanPhase(id=1, title="Assess routes", status="partial_failure"),
-            PlanPhase(id=2, title="Coverage closure", status="done"),
+            PlanPhase(id=1, title="Assess routes", terminal_status="partial_failure"),
+            PlanPhase(id=2, title="Coverage closure", terminal_status="done"),
         ],
         assessment_complete=False,
     )
@@ -16748,12 +17826,11 @@ def test_completed_closure_phase_reports_unresolved_prior_work_and_partial_termi
 def test_incomplete_message_separates_actionable_and_historical_failure_phases():
     plan = OperationPlan(
         objective="assess",
-        current_phase=3,
         total_phases=3,
         phases=[
-            PlanPhase(id=1, title="Hypotheses", status="partial_failure"),
-            PlanPhase(id=2, title="Testing", status="partial_failure"),
-            PlanPhase(id=3, title="Closure", status="partial_failure"),
+            PlanPhase(id=1, title="Hypotheses", terminal_status="partial_failure"),
+            PlanPhase(id=2, title="Testing", terminal_status="partial_failure"),
+            PlanPhase(id=3, title="Closure", terminal_status="partial_failure"),
         ],
         assessment_complete=False,
     )
@@ -16777,11 +17854,10 @@ def test_incomplete_message_separates_actionable_and_historical_failure_phases()
 def test_phase_terminal_guard_rejects_done_when_prior_phase_has_actionable_tasks():
     plan = OperationPlan(
         objective="assess",
-        current_phase=2,
         total_phases=2,
         phases=[
-            PlanPhase(id=1, title="Assess routes", status="partial_failure"),
-            PlanPhase(id=2, title="Coverage closure", status="active"),
+            PlanPhase(id=1, title="Assess routes", terminal_status="partial_failure"),
+            PlanPhase(id=2, title="Coverage closure",),
         ],
     )
     pending = Task(task_uid="pending", title="Pending", objective="assess route", phase=1, status="pending")
@@ -16806,11 +17882,10 @@ def test_phase_terminal_guard_rejects_done_when_prior_phase_has_actionable_tasks
 def test_phase_terminal_guard_allows_done_when_prior_work_is_terminal():
     plan = OperationPlan(
         objective="assess",
-        current_phase=2,
         total_phases=2,
         phases=[
-            PlanPhase(id=1, title="Assess routes", status="done"),
-            PlanPhase(id=2, title="Coverage closure", status="active"),
+            PlanPhase(id=1, title="Assess routes", terminal_status="done"),
+            PlanPhase(id=2, title="Coverage closure",),
         ],
     )
     completed = Task(task_uid="done", title="Done", objective="assess route", phase=1, status="done")
@@ -16830,9 +17905,8 @@ def test_phase_terminal_guard_allows_done_when_prior_work_is_terminal():
 def test_phase_terminal_guard_rejects_done_when_phase_has_terminal_task_failure():
     plan = OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=1,
-        phases=[PlanPhase(id=1, title="Assess routes", status="active")],
+        phases=[PlanPhase(id=1, title="Assess routes",)],
     )
     failed = Task(
         task_uid="failed",
@@ -16861,9 +17935,8 @@ def test_phase_terminal_guard_rejects_done_when_phase_has_terminal_task_failure(
 def test_phase_terminal_guard_converts_not_applicable_to_done_when_phase_has_completed_work():
     plan = OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=1,
-        phases=[PlanPhase(id=1, title="Assess routes", status="active")],
+        phases=[PlanPhase(id=1, title="Assess routes",)],
     )
     completed = Task(task_uid="done", title="Done", objective="assess route", phase=1, status="done")
     controller = MultiAgentWorkflowController(
@@ -16885,11 +17958,10 @@ def test_phase_terminal_guard_converts_not_applicable_to_done_when_phase_has_com
 def test_phase_terminal_guard_preserves_empty_finding_dependent_phase_status():
     plan = OperationPlan(
         objective="assess",
-        current_phase=2,
         total_phases=2,
         phases=[
-            PlanPhase(id=1, title="Hypotheses", status="partial_failure"),
-            PlanPhase(id=2, title="Finding Validation", status="active", requires_finding_candidates=True),
+            PlanPhase(id=1, title="Hypotheses", terminal_status="partial_failure"),
+            PlanPhase(id=2, title="Finding Validation", requires_finding_candidates=True),
         ],
     )
     pending = Task(task_uid="pending", title="Pending", objective="assess route", phase=1, status="pending")
@@ -17388,11 +18460,10 @@ def test_finding_dependent_task_creator_allows_only_verified_canonical_finding_r
     phase = PlanPhase(
         id=1,
         title="Exploit Chain Analysis",
-        status="active",
         requires_finding_candidates=True,
         task_creation_mode="finding_dependent",
     )
-    plan = OperationPlan(objective="assess", current_phase=1, total_phases=1, phases=[phase])
+    plan = OperationPlan(objective="assess", total_phases=1, phases=[phase])
     state = FakeState(plan, finding_records=[
         {"finding_uid": "verified-id", "resolution": "verified", "verification_task_uid": "verify-1"},
         {"finding_uid": "pending-id", "resolution": "", "verification_task_uid": "verify-2"},
@@ -17481,11 +18552,10 @@ def test_task_creator_passes_required_tool_run_policy():
 def test_task_creator_uses_controller_prompt_with_complete_plan_and_contract():
     plan = OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=2,
         phases=[
-            PlanPhase(id=1, title="Recon", status="active", criteria="Map exposure"),
-            PlanPhase(id=2, title="Validate", status="pending", criteria="Confirm findings"),
+            PlanPhase(id=1, title="Recon", criteria="Map exposure"),
+            PlanPhase(id=2, title="Validate", criteria="Confirm findings"),
         ],
     )
     state = FakeState(
@@ -17539,11 +18609,10 @@ def test_task_creation_batches_use_resolved_context_and_preserve_atomic_groups(m
     monkeypatch.setattr(workflow_mod, "_publish_inventory_snapshot", lambda ref, manifest: ref)
     plan = OperationPlan(
         objective="assess",
-        current_phase=2,
         total_phases=2,
         phases=[
-            PlanPhase(id=1, title="Inventory", status="done"),
-            PlanPhase(id=2, title="Assess", status="active"),
+            PlanPhase(id=1, title="Inventory", terminal_status="done"),
+            PlanPhase(id=2, title="Assess",),
         ],
     )
     producer = Task(
@@ -17592,12 +18661,11 @@ def test_task_creation_batches_use_resolved_context_and_preserve_atomic_groups(m
 def test_public_static_asset_groups_are_excluded_with_durable_metadata(monkeypatch, tmp_path):
     plan = OperationPlan(
         objective="assess",
-        current_phase=3,
         total_phases=3,
         phases=[
-            PlanPhase(id=1, title="Mapping", status="done"),
-            PlanPhase(id=2, title="Credentials", status="done"),
-            PlanPhase(id=3, title="Authentication Coverage", status="active"),
+            PlanPhase(id=1, title="Mapping", terminal_status="done"),
+            PlanPhase(id=2, title="Credentials", terminal_status="done"),
+            PlanPhase(id=3, title="Authentication Coverage",),
         ],
         targets=[OperationTarget("target-1", "https://target.test", "network")],
     )
@@ -17676,12 +18744,11 @@ def test_static_asset_filter_keeps_uncertain_or_non_read_only_routes(
 ):
     plan = OperationPlan(
         objective="assess",
-        current_phase=3,
         total_phases=3,
         phases=[
-            PlanPhase(id=1, title="Mapping", status="done"),
-            PlanPhase(id=2, title="Credentials", status="done"),
-            PlanPhase(id=3, title="Authentication Coverage", status="active"),
+            PlanPhase(id=1, title="Mapping", terminal_status="done"),
+            PlanPhase(id=2, title="Credentials", terminal_status="done"),
+            PlanPhase(id=3, title="Authentication Coverage",),
         ],
         targets=[OperationTarget("target-1", "https://target.test", "network")],
     )
@@ -17715,12 +18782,11 @@ def test_snapshot_dependent_batches_use_an_earlier_inventory_manifest(monkeypatc
     monkeypatch.setattr(workflow_mod, "_publish_inventory_snapshot", lambda ref, manifest: ref)
     plan = OperationPlan(
         objective="assess",
-        current_phase=3,
         total_phases=3,
         phases=[
-            PlanPhase(id=1, title="Inventory", status="done"),
-            PlanPhase(id=2, title="Authentication coverage", status="done"),
-            PlanPhase(id=3, title="Hypotheses", status="active", task_creation_mode="snapshot_dependent"),
+            PlanPhase(id=1, title="Inventory", terminal_status="done"),
+            PlanPhase(id=2, title="Authentication coverage", terminal_status="done"),
+            PlanPhase(id=3, title="Hypotheses", task_creation_mode="snapshot_dependent"),
         ],
     )
     inventory = Task(
@@ -17768,11 +18834,10 @@ def test_snapshot_dependent_batches_use_an_earlier_inventory_manifest(monkeypatc
 def test_snapshot_dependent_batches_require_a_completed_inventory_manifest():
     plan = OperationPlan(
         objective="assess",
-        current_phase=2,
         total_phases=2,
         phases=[
-            PlanPhase(id=1, title="Authentication coverage", status="done"),
-            PlanPhase(id=2, title="Hypotheses", status="active", task_creation_mode="snapshot_dependent"),
+            PlanPhase(id=1, title="Authentication coverage", terminal_status="done"),
+            PlanPhase(id=2, title="Hypotheses", task_creation_mode="snapshot_dependent"),
         ],
     )
     controller = MultiAgentWorkflowController(
@@ -17790,12 +18855,11 @@ def test_hypothesis_dependent_batches_cover_every_completed_hypothesis(monkeypat
     monkeypatch.setattr(workflow_mod, "_publish_inventory_snapshot", lambda ref, manifest: ref)
     plan = OperationPlan(
         objective="assess",
-        current_phase=3,
         total_phases=3,
         phases=[
-            PlanPhase(id=1, title="Inventory", status="done"),
-            PlanPhase(id=2, title="Hypotheses", status="done", produces_hypotheses=True),
-            PlanPhase(id=3, title="Test", status="active", task_creation_mode="hypothesis_dependent"),
+            PlanPhase(id=1, title="Inventory", terminal_status="done"),
+            PlanPhase(id=2, title="Hypotheses", terminal_status="done", produces_hypotheses=True),
+            PlanPhase(id=3, title="Test", task_creation_mode="hypothesis_dependent"),
         ],
     )
     source_ref = "artifact:artifacts/inventory.json"
@@ -17882,12 +18946,11 @@ def test_hypothesis_dependent_batches_record_gaps_and_use_covered_groups(monkeyp
     monkeypatch.setattr(workflow_mod, "_publish_inventory_snapshot", lambda ref, manifest: ref)
     plan = OperationPlan(
         objective="assess",
-        current_phase=3,
         total_phases=3,
         phases=[
-            PlanPhase(id=1, title="Inventory", status="done"),
-            PlanPhase(id=2, title="Hypotheses", status="partial_failure", produces_hypotheses=True),
-            PlanPhase(id=3, title="Test", status="active", task_creation_mode="hypothesis_dependent"),
+            PlanPhase(id=1, title="Inventory", terminal_status="done"),
+            PlanPhase(id=2, title="Hypotheses", terminal_status="partial_failure", produces_hypotheses=True),
+            PlanPhase(id=3, title="Test", task_creation_mode="hypothesis_dependent"),
         ],
     )
     source = Task(
@@ -17965,12 +19028,11 @@ def test_hypothesis_dependent_phase_with_zero_completed_groups_finishes_incomple
     monkeypatch.setattr(workflow_mod, "_publish_inventory_snapshot", lambda ref, manifest: ref)
     plan = OperationPlan(
         objective="assess",
-        current_phase=3,
         total_phases=3,
         phases=[
-            PlanPhase(id=1, title="Inventory", status="done"),
-            PlanPhase(id=2, title="Hypotheses", status="partial_failure", produces_hypotheses=True),
-            PlanPhase(id=3, title="Test", status="active", task_creation_mode="hypothesis_dependent"),
+            PlanPhase(id=1, title="Inventory", terminal_status="done"),
+            PlanPhase(id=2, title="Hypotheses", terminal_status="partial_failure", produces_hypotheses=True),
+            PlanPhase(id=3, title="Test", task_creation_mode="hypothesis_dependent"),
         ],
     )
     pending = Task(
@@ -18001,7 +19063,7 @@ def test_hypothesis_dependent_phase_with_zero_completed_groups_finishes_incomple
         state.plan = replace(
             current_plan,
             phases=[
-                replace(phase, status=status if phase.id == phase_id else phase.status)
+                replace(phase, terminal_status=status if phase.id == phase_id else phase.terminal_status)
                 for phase in current_plan.phases
             ],
             assessment_complete=True,
@@ -18029,7 +19091,7 @@ def test_hypothesis_dependent_phase_with_zero_completed_groups_finishes_incomple
 
     controller.run()
 
-    assert state.plan.phases[2].status == "partial_failure"
+    assert state.plan.phases[2].terminal_status == "partial_failure"
     assert state.tasks[0].status == "pending"
     assert controller.runtime.callback_handler.termination_events[0][0] == "partial_failure"
     assert "incomplete hypothesis coverage in phase(s) 2" in controller.runtime.callback_handler.termination_events[0][1]
@@ -18049,11 +19111,10 @@ def test_hypothesis_dependent_phase_with_zero_completed_groups_finishes_incomple
 def test_hypothesis_dependent_batches_require_valid_assigned_manifest():
     plan = OperationPlan(
         objective="assess",
-        current_phase=2,
         total_phases=2,
         phases=[
-            PlanPhase(id=1, title="Hypotheses", status="partial_failure", produces_hypotheses=True),
-            PlanPhase(id=2, title="Test", status="active", task_creation_mode="hypothesis_dependent"),
+            PlanPhase(id=1, title="Hypotheses", terminal_status="partial_failure", produces_hypotheses=True),
+            PlanPhase(id=2, title="Test", task_creation_mode="hypothesis_dependent"),
         ],
     )
     controller = MultiAgentWorkflowController(
@@ -18072,10 +19133,10 @@ def test_hypothesis_dependent_batches_require_valid_assigned_manifest():
 
 def test_missing_hypothesis_manifest_finishes_as_incomplete_coverage():
     plan = OperationPlan(
-        objective="assess", current_phase=2, total_phases=2,
+        objective="assess", total_phases=2,
         phases=[
-            PlanPhase(id=1, title="Hypotheses", status="partial_failure", produces_hypotheses=True),
-            PlanPhase(id=2, title="Test", status="active", task_creation_mode="hypothesis_dependent"),
+            PlanPhase(id=1, title="Hypotheses", terminal_status="partial_failure", produces_hypotheses=True),
+            PlanPhase(id=2, title="Test", task_creation_mode="hypothesis_dependent"),
         ],
     )
     state = FakeState(plan)
@@ -18086,7 +19147,7 @@ def test_missing_hypothesis_manifest_finishes_as_incomplete_coverage():
 
     controller.run()
 
-    assert state.plan.phases[1].status == "partial_failure"
+    assert state.plan.phases[1].terminal_status == "partial_failure"
     assert controller.runtime.callback_handler.termination_events[0][0] == "partial_failure"
 
 
@@ -18094,11 +19155,11 @@ def test_hypothesis_inventory_binding_survives_empty_producer_phase(monkeypatch)
     monkeypatch.setattr(workflow_mod, "_publish_inventory_snapshot", lambda ref, manifest: ref)
     reference = "artifact:artifacts/inventory.json"
     plan = OperationPlan(
-        objective="assess", current_phase=2, total_phases=3,
+        objective="assess", total_phases=3,
         phases=[
-            PlanPhase(id=1, title="Inventory", status="done"),
-            PlanPhase(id=2, title="Hypotheses", status="active", produces_hypotheses=True),
-            PlanPhase(id=3, title="Test", status="pending", task_creation_mode="hypothesis_dependent"),
+            PlanPhase(id=1, title="Inventory", terminal_status="done"),
+            PlanPhase(id=2, title="Hypotheses", produces_hypotheses=True),
+            PlanPhase(id=3, title="Test", task_creation_mode="hypothesis_dependent"),
         ],
     )
     inventory = Task(
@@ -18132,11 +19193,11 @@ def test_hypothesis_inventory_binding_preserves_separate_manifest_item_ids(monke
     monkeypatch.setattr(workflow_mod, "_publish_inventory_snapshot", lambda ref, manifest: ref)
     references = ("artifact:artifacts/one.json", "artifact:artifacts/two.json")
     plan = OperationPlan(
-        objective="assess", current_phase=3, total_phases=3,
+        objective="assess", total_phases=3,
         phases=[
-            PlanPhase(id=1, title="Inventory", status="done"),
-            PlanPhase(id=2, title="Hypotheses", status="done", produces_hypotheses=True),
-            PlanPhase(id=3, title="Test", status="active", task_creation_mode="hypothesis_dependent"),
+            PlanPhase(id=1, title="Inventory", terminal_status="done"),
+            PlanPhase(id=2, title="Hypotheses", terminal_status="done", produces_hypotheses=True),
+            PlanPhase(id=3, title="Test", task_creation_mode="hypothesis_dependent"),
         ],
     )
     tasks = [
@@ -18198,11 +19259,10 @@ def test_hypothesis_inventory_binding_preserves_separate_manifest_item_ids(monke
 def test_hypothesis_phase_partial_status_without_unfinished_tasks_is_not_reported_as_coverage_gap():
     plan = OperationPlan(
         objective="assess",
-        current_phase=2,
         total_phases=2,
         phases=[
-            PlanPhase(id=1, title="Hypotheses", status="partial_failure", produces_hypotheses=True),
-            PlanPhase(id=2, title="Testing", status="partial_failure", task_creation_mode="hypothesis_dependent"),
+            PlanPhase(id=1, title="Hypotheses", terminal_status="partial_failure", produces_hypotheses=True),
+            PlanPhase(id=2, title="Testing", terminal_status="partial_failure", task_creation_mode="hypothesis_dependent"),
         ],
     )
     completed = Task(task_uid="hypothesis-1", title="Done", objective="assess", phase=1, status="done")
@@ -18231,9 +19291,9 @@ def test_plan_creation_normalizes_following_standard_phase_to_hypothesis_depende
     plan = store.create_plan_from_dict({
         "objective": "assess",
         "phases": [
-            {"id": 1, "title": "Map", "status": "pending", "produces_hypotheses": False},
-            {"id": 2, "title": "Hypothesize", "status": "pending", "produces_hypotheses": True},
-            {"id": 3, "title": "Test", "status": "pending", "produces_hypotheses": False},
+            {"id": 1, "title": "Map", "produces_hypotheses": False},
+            {"id": 2, "title": "Hypothesize", "produces_hypotheses": True},
+            {"id": 3, "title": "Test", "produces_hypotheses": False},
         ],
     })
 
@@ -18291,10 +19351,9 @@ def test_new_web_plan_includes_pending_credential_provisioning_before_coverage()
 
     planned = controller._materialize_controller_owned_phases({
         "objective": "assess",
-        "current_phase": 1,
         "phases": [
-            {"id": 1, "title": "Mapping", "status": "pending", "produces_hypotheses": False},
-            {"id": 2, "title": "Coverage", "status": "pending", "produces_hypotheses": False},
+            {"id": 1, "title": "Mapping", "produces_hypotheses": False},
+            {"id": 2, "title": "Coverage", "produces_hypotheses": False},
         ],
     })
 
@@ -18318,9 +19377,9 @@ def test_web_snapshot_metadata_moves_with_coverage_after_credential_phase_insert
     normalized = controller._normalize_module_phase_metadata({
         "objective": "assess",
         "phases": [
-            {"id": 1, "title": "Mapping", "status": "pending", "produces_hypotheses": False},
-            {"id": 2, "title": "Coverage", "status": "pending", "produces_hypotheses": False},
-            {"id": 3, "title": "Hypotheses", "status": "pending", "produces_hypotheses": True},
+            {"id": 1, "title": "Mapping", "produces_hypotheses": False},
+            {"id": 2, "title": "Coverage", "produces_hypotheses": False},
+            {"id": 3, "title": "Hypotheses", "produces_hypotheses": True},
         ],
     })
     planned = controller._materialize_controller_owned_phases(normalized)
@@ -18365,15 +19424,14 @@ def test_controller_owned_phase_replaces_explicitly_marked_model_duplicate():
     planned = controller._materialize_controller_owned_phases({
         "objective": "assess",
         "phases": [
-            {"id": 1, "title": "Mapping", "status": "pending", "produces_hypotheses": False},
+            {"id": 1, "title": "Mapping", "produces_hypotheses": False},
             {
                 "id": 2,
                 "title": "Model duplicate",
-                "status": "pending",
                 "produces_hypotheses": False,
                 "controller_owned_phase_kind": "credential_provisioning",
             },
-            {"id": 3, "title": "Coverage", "status": "pending", "produces_hypotheses": False},
+            {"id": 3, "title": "Coverage", "produces_hypotheses": False},
         ],
     })
 
@@ -18396,7 +19454,6 @@ def test_controller_owned_phase_follows_latest_structured_prerequisite_provider(
             {
                 "id": index,
                 "title": f"Phase {index}",
-                "status": "pending",
                 "produces_hypotheses": False,
                 "provided_workstreams": ["inventory_synthesis"] if index == 1 else (
                     ["auth_workflow"] if index == 2 else []
@@ -18454,9 +19511,8 @@ def test_controller_inventory_filter_retains_unusual_in_scope_routes_and_removes
     )
     plan = OperationPlan(
         objective="assess http://target.test:4280",
-        current_phase=1,
         total_phases=1,
-        phases=[PlanPhase(id=1, title="Inventory", status="active")],
+        phases=[PlanPhase(id=1, title="Inventory",)],
         targets=[OperationTarget(target_id="target-1", type="network", value="http://target.test:4280")],
     )
     controller = MultiAgentWorkflowController(
@@ -18788,10 +19844,9 @@ def test_task_creator_skips_controller_owned_finding_validation_phase():
     phase = PlanPhase(
         id=1,
         title="Finding validation",
-        status="active",
         task_creation_mode="finding_validation",
     )
-    plan = OperationPlan(objective="Validate candidates", phases=[phase], current_phase=1, total_phases=1)
+    plan = OperationPlan(objective="Validate candidates", phases=[phase], total_phases=1)
     controller = MultiAgentWorkflowController(
         runtime=_runtime(),
         budget=BudgetConfig(max_duration_minutes=60),
@@ -19234,11 +20289,10 @@ def test_acceptance_failure_signature_tracks_inventory_artifact_state():
 def test_task_creator_reassigns_new_future_phase_tasks_to_active_phase():
     plan = OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=2,
         phases=[
-            PlanPhase(id=1, title="Recon", status="active"),
-            PlanPhase(id=2, title="Validate", status="pending"),
+            PlanPhase(id=1, title="Recon",),
+            PlanPhase(id=2, title="Validate",),
         ],
     )
     existing_future = Task(
@@ -19425,8 +20479,8 @@ def test_workflow_prompts_serialize_single_tasks_and_phases_as_json():
                     key: value for key, value in task.to_dict().items()
                     if key not in {"recovery_context", "auth_context"}
                 } | {"authentication_requirement": {}, "credential_ids": []}, sort_keys=True)),
-                ("## Context only: active phase", json.dumps({
-                    "id": phase.id, "title": phase.title, "status": phase.status,
+                ("## Context only: assigned phase", json.dumps({
+                    "id": phase.id, "title": phase.title, "terminal_status": phase.terminal_status or "unevaluated",
                 })),
             ],
         ),
@@ -19444,7 +20498,7 @@ def test_workflow_prompts_serialize_single_tasks_and_phases_as_json():
     creator_prompt = prompts_and_objects[4][0]
     phase_evaluator_prompt = prompts_and_objects[6][0]
     assert "## Plan\n{" in builder_prompt
-    assert '"current_phase": 1' in builder_prompt
+    assert '"phase_id": 1' in builder_prompt
     assert "## Existing Tasks Across All Phases\ntask_phase_status_counts[1]" in creator_prompt
     assert "task_creation_relevant_tasks[1]" in creator_prompt
     assert '## Canonical task acceptance ledger\n{"acceptance_status_counts"' in phase_evaluator_prompt
@@ -20204,9 +21258,8 @@ def test_task_prompt_critic_delegates_acceptance_summary_requirements_to_control
 def test_task_target_scope_text_preserves_explicit_url_service_boundaries():
     plan = OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=1,
-        phases=[PlanPhase(id=1, title="Recon", status="active")],
+        phases=[PlanPhase(id=1, title="Recon",)],
         constraints=["Stay within scope"],
         targets=[
             OperationTarget(target_id="target-1", type="network", value="custom-scheme://service.example:4280"),
@@ -20238,9 +21291,8 @@ def test_task_target_scope_text_preserves_explicit_url_service_boundaries():
 def test_task_shell_scope_guard_rejects_logical_target_id_and_exposes_concrete_endpoint():
     plan = OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=1,
-        phases=[PlanPhase(id=1, title="Recon", status="active")],
+        phases=[PlanPhase(id=1, title="Recon",)],
         targets=[OperationTarget(target_id="target-1", type="network", value="http://192.0.2.10:3001")],
     )
     task = Task(
@@ -20274,9 +21326,8 @@ def test_task_shell_scope_guard_rejects_logical_target_id_and_exposes_concrete_e
 def test_task_shell_scope_guard_allows_assigned_endpoint_and_recovery_prompts_keep_it():
     plan = OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=1,
-        phases=[PlanPhase(id=1, title="Recon", status="active")],
+        phases=[PlanPhase(id=1, title="Recon",)],
         targets=[OperationTarget(target_id="target-1", type="network", value="http://192.0.2.10:3001")],
     )
     task = Task(
@@ -20324,9 +21375,8 @@ def test_task_shell_scope_guard_allows_assigned_endpoint_and_recovery_prompts_ke
 def test_task_shell_scope_guard_ignores_urls_in_echoed_response_payload():
     plan = OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=1,
-        phases=[PlanPhase(id=1, title="Recon", status="active")],
+        phases=[PlanPhase(id=1, title="Recon",)],
         targets=[OperationTarget(target_id="target-1", type="network", value="http://192.0.2.10:3001")],
     )
     task = Task(
@@ -20355,9 +21405,8 @@ def test_task_shell_scope_guard_ignores_urls_in_echoed_response_payload():
 def test_task_shell_scope_guard_allows_external_outbound_url_after_echoed_payload():
     plan = OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=1,
-        phases=[PlanPhase(id=1, title="Recon", status="active")],
+        phases=[PlanPhase(id=1, title="Recon",)],
         targets=[OperationTarget(target_id="target-1", type="network", value="http://192.0.2.10:3001")],
     )
     task = Task(
@@ -20386,9 +21435,8 @@ def test_task_shell_scope_guard_allows_external_outbound_url_after_echoed_payloa
 def test_task_prompt_scope_mismatch_is_revised_before_the_executor_can_run():
     plan = OperationPlan(
         objective="assess custom-scheme://service.example:4280",
-        current_phase=1,
         total_phases=1,
-        phases=[PlanPhase(id=1, title="Recon", status="active")],
+        phases=[PlanPhase(id=1, title="Recon",)],
         targets=[OperationTarget(target_id="target-1", type="network", value="custom-scheme://service.example:4280")],
     )
     task = Task(
@@ -20431,9 +21479,8 @@ def test_task_prompt_scope_mismatch_is_revised_before_the_executor_can_run():
 def test_unknown_structured_task_target_fails_without_prompt_generation():
     plan = OperationPlan(
         objective="assess custom-scheme://service.example:4280",
-        current_phase=1,
         total_phases=1,
-        phases=[PlanPhase(id=1, title="Recon", status="active")],
+        phases=[PlanPhase(id=1, title="Recon",)],
         targets=[OperationTarget(target_id="target-1", type="network", value="custom-scheme://service.example:4280")],
     )
     task = Task(
@@ -20466,9 +21513,8 @@ def test_unknown_structured_task_target_fails_without_prompt_generation():
 def test_task_executor_blocks_unknown_assignment_that_bypasses_prompt_building(monkeypatch):
     plan = OperationPlan(
         objective="assess custom-scheme://service.example:4280",
-        current_phase=1,
         total_phases=1,
-        phases=[PlanPhase(id=1, title="Recon", status="active")],
+        phases=[PlanPhase(id=1, title="Recon",)],
         targets=[OperationTarget(target_id="target-1", type="network", value="custom-scheme://service.example:4280")],
     )
     task = Task(
@@ -20510,9 +21556,8 @@ def test_task_executor_blocks_unknown_assignment_that_bypasses_prompt_building(m
 def test_task_scope_validation_adds_safe_event_to_active_task_trace(monkeypatch):
     plan = OperationPlan(
         objective="assess custom-scheme://service.example:4280",
-        current_phase=1,
         total_phases=1,
-        phases=[PlanPhase(id=1, title="Recon", status="active")],
+        phases=[PlanPhase(id=1, title="Recon",)],
         targets=[OperationTarget(target_id="target-1", type="network", value="custom-scheme://service.example:4280")],
     )
     task = Task(
@@ -20849,9 +21894,8 @@ def test_acceptance_current_task_finding_classifier_uses_raw_and_normalized_erro
 def test_task_prompts_reject_host_wide_scans_for_explicit_url_service_targets():
     plan = OperationPlan(
         objective="assess custom-scheme://service.example:4280",
-        current_phase=1,
         total_phases=1,
-        phases=[PlanPhase(id=1, title="Recon", status="active")],
+        phases=[PlanPhase(id=1, title="Recon",)],
         constraints=["Stay within the explicit service target"],
         targets=[OperationTarget(target_id="target-1", type="network", value="custom-scheme://service.example:4280")],
     )
@@ -22348,11 +23392,10 @@ def test_state_store_mutates_plan_and_tasks_with_fake_client(monkeypatch):
     stored = {}
     plan = OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=2,
         phases=[
-            PlanPhase(id=1, title="Recon", status="done"),
-            PlanPhase(id=2, title="Validate", status="pending"),
+            PlanPhase(id=1, title="Recon", terminal_status="done"),
+            PlanPhase(id=2, title="Validate",),
         ],
         constraints=["Use read-only validation"],
         assessment_complete=True,
@@ -22385,15 +23428,9 @@ def test_state_store_mutates_plan_and_tasks_with_fake_client(monkeypatch):
     reopened = store.reopen_plan(plan)
     assert reopened.assessment_complete is False
     assert reopened.constraints == ["Use read-only validation"]
-    assert reopened.current_phase == 2
-    assert [phase.status for phase in reopened.phases] == ["done", "active"]
+    assert [phase.terminal_status for phase in reopened.phases] == ["done", None]
 
-    activated_phase = store.activate_phase(reopened, 2)
-    assert activated_phase.current_phase == 2
-    assert activated_phase.constraints == ["Use read-only validation"]
-    assert [phase.status for phase in activated_phase.phases] == ["done", "active"]
-
-    phase_one_done = store.mark_phase(activated_phase, 1, "done")
+    phase_one_done = store.mark_phase(reopened, 1, "done")
     finished_phase = store.mark_phase(phase_one_done, 2, "blocked")
     assert finished_phase.assessment_complete is False
     assert finished_phase.constraints == ["Use read-only validation"]
@@ -22402,12 +23439,11 @@ def test_state_store_mutates_plan_and_tasks_with_fake_client(monkeypatch):
         {
             "objective": "generated",
             "constraints": "  Keep generated work in scope  ",
-            "current_phase": 1,
-            "phases": [{"id": 1, "title": "Generated", "status": "pending", "criteria": "Evidence exists", "produces_hypotheses": False}],
+            "phases": [{"id": 1, "title": "Generated", "terminal_status": None, "criteria": "Evidence exists", "produces_hypotheses": False}],
         }
     )
     assert generated_plan.constraints == ["Keep generated work in scope"]
-    assert generated_plan.phases[0].status == "active"
+    assert generated_plan.phases[0].terminal_status is None
 
     assert store.list_tasks(phase=2, status=["pending"]) == [task]
     active_task = store.activate_task(task)
@@ -22419,11 +23455,11 @@ def test_state_store_mutates_plan_and_tasks_with_fake_client(monkeypatch):
     assert done_task.status == "partial_failure"
     assert done_task.status_reason == "soft cap"
     finished_phase = store.mark_phase(finished_phase, 2, "done")
-    assert finished_phase.phases[1].status == "partial_failure"
+    assert finished_phase.phases[1].terminal_status == "partial_failure"
     assert finished_phase.assessment_complete is False
 
-    with pytest.raises(ValueError, match="phase status"):
-        store.mark_phase(activated_phase, 2, "active")
+    with pytest.raises(ValueError, match="terminal_status"):
+        store.mark_phase(reopened, 2, "active")
     with pytest.raises(ValueError, match="task status"):
         store.mark_task(task, "pending")
 
@@ -22432,12 +23468,11 @@ def test_state_store_reopens_all_actionable_phases_in_plan_order(monkeypatch):
     stored = {
         "plan": OperationPlan(
             objective="assess",
-            current_phase=3,
             total_phases=3,
             phases=[
-                PlanPhase(id=1, title="Recon", status="done"),
-                PlanPhase(id=2, title="Validate", status="partial_failure"),
-                PlanPhase(id=3, title="Exploit", status="blocked"),
+                PlanPhase(id=1, title="Recon", terminal_status="done"),
+                PlanPhase(id=2, title="Validate", terminal_status="partial_failure"),
+                PlanPhase(id=3, title="Exploit", terminal_status="blocked"),
             ],
             assessment_complete=True,
         ),
@@ -22468,27 +23503,24 @@ def test_state_store_reopens_all_actionable_phases_in_plan_order(monkeypatch):
 
     reopened = store.reopen_plan(stored["plan"])
 
-    assert reopened.current_phase == 2
     assert reopened.assessment_complete is False
-    assert [phase.status for phase in reopened.phases] == ["done", "active", "pending"]
+    assert [phase.terminal_status for phase in reopened.phases] == ["done", None, None]
 
     advanced = store.mark_phase(reopened, 2, "done")
 
-    assert advanced.current_phase == 3
     assert advanced.assessment_complete is False
-    assert [phase.status for phase in advanced.phases] == ["done", "partial_failure", "active"]
+    assert [phase.terminal_status for phase in advanced.phases] == ["done", "partial_failure", None]
 
 
-def test_state_store_ensures_active_phase_for_actionable_terminal_plan(monkeypatch):
+def test_state_store_reopens_actionable_terminal_plan(monkeypatch):
     stored = {
         "plan": OperationPlan(
             objective="assess",
-            current_phase=3,
             total_phases=3,
             phases=[
-                PlanPhase(id=1, title="Recon", status="done"),
-                PlanPhase(id=2, title="Validate", status="partial_failure"),
-                PlanPhase(id=3, title="Closure", status="partial_failure"),
+                PlanPhase(id=1, title="Recon", terminal_status="done"),
+                PlanPhase(id=2, title="Validate", terminal_status="partial_failure"),
+                PlanPhase(id=3, title="Closure", terminal_status="partial_failure"),
             ],
             assessment_complete=False,
         ),
@@ -22521,21 +23553,19 @@ def test_state_store_ensures_active_phase_for_actionable_terminal_plan(monkeypat
     monkeypatch.setattr(workflow_mod, "get_memory_client", lambda silent=True: Client())
     store = WorkflowStateStore("OP_TEST")
 
-    resumed = store.ensure_active_phase(stored["plan"])
+    resumed = store.reopen_plan(stored["plan"])
 
-    assert resumed.current_phase == 2
     assert resumed.assessment_complete is False
-    assert [phase.status for phase in resumed.phases] == ["done", "active", "partial_failure"]
+    assert [phase.terminal_status for phase in resumed.phases] == ["done", None, "partial_failure"]
 
 
 def test_state_store_does_not_reopen_completed_plan_without_actionable_work(monkeypatch):
     plan = OperationPlan(
         objective="assess",
-        current_phase=2,
         total_phases=2,
         phases=[
-            PlanPhase(id=1, title="Recon", status="done"),
-            PlanPhase(id=2, title="Validate", status="partial_failure"),
+            PlanPhase(id=1, title="Recon", terminal_status="done"),
+            PlanPhase(id=2, title="Validate", terminal_status="partial_failure"),
         ],
         assessment_complete=True,
     )
@@ -22556,7 +23586,7 @@ def test_state_store_does_not_reopen_completed_plan_without_actionable_work(monk
 
     assert reopened is plan
     assert reopened.assessment_complete is True
-    assert [phase.status for phase in reopened.phases] == ["done", "partial_failure"]
+    assert [phase.terminal_status for phase in reopened.phases] == ["done", "partial_failure"]
 
 
 def test_memory_summary_returns_compact_memories_and_handles_errors():
@@ -22810,14 +23840,72 @@ def test_task_scoped_observation_tool_rejects_unknown_prompt_scope():
         MultiAgentWorkflowController._task_scoped_observation_tools(task, [], "untrusted")
 
 
-def test_operation_health_provider_predicts_current_phase_from_inventory_fanout(monkeypatch):
+@pytest.mark.parametrize("mode", ["coverage", "impact"])
+def test_operation_health_prediction_targets_pending_phase_in_non_extremal_phase(monkeypatch, mode):
+    # Phase 1 stays open so the old first-open-phase fallback would pick
+    # phase 1 (coverage) or phase 3 (impact) instead of the pending phase 2.
     plan = OperationPlan(
         objective="assess",
-        current_phase=2,
+        total_phases=3,
+        phases=[
+            PlanPhase(id=1, title="Inventory"),
+            PlanPhase(id=2, title="Assessment"),
+            PlanPhase(id=3, title="Reporting"),
+        ],
+    )
+    inventory_task = Task(
+        task_uid="inventory",
+        title="Build inventory",
+        objective="Build a bounded inventory",
+        acceptance=_acceptance("inventory"),
+        phase=1,
+        status="done",
+        evidence=["artifact:artifacts/inventory.json"],
+    )
+    pending_task = _selector_task("p2", 2)
+    state = FakeState(plan, [inventory_task, pending_task])
+    state.acceptance_results[inventory_task.task_uid] = []
+    runtime = _runtime()
+    runtime.prompt_token_limit = 48_000
+    monkeypatch.setattr(workflow_mod, "canonical_artifact_reference", lambda reference: reference)
+    monkeypatch.setattr(
+        workflow_mod,
+        "_load_inventory_manifest",
+        lambda reference: ({"items": [{"id": "one"}, {"id": "two"}]}, "hash"),
+    )
+    monkeypatch.setattr(
+        workflow_mod,
+        "_coverage_route_groups",
+        lambda manifest, prompt_token_limit: [
+            ("target-1", "endpoint", "https://example.test/one", ["one"]),
+            ("target-1", "endpoint", "https://example.test/two", ["two"]),
+        ],
+    )
+    controller = MultiAgentWorkflowController(
+        runtime=runtime,
+        budget=BudgetConfig(max_duration_minutes=60),
+        state_store=state,
+        work_selection=mode,
+        text_runner=lambda role, prompt, tools, system_prompt: "{}",
+    )
+    assert controller._select_target_phase(plan).id == 2
+    assert controller._current_phase_task_prediction(plan) == {
+        "source_phase": 1,
+        "target_phase": 2,
+        "expected_tasks": 2,
+        "confidence": "high",
+        "basis": "inventory_manifest_fanout",
+    }
+    assert pending_task.status == "pending"
+
+
+def test_operation_health_provider_predicts_selector_target_phase_from_inventory_fanout(monkeypatch):
+    plan = OperationPlan(
+        objective="assess",
         total_phases=2,
         phases=[
-            PlanPhase(id=1, title="Inventory", status="done"),
-            PlanPhase(id=2, title="Assessment", status="active"),
+            PlanPhase(id=1, title="Inventory", terminal_status="done"),
+            PlanPhase(id=2, title="Assessment",),
         ],
     )
     inventory_task = Task(
@@ -22880,14 +23968,12 @@ def test_operation_health_provider_predicts_current_phase_from_inventory_fanout(
 def test_operation_health_provider_skips_inventory_fanout_for_dynamic_phase(monkeypatch):
     plan = OperationPlan(
         objective="assess",
-        current_phase=2,
         total_phases=2,
         phases=[
-            PlanPhase(id=1, title="Inventory", status="done"),
+            PlanPhase(id=1, title="Inventory", terminal_status="done"),
             PlanPhase(
                 id=2,
                 title="Credential Provisioning",
-                status="active",
                 dynamic_kind="credential_provisioning",
             ),
         ],
@@ -22934,11 +24020,10 @@ def test_operation_health_provider_skips_inventory_fanout_for_dynamic_phase(monk
 def test_operation_health_provider_freezes_last_assessment_health_during_reporting():
     plan = OperationPlan(
         objective="assess",
-        current_phase=2,
         total_phases=2,
         phases=[
-            PlanPhase(id=1, title="Inventory", status="done"),
-            PlanPhase(id=2, title="Assessment", status="active"),
+            PlanPhase(id=1, title="Inventory", terminal_status="done"),
+            PlanPhase(id=2, title="Assessment",),
         ],
     )
     state = FakeState(
@@ -23197,54 +24282,23 @@ def test_evaluator_synthesis_repair_is_closure_only_and_bounded(repair_resolves,
         assert "terminal hypothesis remains unsupported" in state.tasks[0].status_reason
 
 
-def test_phase_cap_extends_immediate_producer_for_candidate_dependent_phase():
-    plan = OperationPlan(
-        objective="assess",
-        current_phase=2,
-        total_phases=4,
-        phases=[
-            PlanPhase(id=1, title="Inventory", status="done"),
-            PlanPhase(id=2, title="Discovery", status="active"),
-            PlanPhase(id=3, title="Validation", status="pending", requires_finding_candidates=True),
-            PlanPhase(id=4, title="Report", status="pending"),
-        ],
-    )
+def test_phase_evaluator_prompt_allows_continue_without_budget_cap_policy():
     controller = MultiAgentWorkflowController(
         runtime=_runtime(),
         budget=BudgetConfig(max_duration_minutes=60),
-        state_store=FakeState(plan),
+        state_store=FakeState(_plan()),
     )
 
-    context = controller._phase_budget_cap_context(plan, plan.phases[1])
+    prompt = controller._phase_evaluator_prompt(_plan(), _plan().phases[0])
 
-    assert context == {
-        "base_cap": 50.0,
-        "effective_cap": 75.0,
-        "extended": True,
-        "dependent_phase_id": 3,
-        "extension_reason": "future_phase_requires_finding_candidates",
-    }
-
-
-def test_phase_cap_does_not_extend_when_candidate_already_exists():
-    plan = OperationPlan(
-        objective="assess",
-        current_phase=1,
-        total_phases=2,
-        phases=[
-            PlanPhase(id=1, title="Discovery", status="active"),
-            PlanPhase(id=2, title="Validation", status="pending", requires_finding_candidates=True),
-        ],
-    )
-    state = FakeState(plan)
-    state.finding_records.append({"finding_uid": "finding-1", "resolution": None})
-    controller = MultiAgentWorkflowController(
-        runtime=_runtime(),
-        budget=BudgetConfig(max_duration_minutes=60),
-        state_store=state,
-    )
-
-    assert controller._phase_budget_cap(plan, plan.phases[0]) == 50.0
+    assert '"continue|done|partial_failure|blocked"' in prompt
+    assert "mandatory budget cap" not in prompt
+    assert "no hard cap applies" not in prompt
+    assert "`continue`: only when runnable pending work remains" in prompt
+    # Per-phase budget caps are gone; only global budget handling remains.
+    assert not hasattr(controller, "_phase_budget_cap")
+    assert not hasattr(controller, "_phase_budget_cap_context")
+    assert not hasattr(controller, "_close_phase_at_hard_cap")
 
 
 def test_controller_inventory_filter_rejects_dependents_of_out_of_scope_endpoint():
@@ -23383,9 +24437,8 @@ def test_repeat_tool_loop_recurrence_partial_failure_when_no_replacement_created
 def test_execution_prerequisite_recovery_failure_when_execution_ids_unresolved(monkeypatch):
     plan = OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=1,
-        phases=[PlanPhase(id=1, title="Recon", status="active")],
+        phases=[PlanPhase(id=1, title="Recon",)],
         targets=[OperationTarget("target-1", "http://target.test", "network")],
     )
     criterion = AcceptanceCriterion(
@@ -23508,9 +24561,8 @@ def test_replanned_replacement_does_not_block_fresh_reasoning_loop_replacement()
 def test_output_prerequisite_recovery_failure_when_output_ids_unresolved(monkeypatch):
     plan = OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=1,
-        phases=[PlanPhase(id=1, title="Recon", status="active")],
+        phases=[PlanPhase(id=1, title="Recon",)],
         targets=[OperationTarget("target-1", "http://target.test", "network")],
     )
     criterion = AcceptanceCriterion(
@@ -24003,11 +25055,10 @@ def test_default_structured_runner_rejects_missing_output_and_exhausted_artifact
 def test_workflow_state_store_uses_atomic_patch_when_available_and_replaces_as_fallback(monkeypatch):
     plan = OperationPlan(
         objective="Assess",
-        current_phase=1,
         total_phases=2,
         phases=[
-            PlanPhase(id=1, title="Discovery", status="active"),
-            PlanPhase(id=2, title="Review", status="pending"),
+            PlanPhase(id=1, title="Discovery",),
+            PlanPhase(id=2, title="Review",),
         ],
     )
 
@@ -24030,14 +25081,13 @@ def test_workflow_state_store_uses_atomic_patch_when_available_and_replaces_as_f
     monkeypatch.setattr(WorkflowStateStore, "client", property(lambda _store: client))
     store = WorkflowStateStore("OP_TEST")
 
-    assert store.patch_plan(phase_status_updates={1: "done"}) is plan
-    assert client.patches[0]["phase_status_updates"] == {1: "done"}
+    assert store.patch_plan(terminal_status_updates={1: "done"}) is plan
+    assert client.patches[0]["terminal_status_updates"] == {1: "done"}
 
     client.patch_plan = None
-    updated = store.patch_plan(phase_status_updates={1: "done"}, current_phase=2, assessment_complete=True)
+    updated = store.patch_plan(terminal_status_updates={1: "done"}, assessment_complete=True)
 
-    assert updated.phases[0].status == "done"
-    assert updated.current_phase == 2
+    assert updated.phases[0].terminal_status == "done"
     assert updated.assessment_complete is True
 
 
@@ -24114,23 +25164,15 @@ def test_workflow_state_store_fallback_patch_preserves_task_identity_and_updates
         store.patch_task("unknown")
 
 
-def test_workflow_state_store_activates_pending_or_completes_terminal_plans(monkeypatch):
+def test_workflow_state_store_patches_terminal_status_updates(monkeypatch):
     pending_plan = OperationPlan(
         objective="Assess",
-        current_phase=1,
         total_phases=2,
         phases=[
-            PlanPhase(id=1, title="Done", status="done"),
-            PlanPhase(id=2, title="Pending", status="pending"),
+            PlanPhase(id=1, title="Done", terminal_status="done"),
+            PlanPhase(id=2, title="Pending",),
         ],
-        assessment_complete=True,
-    )
-    terminal_plan = replace(
-        pending_plan,
-        phases=[
-            PlanPhase(id=1, title="Done", status="done"),
-            PlanPhase(id=2, title="Not applicable", status="not_applicable"),
-        ],
+        assessment_complete=False,
     )
     patches = []
     client = SimpleNamespace(
@@ -24141,14 +25183,12 @@ def test_workflow_state_store_activates_pending_or_completes_terminal_plans(monk
     monkeypatch.setattr(WorkflowStateStore, "client", property(lambda _store: client))
     store = WorkflowStateStore("OP_TEST")
 
-    assert store.ensure_active_phase(pending_plan) is pending_plan
-    assert patches[0]["phase_status_updates"] == {2: "active"}
-
-    assert store.ensure_active_phase(terminal_plan) is pending_plan
-    assert patches[-1]["assessment_complete"] is True
+    assert store.patch_plan(terminal_status_updates={2: "done"}, assessment_complete=True) is pending_plan
+    assert patches[0]["terminal_status_updates"] == {2: "done"}
+    assert patches[0]["assessment_complete"] is True
 
 
-def test_workflow_state_store_creates_plan_and_activates_first_phase_when_needed(monkeypatch):
+def test_workflow_state_store_creates_plan_with_unevaluated_phases(monkeypatch):
     stored = []
     client = SimpleNamespace(store_plan=lambda *, plan, **_kwargs: stored.append(plan), get_active_plan=lambda **_kwargs: None)
     monkeypatch.setattr(WorkflowStateStore, "client", property(lambda _store: client))
@@ -24159,10 +25199,10 @@ def test_workflow_state_store_creates_plan_and_activates_first_phase_when_needed
 
     plan = store.create_plan_from_dict({
         "objective": "Assess",
-        "phases": [{"id": 1, "title": "Discovery", "status": "pending", "produces_hypotheses": False}],
+        "phases": [{"id": 1, "title": "Discovery", "produces_hypotheses": False}],
     })
 
-    assert plan.phases[0].status == "active"
+    assert plan.phases[0].terminal_status is None
     assert plan.targets[0].target_id == "target-1"
     assert stored == [plan]
 
@@ -24263,7 +25303,7 @@ def test_workflow_trace_contexts_restore_runtime_attributes_and_record_token_fal
 
 def test_generated_proposal_preflight_rejects_unsatisfied_contracts_and_capabilities():
     controller = MultiAgentWorkflowController.__new__(MultiAgentWorkflowController)
-    phase = PlanPhase(id=1, title="Discovery", status="active")
+    phase = PlanPhase(id=1, title="Discovery",)
     controller.state = SimpleNamespace(get_plan=lambda: _plan())
     controller._available_task_execution_capabilities = lambda: {"request"}
 
@@ -24728,8 +25768,8 @@ def test_prompt_history_bounds_related_tasks_without_losing_contract(target):
 def test_prompt_plan_projection_keeps_only_assigned_targets():
     targets = [OperationTarget("assigned", "https://assigned.test", "network"),
                OperationTarget("other", "/unrelated/source", "filesystem")]
-    plan = OperationPlan("Assess both", current_phase=1, total_phases=1, targets=targets,
-                         phases=[PlanPhase(id=1, title="Assess", status="active")])
+    plan = OperationPlan("Assess both", total_phases=1, targets=targets,
+                         phases=[PlanPhase(id=1, title="Assess",)])
     task = Task("task", "Assess assigned", "Assess assigned", phase=1, status="active",
                 target_scope="subset", target_ids=["assigned"])
     context = MultiAgentWorkflowController._task_prompt_plan_context(plan, plan.phases[0], task)
@@ -25310,7 +26350,31 @@ def test_large_phase_ledger_preserves_all_criteria_and_stored_evidence(monkeypat
     assert "Artifact availability alone does not establish" in prompt
 
 
-@pytest.mark.parametrize("entrypoint", ["normal", "creation_stalled", "hard_cap"])
+def test_phase_acceptance_ledger_and_review_exclude_evaluator_tasks(monkeypatch, tmp_path):
+    plan = _plan()
+    tasks = [
+        Task("work", "Work", "Assigned work", phase=1, status="done",
+             acceptance=_artifact_acceptance("work")),
+        Task("evaluator", "Evaluate phase", "Controller-owned evaluation", phase=1, status="done",
+             kind="phase_evaluator", priority=-1, acceptance=_artifact_acceptance("phase-evaluation")),
+    ]
+    state = FakeState(plan, tasks=tasks)
+    monkeypatch.setattr(workflow_mod, "_operation_output_root", lambda: str(tmp_path))
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(), budget=BudgetConfig(max_duration_minutes=60), state_store=state,
+    )
+
+    ledger = controller._phase_acceptance_ledger(1)
+    counts = json.loads(ledger.splitlines()[0])
+    assert counts["task_count"] == 1
+    assert "evaluator" not in ledger
+    assert "work" in ledger
+
+    review = controller._phase_review_context(1)
+    assert "evaluator" not in review
+
+
+@pytest.mark.parametrize("entrypoint", ["normal", "creation_stalled"])
 @pytest.mark.parametrize("failure", ["input", "provider"])
 @pytest.mark.parametrize("task_status,expected", [
     ("done", "done"), ("pending", "continue"), ("blocked", "blocked"), ("partial_failure", "partial_failure"),
@@ -25336,11 +26400,7 @@ def test_phase_capacity_failure_uses_guarded_durable_fallback(
         creation = workflow_mod.TaskCreationOutcome(created_count=0, attempts=1, failure_reason="No new work")
         decision = controller._evaluate_phase_after_task_creation_failure(plan, plan.phases[0], creation)
     else:
-        decision = controller._evaluate_phase_with_policy(
-            plan, plan.phases[0], hard_cap=100 if entrypoint == "hard_cap" else None,
-        )
-    if entrypoint == "hard_cap" and task_status == "pending":
-        expected = "partial_failure"
+        decision = controller._evaluate_phase_with_policy(plan, plan.phases[0])
     assert decision.status == expected
     assert len(calls) == (1 if failure == "provider" else 0)
     assert task.status == task_status
@@ -25384,7 +26444,7 @@ def test_phase_retry_growth_is_fitted_before_another_provider_call(monkeypatch):
 
 
 def test_phase_capacity_fallback_retains_earlier_phase_terminal_guard():
-    plan = replace(_plan(), total_phases=2, current_phase=2, phases=[PlanPhase(1, "Prior", "done"), PlanPhase(2, "Current", "active")])
+    plan = replace(_plan(), total_phases=2, phases=[PlanPhase(1, "Prior", "done"), PlanPhase(2, "Current",)])
     tasks = [Task("prior", "Prior", "Prior work", phase=1, status="pending"),
              Task("current", "Current", "Current work", phase=2, status="done")]
     controller = MultiAgentWorkflowController(runtime=_runtime(), budget=BudgetConfig(max_duration_minutes=60),
@@ -25650,10 +26710,10 @@ def test_no_hypothesis_subjects_do_not_create_downstream_gaps_or_tests(worker_fl
             task.acceptance.basis, item_ids=["subject", "second"],
         )))
     controller.state.store_task(task)
-    plan = OperationPlan(objective="Assess", current_phase=2, total_phases=2, phases=[
-        PlanPhase(id=1, title="Hypotheses", status="done", produces_hypotheses=True,
+    plan = OperationPlan(objective="Assess", total_phases=2, phases=[
+        PlanPhase(id=1, title="Hypotheses", terminal_status="done", produces_hypotheses=True,
                   source_manifest_refs=("artifact:form.html",)),
-        PlanPhase(id=2, title="Tests", status="active", task_creation_mode="hypothesis_dependent"),
+        PlanPhase(id=2, title="Tests", task_creation_mode="hypothesis_dependent"),
     ])
     controller.state.plan = plan
     monkeypatch.setattr(workflow_mod, "build_role_tools", lambda *_args, **_kwargs: [])
@@ -25700,7 +26760,7 @@ def test_no_hypothesis_subjects_do_not_create_downstream_gaps_or_tests(worker_fl
         )
         controller.run()
         creator.assert_not_called()
-        assert controller.state.get_plan().phases[1].status == "not_applicable"
+        assert controller.state.get_plan().phases[1].terminal_status == "not_applicable"
 
 
 @pytest.mark.parametrize("status", ["done", "partial_failure"])
@@ -26184,7 +27244,7 @@ def test_hypothesis_task_batch_rejects_atomically_before_any_persistence(worker_
     monkeypatch.setattr(controller, "_task_creator_submitter", compile_batch)
     with pytest.raises(ValueError, match="second proposal"):
         controller._create_hypothesis_tasks(
-            PlanPhase(id=2, title="Tests", status="active", task_creation_mode="hypothesis_dependent"), [batch],
+            PlanPhase(id=2, title="Tests", task_creation_mode="hypothesis_dependent"), [batch],
         )
     assert not any(task.task_uid == "must-not-persist" for task in controller.state.list_tasks())
 
@@ -26230,6 +27290,7 @@ def test_task_creation_reports_aggregate_persisted_count_once(monkeypatch, caplo
     controller = MultiAgentWorkflowController(
         runtime=_runtime(), budget=BudgetConfig(max_duration_minutes=60), state_store=state,
         text_runner=lambda *_args: pytest.fail("Task creation summary must not invoke a model"),
+        max_iterations=2 if not created_count else sys.maxsize,
     )
 
     def create(_plan, _phase):
@@ -26246,12 +27307,16 @@ def test_task_creation_reports_aggregate_persisted_count_once(monkeypatch, caplo
         class SummaryObserved(Exception):
             """Stop at the next boundary without executing newly queued work."""
 
-        monkeypatch.setattr(controller, "_get_or_activate_task", Mock(side_effect=SummaryObserved))
+        monkeypatch.setattr(controller, "_activate_next_task", Mock(side_effect=SummaryObserved))
         with pytest.raises(SummaryObserved):
             controller.run()
     else:
-        with pytest.raises(workflow_mod.WorkflowInvariantError, match="Rejected batch"):
+        # Zero creation now queues an evaluator task (iteration 1) and
+        # activates it (iteration 2) instead of raising; stop there so the
+        # summary assertion still proves exactly one report.
+        with pytest.raises(workflow_mod.WorkflowInvariantError, match="Workflow iteration limit reached"):
             controller.run()
+        assert len([task for task in state.tasks if task.kind == "phase_evaluator"]) == 1
     word = "task" if created_count == 1 else "tasks"
     expected = f"Phase 1 task creation: created {created_count} {word}."
     if not created_count:
@@ -27535,8 +28600,8 @@ def test_target_monitor_gates_all_role_runner_inputs_and_outputs(runner_name):
         runtime.target_monitor.failure = TargetUnavailableError("offline")
         return "invalid result"
 
-    plan = OperationPlan(objective="assess", current_phase=1, total_phases=1,
-                         phases=[PlanPhase(id=1, title="Check", status="active")])
+    plan = OperationPlan(objective="assess", total_phases=1,
+                         phases=[PlanPhase(id=1, title="Check",)])
     controller = MultiAgentWorkflowController(
         runtime=runtime, budget=BudgetConfig(max_duration_minutes=60), state_store=FakeState(plan),
         text_runner=run, structured_runner=run, work_runner=run,
@@ -29218,7 +30283,7 @@ def test_plan_snapshot_trace_only_for_changed_plan(monkeypatch):
     controller._emit_plan_output("updated", plan)
     span = exporter.get_finished_spans()[0]
     assert span.name == "plan_update"
-    assert span.attributes["workflow.plan.current_phase"] == plan.current_phase
+    assert span.attributes["workflow.plan.total_phases"] == plan.total_phases
     assert span.attributes["workflow.plan.action"] == "updated"
     assert span.status.status_code.name == "OK"
     provider.shutdown()
@@ -29805,8 +30870,8 @@ def test_web_mapping_phase_prose_survives_all_planning_paths():
     controller = MultiAgentWorkflowController(
         runtime=runtime, budget=BudgetConfig(max_duration_minutes=60), state_store=FakeState(None),
     )
-    proposed = {"objective": "assess", "constraints": [], "current_phase": 1, "phases": [
-        {"id": 1, "title": "Authentication Coverage and Authorization Controls", "status": "pending",
+    proposed = {"objective": "assess", "constraints": [], "phases": [
+        {"id": 1, "title": "Authentication Coverage and Authorization Controls",
          "criteria": "Compare accounts and roles", "produces_hypotheses": False},
     ]}
     for prompt in (controller._plan_creator_prompt(), controller._plan_critic_prompt(proposed),
@@ -30005,9 +31070,8 @@ def test_generated_authenticated_crawl_contract_links_execution_and_publication(
 ):
     plan = OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=1,
-        phases=[PlanPhase(id=1, title="Inventory", status="active")],
+        phases=[PlanPhase(id=1, title="Inventory",)],
         targets=[OperationTarget("target-1", "http://target.test", "network")],
     )
     from modules.operation_plugins.web.authenticated_inventory import supplemental_mapping_tasks
@@ -31025,9 +32089,9 @@ def test_discovered_ui_execution_publication_reaches_hypothesis_inputs(monkeypat
     )
     from modules.tools.browser import browser_identity_generation
 
-    plan = OperationPlan(objective="assess", current_phase=1, total_phases=2, phases=[
-        PlanPhase(id=1, title="Mapping", status="active"),
-        PlanPhase(id=2, title="Hypotheses", status="pending", produces_hypotheses=True),
+    plan = OperationPlan(objective="assess", total_phases=2, phases=[
+        PlanPhase(id=1, title="Mapping",),
+        PlanPhase(id=2, title="Hypotheses", produces_hypotheses=True),
     ], targets=[OperationTarget("target-1", "http://target.test", "network")])
     crawl = supplemental_mapping_tasks(
         SimpleNamespace(phase=1, target_ids=["target-1"], recovery_context={}),
@@ -31463,9 +32527,9 @@ def test_required_authentication_failure_survives_context_clearing(monkeypatch, 
 
 def _replacement_plan():
     return OperationPlan(
-        objective="assess", current_phase=1, total_phases=2,
-        phases=[PlanPhase(id=1, title="Mapping", status="active"),
-                PlanPhase(id=2, title="Validation", status="pending")],
+        objective="assess", total_phases=2,
+        phases=[PlanPhase(id=1, title="Mapping",),
+                PlanPhase(id=2, title="Validation",)],
         targets=[OperationTarget(target_id="target-1", value="https://target.test", type="network")],
     )
 

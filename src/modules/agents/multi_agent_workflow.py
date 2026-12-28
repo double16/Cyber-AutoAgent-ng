@@ -15,7 +15,8 @@ ordinary executors report newly discovered work through evidence and memory tool
 The workflow is:
 
 1. Load or create a high-level plan.
-2. Ensure there is exactly one active phase.
+2. Derive the working phase from the plan's terminal verdicts and task state:
+   there is no current or active phase, and at most one task is globally active.
 3. Prefer an existing active task, otherwise activate pending work when budget
    policy allows.
 4. Ask evaluator agents whether a task or phase is ``done``,
@@ -224,6 +225,8 @@ from modules.tools.login_replay import (
 from modules.tools.memory import (
     ASSESSMENT_OUTCOME_GUIDANCE,
     DISCOVERY_PROCEDURE_LIMIT_KEYS,
+    EVALUATOR_PRIORITY,
+    EVALUATOR_TASK_KIND,
     TERMINAL_PLAN_STATUSES,
     AcceptanceBasis,
     AcceptanceContract,
@@ -315,9 +318,28 @@ AgentExecutorSessionFactory = Callable[
     [str, list[Any], str],
     AbstractContextManager[AgentExecutorSession],
 ]
-CHECKPOINT_BANDS = (20, 40, 60, 80, 90)
 EVALUATOR_PLAN_STATUSES = ("done", "partial_failure", "blocked")
 VALIDATION_TASK_KINDS = frozenset({"finding_validation", "objective_validation"})
+WORK_SELECTION_MODES = frozenset({"auto", "coverage", "impact"})
+# In ``auto`` mode, coverage work is selected while at least this fraction
+# of the budget remains; below it, impact work is selected. The comparison
+# is strict, so exactly 30% remaining still selects coverage.
+AUTO_IMPACT_REMAINING_THRESHOLD = 0.30
+
+
+def normalize_work_selection(value: str, *, source: str = "work selection") -> str:
+    """Normalize a work-selection mode, rejecting anything outside the enum.
+
+    An invalid value is a configuration error: callers must surface it
+    (for example via ``parser.error``) instead of falling back silently.
+    """
+
+    normalized = str(value or "").strip().lower()
+    if normalized not in WORK_SELECTION_MODES:
+        raise ValueError(
+            f"{source} must be one of: {', '.join(sorted(WORK_SELECTION_MODES))}; got {value!r}"
+        )
+    return normalized
 PLAN_VALIDATION_MAX_FEEDBACK_ITEMS = 8
 PLAN_VALIDATION_MAX_FEEDBACK_CHARS = 240
 WORKFLOW_DECISION_STATUS_ALIASES = {
@@ -669,6 +691,18 @@ def _phase_semantically_requires_finding_candidates(phase: PlanPhase) -> bool:
     )
 
 
+def _non_evaluator_tasks(tasks: Iterable[Task]) -> list[Task]:
+    """Return tasks other than controller-owned phase-evaluator bookkeeping."""
+
+    return [task for task in tasks if task.kind != EVALUATOR_TASK_KIND]
+
+
+def _is_controller_owned_phase(phase: PlanPhase) -> bool:
+    """Return whether structured phase metadata assigns controller-owned resolution."""
+
+    return bool(phase.dynamic_kind) or phase.task_creation_mode == "finding_validation"
+
+
 @dataclass(frozen=True)
 class TaskCreationOutcome:
     """Controller-observed result of bounded task-creator attempts."""
@@ -966,9 +1000,21 @@ def default_structured_runner(runtime: AgentRuntimeResources) -> AgentStructured
 class WorkflowStateStore:
     """Direct plan/task mutation helpers used by the Python controller."""
 
-    def __init__(self, operation_id: str, operation_targets: list[OperationTarget] | None = None):
+    def __init__(
+        self, operation_id: str, operation_targets: list[OperationTarget] | None = None, *, ctf_mode: bool | None = None,
+    ):
         self.operation_id = operation_id
         self.operation_targets = operation_targets or []
+        self.ctf_mode = ctf_mode
+
+    def _is_ctf_mode(self) -> bool:
+        if isinstance(getattr(self, "ctf_mode", None), bool):
+            return self.ctf_mode
+        from modules.modes.ctf.config import resolve_ctf_mode
+
+        return resolve_ctf_mode(None)
+        # Fallback only for state clients without a persisted ledger (test fakes).
+        self._creation_ledger_fallback: dict[int, tuple[str | None, bool]] = {}
 
     @property
     def client(self) -> Any:
@@ -984,28 +1030,26 @@ class WorkflowStateStore:
     def patch_plan(
         self,
         *,
-        phase_status_updates: dict[int, str] | None = None,
-        current_phase: int | None = None,
+        terminal_status_updates: dict[int, str | None] | None = None,
         assessment_complete: bool | None = None,
     ) -> OperationPlan:
-        """Update plan progress without replacing unrelated plan fields."""
+        """Update terminal verdicts without replacing unrelated plan fields."""
 
         patch_plan = getattr(self.client, "patch_plan", None)
         if callable(patch_plan):
             return patch_plan(
                 operation_id=self.operation_id,
-                phase_status_updates=phase_status_updates,
-                current_phase=current_phase,
+                terminal_status_updates=terminal_status_updates,
                 assessment_complete=assessment_complete,
             )
         current = self.get_plan()
         if current is None:
             raise ValueError(f"Unknown operation plan: {self.operation_id}")
-        updates = {int(phase_id): str(status) for phase_id, status in (phase_status_updates or {}).items()}
+        updates = {int(phase_id): status for phase_id, status in (terminal_status_updates or {}).items()}
         return self.store_plan(replace(
             current,
-            phases=[replace(phase, status=updates.get(phase.id, phase.status)) for phase in current.phases],
-            current_phase=current_phase if current_phase is not None else current.current_phase,
+            phases=[replace(phase, terminal_status=updates.get(phase.id, phase.terminal_status))
+                    for phase in current.phases],
             assessment_complete=(
                 assessment_complete if assessment_complete is not None else current.assessment_complete
             ),
@@ -1016,15 +1060,14 @@ class WorkflowStateStore:
 
         if not callable(getattr(self.client, "patch_plan", None)):
             return self.store_plan(updated)
-        prior_statuses = {phase.id: phase.status for phase in previous.phases}
+        prior_statuses = {phase.id: phase.terminal_status for phase in previous.phases}
         updates = {
-            phase.id: phase.status
+            phase.id: phase.terminal_status
             for phase in updated.phases
-            if prior_statuses.get(phase.id) != phase.status
+            if prior_statuses.get(phase.id) != phase.terminal_status
         }
         return self.patch_plan(
-            phase_status_updates=updates,
-            current_phase=updated.current_phase,
+            terminal_status_updates=updates,
             assessment_complete=updated.assessment_complete,
         )
 
@@ -1058,6 +1101,30 @@ class WorkflowStateStore:
 
     def list_finding_records(self) -> list[dict[str, Any]]:
         return self.client.list_finding_records()
+
+    def get_phase_creation_attempt(self, phase_id: int) -> tuple[str | None, bool] | None:
+        """Return the persisted creation-ledger entry for one phase, if any."""
+
+        getter = getattr(self.client, "get_phase_creation_attempt", None)
+        if callable(getter):
+            return getter(self.operation_id, int(phase_id))
+        return self._creation_ledger_fallback.get(int(phase_id))
+
+    def record_phase_creation_attempt(self, phase_id: int, fingerprint: str, *, exhausted: bool) -> None:
+        recorder = getattr(self.client, "record_phase_creation_attempt", None)
+        if callable(recorder):
+            recorder(self.operation_id, int(phase_id), fingerprint, exhausted=exhausted)
+        else:
+            self._creation_ledger_fallback[int(phase_id)] = (fingerprint, bool(exhausted))
+
+    def clear_phase_creation_attempts(self, phase_ids: Iterable[int]) -> None:
+        ids = sorted({int(phase_id) for phase_id in phase_ids})
+        clearer = getattr(self.client, "clear_phase_creation_attempts", None)
+        if callable(clearer):
+            clearer(self.operation_id, ids)
+        else:
+            for phase_id in ids:
+                self._creation_ledger_fallback.pop(phase_id, None)
 
     def rebind_finding_verification_task(self, task: Task, replacement: Task) -> bool:
         """Store a successor and transfer its unresolved finding-validation ownership."""
@@ -1164,71 +1231,33 @@ class WorkflowStateStore:
         ))
 
     def reopen_plan(self, plan: OperationPlan) -> OperationPlan:
+        """Reopen verdicts for phases that still hold actionable tasks.
+
+        Display state is derived from tasks, never stored, so reopening only
+        clears terminal verdicts on phases with active/pending tasks and
+        resets assessment_complete; no sequencing status is restored.
+        """
+
         actionable_phase_ids = {
             task.phase
             for task in self.list_tasks(status=["active", "pending"])
         }
-        resume_phase = next(
-            (phase for phase in plan.phases if phase.id in actionable_phase_ids),
-            None,
-        )
-        if resume_phase is None:
-            resume_phase = next(
-                (phase for phase in plan.phases if phase.status not in TERMINAL_PLAN_STATUSES),
-                None,
-            )
-        if resume_phase is None:
+        if not actionable_phase_ids:
             return plan
-
-        reopened_phase_ids = actionable_phase_ids or {resume_phase.id}
-        phases = []
-        for phase in plan.phases:
-            status = phase.status
-            if phase.id == resume_phase.id:
-                status = "active"
-            elif phase.id in reopened_phase_ids or phase.status == "active":
-                status = "pending"
-            phases.append(PlanPhase(
-                id=phase.id,
-                title=phase.title,
-                status=status,
-                criteria=phase.criteria,
-                produces_hypotheses=phase.produces_hypotheses,
-                requires_finding_candidates=phase.requires_finding_candidates,
-                task_creation_mode=phase.task_creation_mode,
-                dynamic_kind=phase.dynamic_kind,
-                provided_workstreams=phase.provided_workstreams,
-                technique_contexts=phase.technique_contexts,
-            ))
-        return self._persist_plan_progress(plan, OperationPlan(
-            objective=plan.objective,
-            current_phase=resume_phase.id,
-            total_phases=len(phases),
+        phases = [
+            replace(phase, terminal_status=None) if phase.id in actionable_phase_ids else phase
+            for phase in plan.phases
+        ]
+        return self._persist_plan_progress(plan, replace(
+            plan,
             phases=phases,
-            constraints=plan.constraints,
-            targets=plan.targets,
             assessment_complete=False,
-            created_at=plan.created_at,
         ))
-
-    def ensure_active_phase(self, plan: OperationPlan) -> OperationPlan:
-        active = [phase for phase in plan.phases if phase.status == "active"]
-        if len(active) == 1 and not plan.assessment_complete:
-            return plan
-        actionable = self.list_tasks(status=["active", "pending"])
-        if actionable:
-            reopened = self.reopen_plan(plan)
-            if reopened is not plan:
-                return reopened
-        for phase in plan.phases:
-            if phase.status not in TERMINAL_PLAN_STATUSES:
-                return self.activate_phase(plan, phase.id)
-        return self.patch_plan(assessment_complete=self._assessment_is_complete(plan))
 
     def _assessment_is_complete(self, plan: OperationPlan) -> bool:
         """Return whether every phase and task reached a successful terminal state."""
 
-        phases_complete = all(phase.status in {"done", "not_applicable"} for phase in plan.phases)
+        phases_complete = all(phase.terminal_status in {"done", "not_applicable"} for phase in plan.phases)
         tasks_complete = all(
             task.status in {"done", "superseded"}
             for task in current_workflow_tasks(self.list_tasks())
@@ -1239,50 +1268,28 @@ class WorkflowStateStore:
         )
         return phases_complete and tasks_complete and objective_complete
 
-    def activate_phase(self, plan: OperationPlan, phase_id: int) -> OperationPlan:
-        phases = []
-        for phase in plan.phases:
-            status = "active" if phase.id == phase_id else phase.status
-            if phase.status == "active" and phase.id != phase_id:
-                status = "pending"
-            phases.append(PlanPhase(
-                id=phase.id,
-                title=phase.title,
-                status=status,
-                criteria=phase.criteria,
-                produces_hypotheses=phase.produces_hypotheses,
-                requires_finding_candidates=phase.requires_finding_candidates,
-                task_creation_mode=phase.task_creation_mode,
-                dynamic_kind=phase.dynamic_kind,
-                provided_workstreams=phase.provided_workstreams,
-                technique_contexts=phase.technique_contexts,
-            ))
-        return self._persist_plan_progress(plan, OperationPlan(
-            objective=plan.objective,
-            current_phase=phase_id,
-            total_phases=len(phases),
-            phases=phases,
-            constraints=plan.constraints,
-            targets=plan.targets,
-            assessment_complete=False,
-            created_at=plan.created_at,
-        ))
-
     def mark_phase(self, plan: OperationPlan, phase_id: int, status: str) -> OperationPlan:
+        """Set a phase's terminal verdict, preserving existing guard overrides.
+
+        Only terminal verdicts may be recorded. A successful verdict is
+        overridden when blocking or failed tasks, or prior incomplete
+        phases, contradict it. No sequencing state is stored or advanced.
+        """
+
         if status not in TERMINAL_PLAN_STATUSES:
-            raise ValueError(f"phase status must be terminal, got {status}")
+            raise ValueError(f"phase terminal_status must be terminal, got {status}")
         if status in {"done", "not_applicable"}:
-            phase_tasks = current_workflow_tasks(self.list_tasks(phase=phase_id))
+            phase_tasks = _non_evaluator_tasks(current_workflow_tasks(self.list_tasks(phase=phase_id)))
             blocking_tasks = [
                 task
-                for task in self.list_tasks(status=["active", "pending"])
+                for task in _non_evaluator_tasks(self.list_tasks(status=["active", "pending"]))
                 if task.phase <= phase_id
             ]
             failed_tasks = [task for task in phase_tasks if task.status in {"partial_failure", "blocked"}]
             prior_incomplete_phases = [
                 phase
                 for phase in plan.phases
-                if phase.id < phase_id and phase.status in {"partial_failure", "blocked"}
+                if phase.id < phase_id and phase.terminal_status in {"partial_failure", "blocked"}
             ]
             phase_has_work = bool(phase_tasks)
             phase = next(phase for phase in plan.phases if phase.id == phase_id)
@@ -1290,9 +1297,6 @@ class WorkflowStateStore:
                 status == "not_applicable" and phase.requires_finding_candidates and not phase_has_work
             )
             if explicit_empty_candidate_phase:
-                # This phase had no semantically applicable work. Earlier failures
-                # still make the operation incomplete, but do not change this
-                # phase's own applicability result.
                 pass
             elif (
                 blocking_tasks
@@ -1325,54 +1329,13 @@ class WorkflowStateStore:
                 )
                 status = effective_status
         phases = [
-            PlanPhase(
-                id=phase.id,
-                title=phase.title,
-                status=status if phase.id == phase_id else phase.status,
-                criteria=phase.criteria,
-                produces_hypotheses=phase.produces_hypotheses,
-                requires_finding_candidates=phase.requires_finding_candidates,
-                task_creation_mode=phase.task_creation_mode,
-                dynamic_kind=phase.dynamic_kind,
-                provided_workstreams=phase.provided_workstreams,
-                technique_contexts=phase.technique_contexts,
-            )
+            replace(phase, terminal_status=status) if phase.id == phase_id else phase
             for phase in plan.phases
         ]
-        next_phase = next((phase for phase in phases if phase.status == "pending"), None)
-        if next_phase:
-            phases = [
-                PlanPhase(
-                    id=phase.id,
-                    title=phase.title,
-                    status="active" if phase.id == next_phase.id else phase.status,
-                    criteria=phase.criteria,
-                    produces_hypotheses=phase.produces_hypotheses,
-                    requires_finding_candidates=phase.requires_finding_candidates,
-                    task_creation_mode=phase.task_creation_mode,
-                    dynamic_kind=phase.dynamic_kind,
-                    provided_workstreams=phase.provided_workstreams,
-                    technique_contexts=phase.technique_contexts,
-                )
-                for phase in phases
-            ]
-        return self._persist_plan_progress(plan, OperationPlan(
-            objective=plan.objective,
-            current_phase=next_phase.id if next_phase else phase_id,
-            total_phases=len(phases),
+        return self._persist_plan_progress(plan, replace(
+            plan,
             phases=phases,
-            constraints=plan.constraints,
-            targets=plan.targets,
-            assessment_complete=self._assessment_is_complete(OperationPlan(
-                objective=plan.objective,
-                current_phase=next_phase.id if next_phase else phase_id,
-                total_phases=len(phases),
-                phases=phases,
-                constraints=plan.constraints,
-                targets=plan.targets,
-                created_at=plan.created_at,
-            )),
-            created_at=plan.created_at,
+            assessment_complete=self._assessment_is_complete(replace(plan, phases=phases)),
         ))
 
     def activate_task(self, task: Task) -> Task:
@@ -1399,19 +1362,14 @@ class WorkflowStateStore:
 
     def create_plan_from_dict(self, plan_data: dict[str, Any]) -> OperationPlan:
         phases = [PlanPhase.from_obj(phase) for phase in plan_data.get("phases", [])]
+        if not self._is_ctf_mode():
+            phases = [
+                replace(phase, task_creation_mode="standard")
+                if phase.task_creation_mode == "objective_dependent" else phase
+                for phase in phases
+            ]
         phases = [
-            PlanPhase(
-                id=phase.id,
-                title=phase.title,
-                status=phase.status,
-                criteria=phase.criteria,
-                produces_hypotheses=phase.produces_hypotheses,
-                requires_finding_candidates=_phase_semantically_requires_finding_candidates(phase),
-                task_creation_mode=phase.task_creation_mode,
-                dynamic_kind=phase.dynamic_kind,
-                provided_workstreams=phase.provided_workstreams,
-                technique_contexts=phase.technique_contexts,
-            )
+            replace(phase, requires_finding_candidates=_phase_semantically_requires_finding_candidates(phase))
             for phase in phases
         ]
         phases = [
@@ -1424,22 +1382,8 @@ class WorkflowStateStore:
         ]
         if not phases:
             raise WorkflowInvariantError("plan creator returned no phases")
-        if not any(phase.status == "active" for phase in phases):
-            phases[0] = PlanPhase(
-                id=phases[0].id,
-                title=phases[0].title,
-                status="active",
-                criteria=phases[0].criteria,
-                produces_hypotheses=phases[0].produces_hypotheses,
-                requires_finding_candidates=phases[0].requires_finding_candidates,
-                task_creation_mode=phases[0].task_creation_mode,
-                dynamic_kind=phases[0].dynamic_kind,
-                provided_workstreams=phases[0].provided_workstreams,
-                technique_contexts=phases[0].technique_contexts,
-            )
         plan = OperationPlan(
             objective=str(plan_data.get("objective") or ""),
-            current_phase=int(plan_data.get("current_phase") or phases[0].id),
             total_phases=len(phases),
             phases=phases,
             constraints=plan_data.get("constraints", []),
@@ -1740,6 +1684,10 @@ class MultiAgentWorkflowController:
         executor_session_factory: AgentExecutorSessionFactory | None = None,
         operation_targets: list[OperationTarget] | None = None,
         max_iterations: int = sys.maxsize,
+        work_selection: str | None = None,
+        ctf_mode: bool | None = None,
+        flag_format: str | None = None,
+        flag_length: int | None = None,
     ):
         """
 
@@ -1758,7 +1706,16 @@ class MultiAgentWorkflowController:
             getattr(runtime.config, "target", ""),
             getattr(runtime.config, "objective", ""),
         )
-        self.state = state_store or WorkflowStateStore(runtime.operation_id, self.operation_targets)
+        if state_store is None:
+            store_ctf_mode = ctf_mode
+            if store_ctf_mode is None:
+                configured_ctf = getattr(getattr(runtime, "config", None), "ctf_mode", None)
+                if isinstance(configured_ctf, bool):
+                    store_ctf_mode = configured_ctf
+            state_store = WorkflowStateStore(
+                runtime.operation_id, self.operation_targets, ctf_mode=store_ctf_mode,
+            )
+        self.state = state_store
         self.text_runner = text_runner or default_text_runner(runtime)
         self.structured_runner = structured_runner or (
             default_structured_runner(runtime) if text_runner is None else None
@@ -1771,6 +1728,28 @@ class MultiAgentWorkflowController:
 
         self.executor_session_factory = executor_session_factory
         self.max_iterations = max_iterations
+        # Explicit --work-selection flag. ``None`` means no flag was given, so
+        # resolution falls through to CYBER_WORK_SELECTION, the CTF default,
+        # and then ``auto``. Validated eagerly: a bad flag is a config error.
+        self.work_selection = (
+            normalize_work_selection(work_selection, source="--work-selection")
+            if work_selection is not None else None
+        )
+        if ctf_mode is not None or flag_format is not None or flag_length is not None:
+            from modules.modes.ctf.config import FlagConfig
+
+            validated = FlagConfig(
+                ctf_mode=bool(ctf_mode) if ctf_mode is not None else False,
+                flag_format=flag_format,
+                flag_length=flag_length,
+            )
+            self.ctf_mode = validated.ctf_mode
+            self.flag_format = validated.flag_format
+            self.flag_length = validated.flag_length
+        else:
+            self.ctf_mode = None
+            self.flag_format = None
+            self.flag_length = None
         self.json_retries = self._json_retry_count()
         self.plan_refinement_iterations = self._plan_refinement_iteration_count()
         self.task_prompt_refinement_iterations = self._task_prompt_refinement_iteration_count()
@@ -1778,7 +1757,6 @@ class MultiAgentWorkflowController:
         self.flow_refinement_cycles = self._flow_refinement_cycle_count()
         self._worker_flow_attempts: dict[str, dict[str, Any]] = {}
         self._can_reopen_completed_plan = True
-        self._crossed_checkpoints: set[int] = set()
         self._emitted_started_task_uids: set[str] = set()
         self._health_prediction_cache: dict[int, dict[str, Any] | None] = {}
         self._last_assessment_health: dict[str, Any] | None = None
@@ -1860,28 +1838,630 @@ class MultiAgentWorkflowController:
             )
         return DEFAULT_INCOMPLETE_HEALTH_CAP
 
-    def _current_phase_task_prediction(self, plan: OperationPlan) -> dict[str, Any] | None:
-        """Predict current-phase fan-out from the preceding phase's frozen inventories."""
+    def _is_ctf_mode(self) -> bool:
+        """Return whether CTF mode is on: explicit controller value, config, then ``CYBER_CTF``."""
 
-        current_phase = int(plan.current_phase)
-        if current_phase in self._health_prediction_cache:
-            return self._health_prediction_cache[current_phase]
+        if isinstance(getattr(self, "ctf_mode", None), bool):
+            return self.ctf_mode
+        configured = getattr(getattr(self.runtime, "config", None), "ctf_mode", None)
+        if isinstance(configured, bool):
+            return configured
+        from modules.modes.ctf.config import resolve_ctf_mode
+
+        config_manager = getattr(self.runtime, "config_manager", None)
+        getenv = getattr(config_manager, "getenv", None) if config_manager is not None else None
+        return resolve_ctf_mode(None, getenv=getenv if callable(getenv) else None)
+
+    # -- Work selection and the global next-task selector -------------------
+
+    def _configured_work_selection(self) -> str:
+        """Resolve the configured mode: flag, then env, then CTF, then auto.
+
+        Read on every call so ``auto`` re-evaluates per iteration and an
+        invalid ``CYBER_WORK_SELECTION`` raises instead of defaulting
+        silently. An explicit flag short-circuits the environment entirely,
+        so a bad environment value is only an error when no flag is given.
+        """
+
+        if self.work_selection is not None:
+            return self.work_selection
+        raw: Any = ""
+        config_manager = getattr(self.runtime, "config_manager", None)
+        getenv = getattr(config_manager, "getenv", None) if config_manager is not None else None
+        if callable(getenv):
+            try:
+                raw = getenv("CYBER_WORK_SELECTION", "")
+            except TypeError:
+                raw = ""
+        if not str(raw or "").strip():
+            raw = os.environ.get("CYBER_WORK_SELECTION", "")
+        if str(raw or "").strip():
+            return normalize_work_selection(
+                str(raw), source="CYBER_WORK_SELECTION",
+            )
+        if self._is_ctf_mode():
+            return "impact"
+        return "auto"
+
+    def _budget_progress_fraction(self) -> float:
+        """Return untruncated budget utilization as a fraction in [0, 1].
+
+        Prefers ``get_budget_progress_fraction`` (the untruncated float
+        from the handler's utilization calculation); only when a handler
+        exposes no fraction source does it fall back to the truncated
+        integer percent. Threshold decisions must use this, never the
+        truncated int, so 70.9% consumed counts as below 30% remaining.
+        """
+
+        handler = getattr(self.runtime, "callback_handler", None)
+        fraction_method = getattr(handler, "get_budget_progress_fraction", None)
+        if callable(fraction_method):
+            try:
+                return max(0.0, float(fraction_method()))
+            except (TypeError, ValueError):
+                pass
+        progress_method = getattr(handler, "get_budget_progress", None)
+        if callable(progress_method):
+            try:
+                return max(0.0, float(progress_method()) / 100.0)
+            except (TypeError, ValueError):
+                pass
+        return 0.0
+
+    def _effective_work_selection(
+        self, progress_fraction: float | None = None,
+    ) -> str:
+        """Resolve the mode actually used for one selection pass.
+
+        Explicit ``coverage``/``impact`` (flag or env) always win. In
+        ``auto`` mode, coverage is selected while at least 30% of the
+        budget remains and impact once remaining budget drops strictly
+        below 30%, using the untruncated progress fraction.
+        """
+
+        configured = self._configured_work_selection()
+        if configured != "auto":
+            return configured
+        fraction = self._budget_progress_fraction() if progress_fraction is None else float(progress_fraction)
+        remaining = 1.0 - fraction
+        return "impact" if remaining < AUTO_IMPACT_REMAINING_THRESHOLD else "coverage"
+
+    def _active_task_global(self) -> Task | None:
+        """Return the single globally active task, oldest first, if any."""
+
+        active_tasks = self.state.list_tasks(status=["active"])
+        if not active_tasks:
+            return None
+        return sorted(active_tasks, key=lambda item: (item.created_at or "", item.task_uid))[0]
+
+    def _pending_task_sort_key(self, task: Task, *, mode: str) -> tuple[Any, ...]:
+        """Sort key for pending tasks under one work-selection direction.
+
+        Order: phase direction (coverage ascending, impact descending),
+        credential-replacement first, validation kind next, higher
+        priority first, synthesis last, then oldest ``created_at``.
+        ``task_uid`` is only a deterministic final tie-breaker. Selection
+        uses structured metadata only; no task-dependency criterion exists.
+        """
+
+        return (
+            task.phase if mode == "coverage" else -task.phase,
+            0 if "credential_replacement" in task.recovery_context else 1,
+            0 if task.kind in VALIDATION_TASK_KINDS else 1,
+            -task.priority,
+            1 if self._task_planning_role(task) == "synthesis" else 0,
+            task.created_at or "",
+            task.task_uid,
+        )
+
+    def _select_pending_task(
+        self, plan: OperationPlan, *, mode: str | None = None,
+    ) -> Task | None:
+        """Return the globally best pending task over non-terminal phases."""
+
+        open_phase_ids = {phase.id for phase in plan.phases if phase.terminal_status is None}
+        if not open_phase_ids:
+            return None
+        candidates = [
+            task for task in self.state.list_tasks(status=["pending"]) if task.phase in open_phase_ids
+        ]
+        if not candidates:
+            return None
+        effective = mode or self._effective_work_selection()
+        candidates.sort(key=lambda task: self._pending_task_sort_key(task, mode=effective))
+        return candidates[0]
+
+    def _select_target_phase(
+        self, plan: OperationPlan, *, mode: str | None = None,
+    ) -> PlanPhase | None:
+        """Return the phase a selection pass should work on, side-effect free.
+
+        Mirrors :meth:`_select_next_task`: the phase holding the single
+        globally active task wins, even if it is terminal; otherwise the
+        phase holding the globally best pending task, then the earliest
+        creator-eligible phase, then a drainable phase in work-selection
+        direction, and only then the first open phase in that direction.
+        Used by health prediction so it anchors to the selector's target
+        without activating tasks or creating evaluator tasks.
+        """
+
+        by_id = {phase.id: phase for phase in plan.phases}
+        active_task = self._active_task_global()
+        if active_task is not None and active_task.phase in by_id:
+            return by_id[active_task.phase]
+        effective = mode or self._effective_work_selection()
+        pending_task = self._select_pending_task(plan, mode=effective)
+        if pending_task is not None and pending_task.phase in by_id:
+            return by_id[pending_task.phase]
+        creator_target = self._select_creator_eligible_phase(plan)
+        if creator_target is not None:
+            return creator_target
+        drainable_target = self._select_drainable_phase(plan, mode=effective)
+        if drainable_target is not None:
+            return drainable_target
+        open_phases = [phase for phase in plan.phases if phase.terminal_status is None]
+        if not open_phases:
+            return None
+        ordered = sorted(
+            open_phases, key=lambda phase: phase.id if effective == "coverage" else -phase.id,
+        )
+        return ordered[0]
+
+    def _select_next_task(self, plan: OperationPlan) -> tuple[PlanPhase | None, Task | None]:
+        """Select the next (phase, task) globally, activating nothing.
+
+        The caller activates a pending result only when no task is active,
+        preserving the single-active-task invariant. Returns:
+
+        - ``(phase, active_task)`` when a task is already active;
+        - ``(phase, pending_task)`` for the globally best pending task;
+        - ``(target_phase, None)`` when no pending/active work remains and
+          task creation is the next step for that target phase, or
+          ``(None, None)`` when no non-terminal phase remains.
+
+        This selector never creates an evaluator task on first sight of a
+        drained phase. With no pending/active work, the earliest
+        input-ready, non-exhausted creator-eligible phase (ascending phase
+        order, regardless of work-selection mode) is the creation target.
+        Next, a drainable phase (input-ready work that has drained and can
+        be evaluated, or a ready controller-owned phase) wins in the
+        direction of the work-selection mode, so a not-input-ready
+        mode-directed phase never starves earlier drainable work. Only when
+        no phase is creator-eligible or drainable does the mode-directed
+        first open phase win, for deferral or controller-owned handling.
+        """
+
+        by_id = {phase.id: phase for phase in plan.phases}
+        active_task = self._active_task_global()
+        if active_task is not None and active_task.phase in by_id:
+            return by_id[active_task.phase], active_task
+        mode = self._effective_work_selection()
+        pending_task = self._select_pending_task(plan, mode=mode)
+        if pending_task is not None:
+            return by_id[pending_task.phase], pending_task
+        creator_target = self._select_creator_eligible_phase(plan)
+        if creator_target is not None:
+            return creator_target, None
+        drainable_target = self._select_drainable_phase(plan, mode=mode)
+        if drainable_target is not None:
+            return drainable_target, None
+        open_phases = [phase for phase in plan.phases if phase.terminal_status is None]
+        if not open_phases:
+            return None, None
+        ordered = sorted(
+            open_phases, key=lambda phase: phase.id if mode == "coverage" else -phase.id,
+        )
+        return ordered[0], None
+
+    def _activate_next_task(self, plan: OperationPlan) -> Task | None:
+        """Return the active task, activating the chosen pending task if none."""
+
+        active_task = self._active_task_global()
+        if active_task is not None:
+            return active_task
+        pending_task = self._select_pending_task(plan)
+        if pending_task is not None:
+            return self._activate_task(pending_task)
+        return None
+
+    def _select_after_creation(self, plan: OperationPlan, phase: PlanPhase) -> Task | None:
+        """Select work after a creator attempt for ``phase``.
+
+        Returns an active/activated pending task when creation (or a
+        reconcile) produced one. Otherwise the creator attempt has
+        drained: invoke ``_create_phase_evaluator_task`` with the real
+        creator-eligibility and input-readiness gates. Creator eligibility
+        (input-ready, non-exhausted, no current non-evaluator tasks) takes
+        precedence, so an evaluator is created only after a creation
+        attempt for this fingerprint is recorded or the phase is a drain.
+        The returned evaluator task stays pending for the next iteration.
+        """
+
+        task = self._activate_next_task(plan)
+        if task is not None:
+            return task
+        return self._create_phase_evaluator_task(
+            plan,
+            phase,
+            creator_eligible=self._creator_eligible_phase(plan, phase),
+            input_ready=self._phase_input_ready(plan, phase),
+            empty_creation=True,
+        )
+
+    def _phase_non_evaluator_current_tasks(self, phase_id: int) -> list[Task]:
+        """Return current-workflow (non-replanned) non-evaluator tasks for a phase."""
+
+        return _non_evaluator_tasks(current_workflow_tasks(self.state.list_tasks(phase=phase_id)))
+
+    @staticmethod
+    def _all_prior_phases_terminal(plan: OperationPlan, phase: PlanPhase) -> bool:
+        """Return whether every earlier phase has a terminal verdict."""
+
+        return all(item.terminal_status is not None for item in plan.phases if item.id < phase.id)
+
+    def _contract_prerequisite_workstreams(self, phase: PlanPhase) -> frozenset[str]:
+        """Return declared prerequisite workstreams for a phase contract, if any."""
+
+        try:
+            contract = self._phase_task_contract(phase)
+        except Exception:
+            return frozenset()
+        if contract is None:
+            return frozenset()
+        return frozenset(getattr(contract, "prerequisite_workstreams", ()) or ())
+
+    def _completed_provider_workstream_map(
+        self, plan: OperationPlan, phase: PlanPhase, required: frozenset[str],
+    ) -> dict[str, set[int]]:
+        return self._completed_provider_workstreams(plan, phase.id, required)
+
+    def _controller_owned_input_ready(self, plan: OperationPlan, phase: PlanPhase) -> bool:
+        """Return whether a controller-owned phase's contract prerequisites complete."""
+
+        required = self._contract_prerequisite_workstreams(phase)
+        if not required:
+            return True
+        completed = self._completed_provider_workstream_map(plan, phase, required)
+        return required.issubset({ws for ws, ids in completed.items() if ids})
+
+    def _phase_input_ready(self, plan: OperationPlan, phase: PlanPhase) -> bool:
+        """Return whether a phase's inputs are produced, from structured metadata only.
+
+        A not-ready phase is deferred, never exhausted or terminally
+        classified by this gate. Modes reuse existing checks:
+        ``standard`` is always ready; ``snapshot_dependent`` needs its
+        contract prerequisite workstreams (or, without a contract, a
+        completed prior phase); ``hypothesis_dependent`` needs a terminal
+        ``done`` hypothesis producer with a bound inventory; and
+        ``finding_dependent`` needs eligible candidates, or all prior
+        producers terminal so emptiness can be determined.
+        """
+
+        if _is_controller_owned_phase(phase):
+            return self._controller_owned_input_ready(plan, phase)
+        if phase.task_creation_mode == "objective_dependent":
+            # Flag-confirmation phases defer until candidates exist or every
+            # earlier producer is terminal, mirroring finding_dependent.
+            return bool(self._objective_candidate_uids()) or self._all_prior_phases_terminal(plan, phase)
+        finding_dependent = phase.task_creation_mode == "finding_dependent" or (
+            phase.task_creation_mode == "standard" and phase.requires_finding_candidates
+        )
+        if finding_dependent:
+            if self._eligible_finding_records(phase):
+                return True
+            return self._all_prior_phases_terminal(plan, phase)
+        if phase.task_creation_mode == "standard":
+            return True
+        if phase.task_creation_mode == "snapshot_dependent":
+            required = self._contract_prerequisite_workstreams(phase)
+            if required:
+                completed = self._completed_provider_workstream_map(plan, phase, required)
+                return required.issubset({ws for ws, ids in completed.items() if ids})
+            return any(item.terminal_status == "done" for item in plan.phases if item.id < phase.id)
+        if phase.task_creation_mode == "hypothesis_dependent":
+            producer = next(
+                (item for item in reversed(sorted(plan.phases, key=lambda i: i.id))
+                 if item.id < phase.id and item.produces_hypotheses),
+                None,
+            )
+            if producer is None:
+                # No producer to wait for: determination via creation.
+                return True
+            if producer.terminal_status is None:
+                return False
+            if producer.terminal_status != "done":
+                # Terminally failed producer: inputs will not arrive, so
+                # readiness means the existing zero-batch determination.
+                return True
+            if producer.source_manifest_refs:
+                return True
+            bound = self._bind_hypothesis_inventory(plan, producer)
+            refreshed = next((item for item in bound.phases if item.id == producer.id), producer)
+            return bool(refreshed.source_manifest_refs)
+        return False
+
+    def _creation_fingerprint(self, plan: OperationPlan, phase: PlanPhase) -> str:
+        """Return the deterministic sha256 fingerprint for one creation attempt.
+
+        Canonical JSON contains exactly phase id, task_creation_mode,
+        batch groups and item IDs, hypothesis inventory refs
+        (hypothesis_dependent only), eligible finding candidate UIDs
+        (finding_dependent only), and completed provider workstreams
+        (snapshot_dependent / contract phases). Volatile values such as
+        timestamps, budget progress, and attempt counts are never inputs.
+        """
+
+        try:
+            batches = self._task_creation_batches(
+                plan, phase, self._remove_tool_guide_from_prompt(self.runtime.system_prompt),
+            )
+        except Exception:
+            batches = []
+        batch_groups = sorted(
+            [target_id, kind, label, sorted(item_ids)]
+            for batch in batches
+            for target_id, kind, label, item_ids in batch.groups
+        )
+        hypothesis_refs: list[str] = []
+        if phase.task_creation_mode == "hypothesis_dependent":
+            producer = next(
+                (item for item in sorted(plan.phases, key=lambda i: i.id, reverse=True)
+                 if item.id < phase.id and item.produces_hypotheses),
+                None,
+            )
+            if producer is not None:
+                hypothesis_refs = sorted(producer.source_manifest_refs)
+        finding_uids: list[str] = []
+        if phase.task_creation_mode == "finding_dependent" or (
+            phase.task_creation_mode == "standard" and phase.requires_finding_candidates
+        ):
+            finding_uids = sorted({
+                str(record.get("finding_uid"))
+                for record in self._eligible_finding_records(phase)
+                if record.get("finding_uid")
+            })
+        objective_uids: list[str] = []
+        if phase.task_creation_mode == "objective_dependent":
+            objective_uids = sorted(self._objective_candidate_uids())
+        provider_workstreams: dict[str, list[int]] = {}
+        if phase.task_creation_mode == "snapshot_dependent":
+            required = self._contract_prerequisite_workstreams(phase)
+            if not required:
+                required = frozenset({
+                    workstream
+                    for item in plan.phases
+                    if item.id < phase.id and item.terminal_status == "done"
+                    for workstream in item.provided_workstreams
+                })
+            if required:
+                provider_workstreams = {
+                    ws: sorted(ids)
+                    for ws, ids in self._completed_provider_workstream_map(plan, phase, required).items()
+                }
+        payload = {
+            "phase_id": phase.id,
+            "task_creation_mode": phase.task_creation_mode,
+            "batch_groups": batch_groups,
+            "hypothesis_inventory_refs": hypothesis_refs,
+            "finding_candidate_uids": finding_uids,
+            "objective_candidate_uids": objective_uids,
+            "completed_provider_workstreams": provider_workstreams,
+        }
+        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    def _phase_creation_seen(self, plan: OperationPlan, phase: PlanPhase, *, fingerprint: str | None = None) -> bool:
+        """Return whether this fingerprint was already attempted for the phase."""
+
+        try:
+            entry = self.state.get_phase_creation_attempt(phase.id)
+        except Exception:
+            return False
+        if entry is None or entry[0] is None:
+            return False
+        return entry[0] == (fingerprint or self._creation_fingerprint(plan, phase))
+
+    def _is_phase_creation_exhausted(self, plan: OperationPlan, phase: PlanPhase) -> bool:
+        """Return whether the current fingerprint exhausted with zero creations."""
+
+        try:
+            entry = self.state.get_phase_creation_attempt(phase.id)
+        except Exception:
+            return False
+        if entry is None or entry[0] is None or not entry[1]:
+            return False
+        return entry[0] == self._creation_fingerprint(plan, phase)
+
+    def _creator_eligible_phase(self, plan: OperationPlan, phase: PlanPhase) -> bool:
+        """Return whether the generic creator may fire for one phase now."""
+
+        if phase.terminal_status is not None or _is_controller_owned_phase(phase):
+            return False
+        if self._phase_non_evaluator_current_tasks(phase.id):
+            return False
+        if not self._phase_input_ready(plan, phase):
+            return False
+        return not self._phase_creation_seen(plan, phase)
+
+    def _select_creator_eligible_phase(self, plan: OperationPlan) -> PlanPhase | None:
+        """Return the earliest input-ready, non-exhausted creator-eligible phase.
+
+        Ascending phase order regardless of work-selection mode, so impact
+        mode accelerates existing work without creating downstream work
+        before its inputs exist.
+        """
+
+        for phase in sorted(plan.phases, key=lambda item: item.id):
+            if self._creator_eligible_phase(plan, phase):
+                return phase
+        return None
+
+    def _phase_drain_ready(self, plan: OperationPlan, phase: PlanPhase) -> bool:
+        """Return whether a phase may be drained/evaluated now.
+
+        Controller-owned phases reuse the same provider-terminal gate as
+        :meth:`_resolve_controller_owned_phases` and the empty-validation
+        decision: contract prerequisites complete, or every prior phase
+        terminal. Generic phases use input readiness.
+        """
+
+        if _is_controller_owned_phase(phase):
+            return self._controller_owned_input_ready(plan, phase) or self._all_prior_phases_terminal(plan, phase)
+        return self._phase_input_ready(plan, phase)
+
+    def _is_drainable_phase(self, plan: OperationPlan, phase: PlanPhase) -> bool:
+        """Return whether a phase's work has drained and can be evaluated.
+
+        A drainable phase is non-terminal, drain-ready, and has no live
+        (pending/active) non-evaluator current-workflow task. Generic
+        phases additionally need prior non-evaluator work or an exhausted
+        creation fingerprint (the evaluator path with ``empty_creation``);
+        a live evaluator task means pending work already covers it.
+        Controller-owned phases drain through direct classification, so
+        no prior-work requirement applies. Not-ready phases are never
+        drainable.
+        """
+
+        if phase.terminal_status is not None:
+            return False
+        if not self._phase_drain_ready(plan, phase):
+            return False
+        tasks = self._phase_non_evaluator_current_tasks(phase.id)
+        if any(task.status in {"pending", "active"} for task in tasks):
+            return False
+        if _is_controller_owned_phase(phase):
+            return True
+        if not tasks and not self._is_phase_creation_exhausted(plan, phase):
+            return False
+        return self._live_phase_evaluator_task(phase.id) is None
+
+    def _select_drainable_phase(self, plan: OperationPlan, *, mode: str | None = None) -> PlanPhase | None:
+        """Return a drainable phase in work-selection direction, if any."""
+
+        effective = mode or self._effective_work_selection()
+        drainable = [phase for phase in plan.phases if self._is_drainable_phase(plan, phase)]
+        if not drainable:
+            return None
+        return sorted(drainable, key=lambda phase: phase.id if effective == "coverage" else -phase.id)[0]
+
+    def _attempt_phase_creation(
+        self, plan: OperationPlan, phase: PlanPhase, *, fingerprint: str | None = None,
+    ) -> TaskCreationOutcome:
+        """Run the generic creator once per fingerprint and record the attempt.
+
+        Re-entry with the same fingerprint returns without invoking the
+        model; a changed fingerprint re-enables creation. Zero new
+        actionable tasks marks the fingerprint exhausted.
+        """
+
+        fingerprint = fingerprint or self._creation_fingerprint(plan, phase)
+        if self._phase_creation_seen(plan, phase, fingerprint=fingerprint):
+            self._log_workflow(
+                "task creation skipped phase=%s fingerprint=%s already attempted", phase.id, fingerprint,
+            )
+            return TaskCreationOutcome(
+                created_count=0, attempts=0, batch_count=1,
+                failure_reason="creation fingerprint already attempted",
+            )
+        outcome = self._create_tasks(plan, phase)
+        try:
+            self.state.record_phase_creation_attempt(
+                phase.id, fingerprint, exhausted=not outcome.made_progress,
+            )
+        except Exception:
+            pass
+        return outcome
+
+    def _resolve_controller_owned_phases(self, plan: OperationPlan) -> OperationPlan:
+        """Resolve every non-terminal controller-owned phase globally.
+
+        Finding-validation claim/recovery runs for every input-ready
+        phase, not only a selected one. Credential provisioning runs only
+        when input-ready, or when all prior producers are terminal (so
+        the existing resolver can classify deterministically); otherwise
+        the phase is deferred. A changed plan is returned for the caller
+        to emit and continue on.
+        """
+
+        for phase in sorted(plan.phases, key=lambda item: item.id):
+            if phase.terminal_status is not None or not _is_controller_owned_phase(phase):
+                continue
+            if phase.task_creation_mode == "finding_validation":
+                if self._controller_owned_input_ready(plan, phase) or self._all_prior_phases_terminal(plan, phase):
+                    self._claim_finding_validation_tasks(phase)
+                    self._recover_missing_finding_validation_tasks(phase)
+                continue
+            if phase.dynamic_kind != "credential_provisioning":
+                continue
+            if current_workflow_tasks(self.state.list_tasks(phase=phase.id)):
+                continue
+            if not self._controller_owned_input_ready(plan, phase) and not self._all_prior_phases_terminal(plan, phase):
+                continue
+            updated = self._apply_conditional_credential_provisioning_phase(plan, phase)
+            if updated is not plan:
+                return updated
+        return plan
+
+    def _classify_controller_owned_drained_phase(self, plan: OperationPlan, phase: PlanPhase) -> bool:
+        """Classify a drained controller-owned phase via direct ``_evaluate_phase``.
+
+        Returns True when a terminal verdict was marked. The deterministic
+        empty-validation decision is handled before this is called. A phase
+        whose provider inputs are not ready defers without terminal
+        classification, using the same provider-terminal gate as
+        :meth:`_resolve_controller_owned_phases`.
+        """
+
+        if phase.terminal_status is not None or not _is_controller_owned_phase(phase):
+            return False
+        if not self._phase_drain_ready(plan, phase):
+            return False
+        if any(task.status in {"active", "pending"} for task in self._phase_non_evaluator_current_tasks(phase.id)):
+            return False
+        decision = self._evaluate_phase(plan, phase)
+        if decision.status == "continue":
+            decision = WorkflowDecision(
+                status="partial_failure",
+                reason="Controller-owned phase drained with no actionable work after evaluation.",
+            )
+        if decision.status not in TERMINAL_PLAN_STATUSES:
+            return False
+        previous_signature = self._plan_signature(plan)
+        updated = self._mark_phase(plan, phase.id, decision.status)
+        self._emit_plan_output("updated", updated, previous_signature)
+        return True
+
+    @staticmethod
+    def _no_progress_signature(
+        phase: PlanPhase, fingerprint: str | None, actionable_count: int,
+    ) -> tuple[int, str | None, int]:
+        return phase.id, fingerprint, actionable_count
+
+    def _current_phase_task_prediction(self, plan: OperationPlan) -> dict[str, Any] | None:
+        """Predict target-phase fan-out from the preceding phase's frozen inventories."""
+
+        selected = self._select_target_phase(plan)
+        if selected is None:
+            return None
+        target_phase = int(selected.id)
+        if target_phase in self._health_prediction_cache:
+            return self._health_prediction_cache[target_phase]
 
         ordered_phases = sorted(plan.phases, key=lambda item: item.id)
-        current_index = next(
-            (index for index, phase in enumerate(ordered_phases) if phase.id == current_phase),
+        target_index = next(
+            (index for index, phase in enumerate(ordered_phases) if phase.id == target_phase),
             None,
         )
-        if current_index is None or current_index <= 0:
-            self._health_prediction_cache[current_phase] = None
+        if target_index is None or target_index <= 0:
+            self._health_prediction_cache[target_phase] = None
             return None
 
-        current_phase_record = ordered_phases[current_index]
-        if current_phase_record.dynamic_kind:
-            self._health_prediction_cache[current_phase] = None
+        target_phase_record = ordered_phases[target_index]
+        if target_phase_record.dynamic_kind:
+            self._health_prediction_cache[target_phase] = None
             return None
 
-        source_phase = ordered_phases[current_index - 1]
+        source_phase = ordered_phases[target_index - 1]
         route_groups: set[tuple[str, str, str]] = set()
         seen_references: set[str] = set()
         for task in self.state.list_tasks(phase=source_phase.id, status=["done"]):
@@ -1913,12 +2493,12 @@ class MultiAgentWorkflowController:
         if route_groups:
             prediction = {
                 "source_phase": source_phase.id,
-                "target_phase": current_phase,
+                "target_phase": target_phase,
                 "expected_tasks": len(route_groups),
                 "confidence": "high",
                 "basis": "inventory_manifest_fanout",
             }
-        self._health_prediction_cache[current_phase] = prediction
+        self._health_prediction_cache[target_phase] = prediction
         return prediction
 
     def _load_controller_inventory_manifest(
@@ -2525,7 +3105,7 @@ class MultiAgentWorkflowController:
     def _phase_label(self, phase: PlanPhase | None) -> str:
         if phase is None:
             return "none"
-        return f"{phase.id}:{self._short(phase.title, 80)}:{phase.status}"
+        return f"{phase.id}:{self._short(phase.title, 80)}:{phase.terminal_status or 'unevaluated'}"
 
     @staticmethod
     def _plan_signature(plan: OperationPlan) -> tuple[Any, ...]:
@@ -2533,14 +3113,13 @@ class MultiAgentWorkflowController:
         return (
             plan.objective,
             tuple(plan.constraints),
-            plan.current_phase,
             plan.total_phases,
             plan.assessment_complete,
             tuple(
                 (
                     phase.id,
                     phase.title,
-                    phase.status,
+                    phase.terminal_status,
                     phase.criteria,
                     phase.requires_finding_candidates,
                 )
@@ -2565,7 +3144,6 @@ class MultiAgentWorkflowController:
         with self._planning_trace_context(
             "plan_update", **{
                 "workflow.plan.action": action,
-                "workflow.plan.current_phase": plan.current_phase,
                 "workflow.plan.total_phases": plan.total_phases,
                 "workflow.plan.assessment_complete": plan.assessment_complete,
             },
@@ -2575,7 +3153,6 @@ class MultiAgentWorkflowController:
         lines = [
             f"Plan {action}",
             f"Objective: {plan.objective}",
-            f"Current phase: {plan.current_phase}/{plan.total_phases}",
             "",
         ]
         if plan.constraints:
@@ -2587,14 +3164,13 @@ class MultiAgentWorkflowController:
             lines.extend(f"- {target.target_id} [{target.type}]: {target.value}" for target in plan.targets)
             lines.append("")
         lines.extend(
-            f"[{phase.status}] {phase.id}. {phase.title}"
+            f"[{phase.terminal_status or 'unevaluated'}] {phase.id}. {phase.title}"
             for phase in plan.phases
         )
         metadata = {
             "source": "workflow",
             "kind": "plan",
             "action": action,
-            "current_phase": plan.current_phase,
             "total_phases": plan.total_phases,
             "assessment_complete": plan.assessment_complete,
         }
@@ -2690,6 +3266,8 @@ class MultiAgentWorkflowController:
             self.task_prompt_refinement_iterations,
             self.task_execution_cycles,
         )
+        stalled_signature: tuple[int, str | None, int] | None = None
+        stalled_count = 0
         for iteration in range(1, self.max_iterations + 1):
             monitor = getattr(self.runtime, "target_monitor", None)
             if monitor is not None:
@@ -2710,32 +3288,35 @@ class MultiAgentWorkflowController:
                 )
                 self._emit_workflow_completion(plan)
                 return
-            phase = next((item for item in plan.phases if item.status == "active"), None)
-            if phase is None:
-                self._log_workflow("no active phase; ensuring active phase iteration=%s", iteration)
-                previous_signature = self._plan_signature(plan)
-                plan = self.state.ensure_active_phase(plan)
-                self._emit_plan_output("updated", plan, previous_signature)
-                if plan.assessment_complete:
-                    self._log_workflow("plan complete after ensuring active phase iteration=%s", iteration)
-                    self._emit_workflow_completion(plan)
-                    return
-                phase = next(item for item in plan.phases if item.status == "active")
-
-            conditional_plan = self._apply_conditional_credential_provisioning_phase(plan, phase)
-            if conditional_plan is not plan:
-                self._emit_plan_output("updated", conditional_plan, self._plan_signature(plan))
+            # Controller-owned resolution is scanned globally before
+            # selection, for every non-terminal controller-owned phase.
+            resolved_plan = self._resolve_controller_owned_phases(plan)
+            if resolved_plan is not plan:
+                self._emit_plan_output("updated", resolved_plan, self._plan_signature(plan))
                 continue
-
-            if phase.produces_hypotheses and not phase.source_manifest_refs:
-                plan = self._bind_hypothesis_inventory(plan, phase)
-                phase = next(item for item in plan.phases if item.id == phase.id)
-
+            # Global selection over all non-terminal phases; activation
+            # happens only below, and only when no task is already active.
+            phase, selected_task = self._select_next_task(plan)
+            if phase is None:
+                self._log_workflow("no non-terminal phase iteration=%s", iteration)
+                self._emit_workflow_completion(plan)
+                return
+            # Phase-scoped reconciliations run for the phase of the task
+            # about to be activated (or the creation target when no task
+            # is selected); credential replacement is plan-wide.
+            target_phase = (
+                next((item for item in plan.phases if item.id == selected_task.phase), phase)
+                if selected_task is not None else phase
+            )
+            if target_phase.produces_hypotheses and not target_phase.source_manifest_refs:
+                bound = self._bind_hypothesis_inventory(plan, target_phase)
+                if bound is not plan:
+                    plan = bound
+                    phase = next(item for item in plan.phases if item.id == phase.id)
+                    target_phase = next(item for item in plan.phases if item.id == target_phase.id)
             self._reconcile_credential_replacements(plan)
-            self._claim_finding_validation_tasks(phase)
-            self._recover_missing_finding_validation_tasks(phase)
-            self._reconcile_authentication_comparisons(plan, phase)
-            self._reconcile_interactive_discovery(plan, phase)
+            self._reconcile_authentication_comparisons(plan, target_phase)
+            self._reconcile_interactive_discovery(plan, target_phase)
 
             pending_count = len(self.state.list_tasks(phase=phase.id, status=["pending"]))
             active_count = len(self.state.list_tasks(phase=phase.id, status=["active"]))
@@ -2749,35 +3330,27 @@ class MultiAgentWorkflowController:
                 progress,
             )
 
-            phase_cap = self._phase_budget_cap(plan, phase)
-            if progress >= phase_cap and phase.dynamic_kind != "credential_provisioning":
-                cap_context = self._phase_budget_cap_context(plan, phase)
-                self._log_workflow(
-                    "phase hard cap reached phase=%s progress=%.2f cap=%.2f base_cap=%.2f dependent_phase=%s",
-                    self._phase_label(phase),
-                    progress,
-                    phase_cap,
-                    cap_context["base_cap"],
-                    cap_context["dependent_phase_id"],
+            active_task = self._active_task_global()
+            if active_task:
+                active_phase = next(
+                    (item for item in plan.phases if item.id == active_task.phase), phase,
                 )
-                updated_plan = self._close_phase_at_hard_cap(plan, phase, progress, phase_cap)
-                if updated_plan.assessment_complete or self._all_phases_terminal(updated_plan):
-                    self._log_workflow("workflow terminal after phase hard cap phase=%s", phase.id)
-                    self._emit_workflow_completion(updated_plan)
-                    return
+                self._log_workflow("selected active task=%s phase=%s", self._task_label(active_task), active_phase.id)
+                self._run_task(plan, active_phase, active_task)
                 continue
 
-            task = self._active_task_for_phase(phase.id)
-            if task:
-                self._log_workflow("selected active task=%s phase=%s", self._task_label(task), phase.id)
-                self._run_task(plan, phase, task)
-                continue
-
-            pending_task = self._get_pending_task(phase.id)
+            # Re-select pending work globally after reconciles above, so a
+            # credential-replacement or validation task created for any
+            # phase wins over the initial selection. No task is active
+            # here, so activating the chosen task preserves the invariant.
+            pending_task = self._select_pending_task(plan)
             before_count = len(self.state.list_tasks(phase=phase.id))
             empty_validation_decision = (
                 self._empty_validation_phase_decision(plan, phase)
-                if pending_task is None
+                if pending_task is None and (
+                    self._phase_input_ready(plan, phase)
+                    or self._all_prior_phases_terminal(plan, phase)
+                )
                 else None
             )
             if empty_validation_decision is not None:
@@ -2809,38 +3382,54 @@ class MultiAgentWorkflowController:
                 })
                 continue
 
-            should_evaluate_phase = self._should_evaluate_phase(phase)
-            if pending_task and not should_evaluate_phase:
-                self._log_workflow("activating pending task=%s phase=%s", self._task_label(pending_task), phase.id)
+            if pending_task:
+                # Pending evaluator tasks are controller bookkeeping created
+                # on a drain; activate them before dependency gates or a
+                # fresh creator run so the evaluator runs once per drain.
+                # Phase evaluation itself happens in _run_task_in_trace.
+                self._log_workflow(
+                    "activating pending task=%s phase=%s", self._task_label(pending_task), pending_task.phase,
+                )
                 self._activate_task(pending_task)
                 continue
 
-            if should_evaluate_phase:
-                self._log_workflow("evaluating phase=%s pending_task=%s", self._phase_label(phase), self._task_label(pending_task))
-                decision = self._evaluate_phase(plan, phase)
-                if decision.status in TERMINAL_PLAN_STATUSES:
-                    self._log_workflow(
-                        "marking phase=%s status=%s reason=%s",
-                        self._phase_label(phase),
-                        decision.status,
-                        self._short(decision.reason),
-                    )
-                    previous_signature = self._plan_signature(plan)
-                    updated_plan = self._mark_phase(plan, phase.id, decision.status)
-                    self._emit_plan_output("updated", updated_plan, previous_signature)
-                    if updated_plan.assessment_complete or self._all_phases_terminal(updated_plan):
-                        self._log_workflow("workflow terminal after phase=%s status=%s", phase.id, decision.status)
-                        self._emit_workflow_completion(updated_plan)
-                        return
+            if _is_controller_owned_phase(phase):
+                if self._classify_controller_owned_drained_phase(plan, phase):
                     continue
-                if pending_task:
+                # No generic creator or evaluator for controller-owned
+                # phases; fall through to the input-readiness deferral.
+            if not self._phase_input_ready(plan, phase):
+                # Deferred, not exhausted and not terminally classified:
+                # inputs may still arrive from other phases' work. A
+                # drainable phase elsewhere must drain/evaluate first, so
+                # a not-ready mode-directed phase cannot starve it or end
+                # the workflow while drainable work remains.
+                drainable = self._select_drainable_phase(plan)
+                if drainable is not None and drainable.id != phase.id:
                     self._log_workflow(
-                        "phase continues status=%s; activating pending task=%s",
-                        decision.status,
-                        self._task_label(pending_task),
+                        "deferring phase=%s inputs not ready; drainable phase=%s exists",
+                        self._phase_label(phase), drainable.id,
                     )
-                    self._activate_task(pending_task)
                     continue
+                actionable_count = len(self.state.list_tasks(status=["active", "pending"]))
+                signature = self._no_progress_signature(phase, None, actionable_count)
+                if signature == stalled_signature:
+                    stalled_count += 1
+                else:
+                    stalled_signature, stalled_count = signature, 1
+                if stalled_count >= 2:
+                    raise WorkflowInvariantError(
+                        f"No progress for phase {phase.id} with fingerprint state {signature}",
+                    )
+                self._log_workflow("deferring phase=%s inputs not ready", self._phase_label(phase))
+                if (
+                    not self._has_actionable_tasks()
+                    and self._select_creator_eligible_phase(plan) is None
+                    and self._select_drainable_phase(plan) is None
+                ):
+                    self._emit_workflow_completion(plan)
+                    return
+                continue
 
             finding_dependent = phase.task_creation_mode == "finding_dependent" or (
                 phase.task_creation_mode == "standard" and phase.requires_finding_candidates
@@ -2921,8 +3510,17 @@ class MultiAgentWorkflowController:
                     self._emit_workflow_completion(updated_plan)
                     return
                 continue
+            if not self._creator_eligible_phase(plan, phase):
+                # Drain (only done/superseded or other terminal tasks) or
+                # exhausted fingerprint: evaluator path, never the creator.
+                task = self._select_after_creation(plan, phase)
+                if task:
+                    continue
+                raise WorkflowInvariantError(
+                    f"Phase {phase.id} is neither creator-eligible nor drainable to an evaluator",
+                )
             self._log_workflow("creating tasks phase=%s existing_task_count=%s", self._phase_label(phase), before_count)
-            creation = self._create_tasks(plan, phase)
+            creation = self._attempt_phase_creation(plan, phase)
             task_word = "task" if creation.created_count == 1 else "tasks"
             creation_summary = f"Phase {phase.id} task creation: created {creation.created_count} {task_word}."
             if creation.failure_reason:
@@ -2942,9 +3540,23 @@ class MultiAgentWorkflowController:
                     self._emit_workflow_completion(updated_plan)
                     return
                 continue
-            task = self._get_or_activate_task(phase.id)
+            # Creation drained (or produced work): the selector returns a
+            # pending/active task or, on a drain, queues one evaluator task
+            # instead of failing the operation. Controller-owned phases
+            # get no evaluator and keep the invariant error below. The
+            # creation function re-checks generic/drain/live-evaluator
+            # eligibility, so this cannot duplicate a live evaluator.
+            task = self._select_after_creation(plan, phase)
             if task:
-                self._log_workflow("task available after creation task=%s phase=%s", self._task_label(task), phase.id)
+                if task.kind == EVALUATOR_TASK_KIND:
+                    self._log_workflow(
+                        "task creator created no actionable work; evaluating drained phase=%s",
+                        self._phase_label(phase),
+                    )
+                else:
+                    self._log_workflow(
+                        "task available after creation task=%s phase=%s", self._task_label(task), task.phase,
+                    )
                 continue
             reason = creation.failure_reason or f"No actionable tasks created for phase {phase.id}"
             self._log_workflow(
@@ -3143,13 +3755,13 @@ class MultiAgentWorkflowController:
         failed_phase_ids = {
             phase.id
             for phase in plan.phases
-            if phase.status in {"partial_failure", "blocked"}
+            if phase.terminal_status in {"partial_failure", "blocked"}
         }
         failure_phase_ids = sorted(failed_task_phase_ids | failed_phase_ids)
         incomplete_hypothesis_phase_ids = sorted(
             phase.id
             for phase in plan.phases
-            if phase.produces_hypotheses and phase.status in {"partial_failure", "blocked"}
+            if phase.produces_hypotheses and phase.terminal_status in {"partial_failure", "blocked"}
             and any(
                 task.status in {"active", "pending", "partial_failure", "blocked"}
                 for task in current_workflow_tasks(self.state.list_tasks(phase=phase.id))
@@ -3171,7 +3783,7 @@ class MultiAgentWorkflowController:
             "incomplete_hypothesis_phase_ids": incomplete_hypothesis_phase_ids,
             "terminal_phase_completed_with_unresolved_prior_work": terminal_phase_with_unresolved_prior_work,
         })
-        partial_count = sum(phase.status == "partial_failure" for phase in plan.phases)
+        partial_count = sum(phase.terminal_status == "partial_failure" for phase in plan.phases)
         assessment_complete = self._assessment_is_complete(plan)
         message = f"Assessment complete: {phase_count} phase{'s' if phase_count != 1 else ''} evaluated"
         if partial_count:
@@ -3205,7 +3817,7 @@ class MultiAgentWorkflowController:
         self._log_workflow(
             "emitting completion phase_count=%s statuses=%s reason=%s actionable=%s",
             phase_count,
-            ",".join(f"{phase.id}:{phase.status}" for phase in plan.phases),
+            ",".join(f"{phase.id}:{phase.terminal_status or 'unevaluated'}" for phase in plan.phases),
             reason,
             len(actionable),
         )
@@ -3215,7 +3827,7 @@ class MultiAgentWorkflowController:
     def _all_phases_terminal(plan: OperationPlan) -> bool:
         """Return whether plan execution has classified every phase terminally."""
 
-        return all(phase.status in TERMINAL_PLAN_STATUSES for phase in plan.phases)
+        return all(phase.terminal_status in TERMINAL_PLAN_STATUSES for phase in plan.phases)
 
     def _has_actionable_tasks(self) -> bool:
         """Return whether any active or pending task still needs execution."""
@@ -3226,7 +3838,7 @@ class MultiAgentWorkflowController:
         """Return whether all planned work completed successfully."""
 
         return (
-            all(phase.status in {"done", "not_applicable"} for phase in plan.phases)
+            all(phase.terminal_status in {"done", "not_applicable"} for phase in plan.phases)
             and all(
                 task.status in {"done", "superseded"}
                 for task in current_workflow_tasks(self.state.list_tasks())
@@ -3241,11 +3853,11 @@ class MultiAgentWorkflowController:
         if phase.dynamic_kind == "credential_provisioning":
             status = self._credential_provisioning_phase_status(phase, status)
         if status in {"partial_failure", "blocked"}:
-            phase_tasks = current_workflow_tasks(self.state.list_tasks(phase=phase_id))
-            remaining_failures = self.state.list_tasks(
+            phase_tasks = _non_evaluator_tasks(current_workflow_tasks(self.state.list_tasks(phase=phase_id)))
+            remaining_failures = _non_evaluator_tasks(self.state.list_tasks(
                 phase=phase_id,
                 status=["active", "pending", "partial_failure", "blocked"],
-            )
+            ))
             if (
                 phase_tasks
                 and not remaining_failures
@@ -3875,7 +4487,7 @@ class MultiAgentWorkflowController:
             row: dict[str, Any] = {
                 "phase_id": phase.id,
                 "title": phase.title,
-                "status": phase.status,
+                "terminal_status": phase.terminal_status or "unevaluated",
                 "task_count": len(tasks),
                 "task_status_counts": dict(sorted(status_counts.items())),
                 "archived_replanned_task_count": len(archived_tasks),
@@ -3883,9 +4495,9 @@ class MultiAgentWorkflowController:
                 "assessed_item_count": len(assessed_items),
                 "omitted_item_count": len(expected_items - assessed_items),
             }
-            if phase.status == "not_applicable":
+            if phase.terminal_status == "not_applicable":
                 row["status_reason"] = "No finding candidates required validation."
-            elif phase.status == "partial_failure":
+            elif phase.terminal_status == "partial_failure":
                 actionable_count = sum(status_counts.get(status, 0) for status in ("active", "pending"))
                 if actionable_count:
                     row["status_reason"] = (
@@ -3918,11 +4530,7 @@ class MultiAgentWorkflowController:
                 self._normalize_module_phase_metadata(self._create_plan_data())
             )
             created_plan = self.state.create_plan_from_dict(plan_data)
-            self._log_workflow(
-                "plan created current_phase=%s phase_count=%s",
-                created_plan.current_phase,
-                len(created_plan.phases),
-            )
+            self._log_workflow("plan created phase_count=%s", len(created_plan.phases))
             self._emit_plan_output("created", created_plan)
             return created_plan
         if plan.assessment_complete and self._can_reopen_completed_plan:
@@ -3930,19 +4538,16 @@ class MultiAgentWorkflowController:
             self._log_workflow("reopening completed plan phase_count=%s", len(plan.phases))
             previous_signature = self._plan_signature(plan)
             reopened_plan = self.state.reopen_plan(plan)
-            self._log_workflow("plan reopened current_phase=%s", reopened_plan.current_phase)
+            self._log_workflow("plan reopened phase_count=%s", len(reopened_plan.phases))
             self._emit_plan_output("updated", reopened_plan, previous_signature)
             return reopened_plan
         self._can_reopen_completed_plan = False
-        previous_signature = self._plan_signature(plan)
-        ensured_plan = self.state.ensure_active_phase(plan)
         self._log_workflow(
-            "using existing plan current_phase=%s assessment_complete=%s",
-            ensured_plan.current_phase,
-            ensured_plan.assessment_complete,
+            "using existing plan phase_count=%s assessment_complete=%s",
+            len(plan.phases),
+            plan.assessment_complete,
         )
-        self._emit_plan_output("updated", ensured_plan, previous_signature)
-        return ensured_plan
+        return plan
 
     def _materialize_controller_owned_phases(self, plan_data: dict[str, Any]) -> dict[str, Any]:
         """Materialize declared controller-owned phases into a newly generated plan."""
@@ -3988,7 +4593,6 @@ class MultiAgentWorkflowController:
                 {
                     "id": phase_id,
                     "title": "Credential Provisioning",
-                    "status": "pending",
                     "criteria": (
                         "Provision reusable test identities only for mapped authorized registration flows, or retain "
                         "durable coverage gaps for every unavailable identity."
@@ -4039,15 +4643,6 @@ class MultiAgentWorkflowController:
             )
         return normalized
 
-    def _get_or_activate_task(self, phase_id: int) -> Task | None:
-        active_task = self._active_task_for_phase(phase_id)
-        if active_task:
-            return active_task
-        pending_task = self._get_pending_task(phase_id)
-        if pending_task:
-            return self._activate_task(pending_task)
-        return None
-
     def _activate_task(self, task: Task) -> Task:
         if task.status == "pending":
             plan = self.state.get_plan()
@@ -4059,26 +4654,6 @@ class MultiAgentWorkflowController:
         active_task = self.state.activate_task(task)
         self._log_workflow("task activated task=%s phase=%s", self._task_label(active_task), active_task.phase)
         return active_task
-
-    def _active_task_for_phase(self, phase_id: int) -> Task | None:
-        active_tasks = self.state.list_tasks(phase=phase_id, status=["active"])
-        if active_tasks:
-            return active_tasks[0]
-        return None
-
-    def _get_pending_task(self, phase_id: int) -> Task | None:
-        pending_tasks = self.state.list_tasks(phase=phase_id, status=["pending"])
-        if pending_tasks:
-            pending_tasks.sort(
-                key=lambda task: (
-                    0 if "credential_replacement" in task.recovery_context else 1,
-                    0 if task.kind in VALIDATION_TASK_KINDS else 1,
-                    1 if self._task_planning_role(task) == "synthesis" else 0,
-                    task.created_at or "",
-                )
-            )
-            return pending_tasks[0]
-        return None
 
     @staticmethod
     def _task_planning_role(task: Task) -> str:
@@ -4105,7 +4680,7 @@ class MultiAgentWorkflowController:
         completed_phases = {
             phase.id: phase
             for phase in plan.phases
-            if phase.id < before_phase_id and phase.status == "done"
+            if phase.id < before_phase_id and phase.terminal_status == "done"
         }
         providers = {workstream: set() for workstream in required_workstreams}
         partial_provider_phases = set()
@@ -4471,8 +5046,8 @@ class MultiAgentWorkflowController:
 
         This gate is intentionally narrow: it applies only before task creation in
         a later phase when an earlier fan-out contract's synthesis producer has not
-        successfully completed. It preserves phase-budget accounting for the active
-        phase while executing the resumed task with its owning phase context.
+        successfully completed. It executes the resumed task with its owning
+        phase context.
         """
 
         if active_phase.id <= 1:
@@ -5592,18 +6167,18 @@ class MultiAgentWorkflowController:
         return None
 
     def _reconcile_contract_prerequisite_phase(self, plan: OperationPlan, phase_id: int) -> None:
-        """Mark a repaired earlier phase done without advancing the currently active phase."""
+        """Mark a repaired earlier phase done without advancing any other phase."""
 
         self._reconcile_superseded_tasks(phase_id)
         phase = next((item for item in plan.phases if item.id == phase_id), None)
         phase_tasks = current_workflow_tasks(self.state.list_tasks(phase=phase_id))
-        if phase is None or phase.status not in {"partial_failure", "blocked"}:
+        if phase is None or phase.terminal_status not in {"partial_failure", "blocked"}:
             return
         if not phase_tasks or any(task.status not in {"done", "superseded"} for task in phase_tasks):
             return
         updated_plan = replace(
             plan,
-            phases=[replace(item, status="done") if item.id == phase_id else item for item in plan.phases],
+            phases=[replace(item, terminal_status="done") if item.id == phase_id else item for item in plan.phases],
             assessment_complete=False,
         )
         persist_progress = getattr(self.state, "_persist_plan_progress", None)
@@ -6681,6 +7256,12 @@ class MultiAgentWorkflowController:
         return sorted(missing)
 
     def _run_task_in_trace(self, plan: OperationPlan, phase: PlanPhase, task: Task) -> None:
+        # Dispatch by structured kind metadata, before any executor path:
+        # evaluator tasks bypass task-evaluator acceptance and authentication
+        # setup and invoke phase evaluation directly.
+        if getattr(task, "kind", None) == EVALUATOR_TASK_KIND:
+            self._run_phase_evaluator_task(plan, phase, task)
+            return
         if task.recovery_context.get("execution_gaps"):
             from modules.tools.execution_gaps import withheld_execution_reason
 
@@ -16243,6 +16824,12 @@ expose session material or secret values in text, artifacts, observations, or ta
                 repair_path = policy_path.with_name("repair_policy.md")
                 if repair_path.is_file():
                     lines.append(repair_path.read_text(encoding="utf-8").partition("## Repair submission only")[0].strip())
+        if self._is_ctf_mode():
+            overlay_policy_path = (
+                Path(__file__).resolve().parent.parent / "modes" / "ctf" / "task_policy.md"
+            )
+            if overlay_policy_path.is_file():
+                lines.append(overlay_policy_path.read_text(encoding="utf-8").strip())
         from modules.operation_plugins.web.source_resolution import source_resolution_policy
 
         lines.append(source_resolution_policy(module))
@@ -16529,6 +17116,15 @@ expose session material or secret values in text, artifacts, observations, or ta
         module_section = (
             f"\n## Module Hypothesis Guidance\n{module_guidance.strip()}\n" if module_guidance.strip() else ""
         )
+        ctf_section = ""
+        if getattr(self, "_is_ctf_mode", lambda: False)():
+            try:
+                overlay_guidance = get_module_loader().load_ctf_overlay_prompt("hypothesis")
+            except Exception:
+                overlay_guidance = ""
+            ctf_section = (
+                f"\n## CTF Hypothesis Guidance\n{overlay_guidance.strip()}\n" if overlay_guidance.strip() else ""
+            )
         return """## Hypothesis-Generation Guidance
 Produce detailed, target-specific future test plans rather than merely identifying possible vulnerabilities or
 restating prior hypotheses. Existing hypotheses and memory are context to refine against the assigned frozen inventory,
@@ -16551,7 +17147,7 @@ are advisory. Research public
 intelligence when observed technology, software versions, components, protocols, or behavior provide a useful lead;
 CVEs, advisories, and published proof of concepts inform hypothesis and test design only, do not establish
 applicability or a finding, and published proof of concepts must not be executed.
-""" + HYPOTHESIS_SEMANTIC_GUIDANCE + module_section
+""" + HYPOTHESIS_SEMANTIC_GUIDANCE + module_section + ctf_section
 
     def _hypothesis_input_context(self, task: Task) -> str:
         if not self._is_hypothesis_producer(task):
@@ -17773,6 +18369,184 @@ applicability or a finding, and published proof of concepts must not be executed
             "inventory or manifest artifacts are scope context only and cannot satisfy this endpoint task."
         )
 
+    @staticmethod
+    def _phase_evaluator_acceptance_contract(phase: PlanPhase) -> AcceptanceContract:
+        """Build the synthetic, controller-owned contract for an evaluator task.
+
+        The contract exists only to satisfy the task record invariant: the
+        evaluator dispatch bypasses executor acceptance entirely, so this
+        criterion is never presented to an executor or recorded as an
+        acceptance result.
+        """
+
+        return AcceptanceContract(
+            mode="outcome",
+            basis=AcceptanceBasis(
+                kind="procedure",
+                description="Controller-owned phase evaluation; no executor acceptance applies.",
+                source_refs=[f"plan:phase-{phase.id}"],
+                procedure={
+                    "methods": ["phase_evaluation"],
+                    "limits": {"max_items": 1},
+                    "stop_condition": "first_limit_reached",
+                    "gap_policy": "record_unassessed",
+                    "output_kind": "artifact",
+                },
+            ),
+            criteria=[
+                AcceptanceCriterion(
+                    id="phase-evaluation",
+                    description="Controller evaluates the phase's current-workflow task outcomes.",
+                    evidence_requirements=[EvidenceRequirement(kind="artifact")],
+                )
+            ],
+        )
+
+    def _live_phase_evaluator_task(self, phase_id: int) -> Task | None:
+        """Return the single live (pending/active) evaluator task for a phase, if any."""
+
+        for task in self.state.list_tasks(phase=phase_id, status=["pending", "active"]):
+            if task.kind == EVALUATOR_TASK_KIND:
+                return task
+        return None
+
+    def _create_phase_evaluator_task(
+        self,
+        plan: OperationPlan,
+        phase: PlanPhase,
+        *,
+        creator_eligible: bool = False,
+        input_ready: bool = True,
+        empty_creation: bool = False,
+        task_uid: str | None = None,
+    ) -> Task | None:
+        """Create one fresh phase-evaluator task for a drained generic phase.
+
+        This is the .2-owned creation unit the selector loop (.3) calls when
+        a generic phase drains. It is deliberately a plain callable with
+        explicit inputs (``plan``/``phase`` plus the creator/input-readiness
+        gates) so .4 can replace the interim stand-in gates with its
+        input-ready / exhausted-attempt ledger without changing call sites:
+
+        - ``creator_eligible`` must be False: creator eligibility takes
+          precedence, so an evaluator is created only when the creator is
+          ineligible (in .4, exhausted). The interim loop passes False only
+          after a creator run in the same iteration created no work.
+        - ``input_ready`` must be True: neither the creator nor an evaluator
+          fires for a phase whose inputs are not ready. The interim loop has
+          no input-readiness ledger, so it passes True after its existing
+          prerequisite gates and creator attempt; .4 supplies the real gate.
+        - A drain requires no pending/active non-evaluator task, plus at
+          least one current-workflow non-evaluator task (the phase has had
+          work). A zero-creation attempt (``empty_creation=True``, set only
+          by a caller that has just run the creator and seen zero creations)
+          also counts as a drain, including for a phase with no prior tasks.
+        - At most one live evaluator task per phase; a consumed evaluator is
+          never revived, so the next drain creates a fresh task_uid.
+        - Controller-owned phases (``dynamic_kind`` set, or
+          ``task_creation_mode == "finding_validation"``) never get one, and
+          evaluator tasks are excluded from every ``has work`` check here.
+        - Never called at plan creation; plan rebuilds cannot duplicate a
+          live evaluator because this function refuses when one exists.
+        """
+
+        if phase.terminal_status is not None:
+            return None
+        if next((item for item in plan.phases if item.id == phase.id), None) is None:
+            return None
+        if _is_controller_owned_phase(phase):
+            return None
+        if not input_ready or creator_eligible:
+            return None
+        phase_tasks = current_workflow_tasks(self.state.list_tasks(phase=phase.id))
+        non_evaluator_tasks = _non_evaluator_tasks(phase_tasks)
+        if not non_evaluator_tasks and not empty_creation:
+            return None
+        if any(task.status in {"pending", "active"} for task in non_evaluator_tasks):
+            return None
+        if self._live_phase_evaluator_task(phase.id) is not None:
+            return None
+        existing_uids = {task.task_uid for task in self.state.list_tasks(phase=phase.id)}
+        uid = str(task_uid or "").strip()
+        while not uid or uid in existing_uids:
+            uid = f"phase-evaluator-{phase.id}-{uuid.uuid4().hex[:12]}"
+        task = Task(
+            task_uid=uid,
+            title=f"Evaluate phase: {phase.title}",
+            objective=(
+                "Controller-owned phase evaluation: decide whether this phase "
+                "should continue or receive a terminal verdict."
+            ),
+            acceptance=self._phase_evaluator_acceptance_contract(phase),
+            phase=phase.id,
+            status="pending",
+            kind=EVALUATOR_TASK_KIND,
+            priority=EVALUATOR_PRIORITY,
+            recovery_context={
+                "phase_evaluator": True,
+                "controller_owned": True,
+                "phase_evaluator_empty_creation": bool(empty_creation),
+            },
+        )
+        stored = self.state.store_task(task)
+        self._log_workflow(
+            "created phase evaluator task=%s phase=%s empty_creation=%s",
+            uid,
+            self._phase_label(phase),
+            bool(empty_creation),
+        )
+        self._emit_workflow_event({
+            "type": "phase_evaluator_task_created",
+            "phase": phase.id,
+            "task_uid": uid,
+            "empty_creation": bool(empty_creation),
+        })
+        return stored
+
+    def _run_phase_evaluator_task(self, plan: OperationPlan, phase: PlanPhase, task: Task) -> None:
+        """Dispatch one evaluator task directly, bypassing executor acceptance.
+
+        Calls :meth:`_evaluate_phase` (including the terminal-decision
+        guard), then consumes the task as done regardless of the decision.
+        Terminal decisions mark the phase; a ``continue`` after an empty
+        creation with no new non-evaluator work forces ``partial_failure``
+        so an exhausted drain cannot loop on evaluator tasks.
+        """
+
+        self._emit_task_started(task)
+        decision = self._evaluate_phase(plan, phase)
+        updated = self.state.mark_task(task, "done", decision.reason)
+        self._emit_task_done(updated)
+        if decision.status in TERMINAL_PLAN_STATUSES:
+            self._log_workflow(
+                "phase evaluator marking phase=%s status=%s reason=%s",
+                self._phase_label(phase),
+                decision.status,
+                self._short(decision.reason),
+            )
+            previous_signature = self._plan_signature(plan)
+            updated_plan = self._mark_phase(plan, phase.id, decision.status)
+            self._emit_plan_output("updated", updated_plan, previous_signature)
+            return
+        if decision.status != "continue":
+            self._log_workflow(
+                "phase evaluator returned non-terminal status=%s; leaving phase open phase=%s",
+                decision.status,
+                self._phase_label(phase),
+            )
+            return
+        if bool(task.recovery_context.get("phase_evaluator_empty_creation")) and not _non_evaluator_tasks(
+            self.state.list_tasks(phase=phase.id, status=["pending", "active"])
+        ):
+            self._log_workflow(
+                "phase evaluator continue after empty creation with no new work; "
+                "forcing partial_failure phase=%s",
+                self._phase_label(phase),
+            )
+            previous_signature = self._plan_signature(plan)
+            updated_plan = self._mark_phase(plan, phase.id, "partial_failure")
+            self._emit_plan_output("updated", updated_plan, previous_signature)
+
     def _evaluate_phase(self, plan: OperationPlan, phase: PlanPhase) -> WorkflowDecision:
         return self._evaluate_phase_with_policy(plan, phase)
 
@@ -17830,8 +18604,6 @@ applicability or a finding, and published proof of concepts must not be executed
         self,
         plan: OperationPlan,
         phase: PlanPhase,
-        *,
-        hard_cap: float | None = None,
     ) -> WorkflowDecision:
         # Reconcile persisted replacement chains before asking the evaluator. This lets a
         # resumed operation close a phase whose previously failed task has already been
@@ -17840,16 +18612,12 @@ applicability or a finding, and published proof of concepts must not be executed
         try:
             data = self._run_json_text_agent(
                 "phase_evaluator",
-                self._phase_evaluator_prompt(plan, phase, hard_cap=hard_cap),
+                self._phase_evaluator_prompt(plan, phase),
                 self._phase_evaluator_tools(),
                 self._phase_evaluator_system_prompt(),
                 data_validator=lambda payload: self._validate_evaluator_decision_payload(
                     payload,
-                    allowed=(
-                        EVALUATOR_PLAN_STATUSES
-                        if hard_cap is not None
-                        else ("continue", *EVALUATOR_PLAN_STATUSES)
-                    ),
+                    allowed=("continue", *EVALUATOR_PLAN_STATUSES),
                 ),
                 evaluator_fallback_context={
                     "phase_id": phase.id,
@@ -17857,17 +18625,18 @@ applicability or a finding, and published proof of concepts must not be executed
                 },
                 raise_on_evaluator_failure=True,
             )
-            allowed = EVALUATOR_PLAN_STATUSES if hard_cap is not None else ("continue", *EVALUATOR_PLAN_STATUSES)
-            decision = self._decision_from_data(data, allowed=allowed)
+            decision = self._decision_from_data(
+                data, allowed=("continue", *EVALUATOR_PLAN_STATUSES)
+            )
         except (WorkflowInvariantError, PromptInputTooLarge, ContextWindowOverflowException) as error:
-            return self._phase_evaluator_fallback(phase, error, hard_cap=hard_cap)
+            return self._phase_evaluator_fallback(phase, error)
         # The evaluator does not mutate tasks, but run this again immediately before
         # terminal guarding so every decision observes the same effective task state.
         self._reconcile_superseded_tasks(phase.id)
         decision = self._guard_phase_terminal_decision(
             phase,
             decision,
-            context=(f"phase budget hard cap {hard_cap:.2f}%" if hard_cap is not None else "phase evaluation"),
+            context="phase evaluation",
         )
         self._log_workflow(
             "phase evaluator decision phase=%s status=%s reason=%s",
@@ -17881,15 +18650,13 @@ applicability or a finding, and published proof of concepts must not be executed
         self,
         phase: PlanPhase,
         error: WorkflowInvariantError | PromptInputTooLarge | ContextWindowOverflowException,
-        *,
-        hard_cap: float | None = None,
     ) -> WorkflowDecision:
         """Classify durable phase state when evaluation output or input capacity is unavailable."""
 
         bounded_error = self._short(error, 500)
         fingerprint = hashlib.sha256(str(error).encode("utf-8", errors="replace")).hexdigest()
         self._reconcile_superseded_tasks(phase.id)
-        decision, status_counts = self._classify_phase_from_durable_state(phase, hard_cap=hard_cap)
+        decision, status_counts = self._classify_phase_from_durable_state(phase)
         decision = self._guard_phase_terminal_decision(phase, decision, context="phase evaluator fallback")
         status = decision.status
         classification_reason = decision.reason
@@ -17927,12 +18694,10 @@ applicability or a finding, and published proof of concepts must not be executed
     def _classify_phase_from_durable_state(
         self,
         phase: PlanPhase,
-        *,
-        hard_cap: float | None = None,
     ) -> tuple[WorkflowDecision, Counter[str]]:
         """Classify a phase from persisted task and candidate state without model inference."""
 
-        tasks = current_workflow_tasks(self.state.list_tasks(phase=phase.id))
+        tasks = _non_evaluator_tasks(current_workflow_tasks(self.state.list_tasks(phase=phase.id)))
         status_counts = Counter(task.status for task in tasks)
         if status_counts.get("blocked", 0):
             status = "blocked"
@@ -17952,9 +18717,6 @@ applicability or a finding, and published proof of concepts must not be executed
         else:
             status = "partial_failure"
             classification_reason = "no actionable work remains but the phase has incomplete task outcomes"
-        if status == "continue" and hard_cap is not None:
-            status = "partial_failure"
-            classification_reason = "actionable phase tasks remain after the mandatory phase budget cap"
         return WorkflowDecision(status=status, reason=classification_reason), status_counts
 
     def _guard_phase_terminal_decision(
@@ -17970,20 +18732,20 @@ applicability or a finding, and published proof of concepts must not be executed
             return decision
         actionable = [
             task
-            for task in self.state.list_tasks(status=["active", "pending"])
+            for task in _non_evaluator_tasks(self.state.list_tasks(status=["active", "pending"]))
             if task.phase <= phase.id
         ]
         phase_failures = [
             task
-            for task in self.state.list_tasks(phase=phase.id)
+            for task in _non_evaluator_tasks(self.state.list_tasks(phase=phase.id))
             if task.status in {"partial_failure", "blocked"}
         ]
         prior_incomplete_phases = [
             item
             for item in self.state.get_plan().phases
-            if item.id < phase.id and item.status in {"partial_failure", "blocked"}
+            if item.id < phase.id and item.terminal_status in {"partial_failure", "blocked"}
         ]
-        phase_tasks = current_workflow_tasks(self.state.list_tasks(phase=phase.id))
+        phase_tasks = _non_evaluator_tasks(current_workflow_tasks(self.state.list_tasks(phase=phase.id)))
         phase_has_work = bool(phase_tasks)
         explicit_empty_candidate_phase = (
             decision.status == "not_applicable"
@@ -18023,44 +18785,6 @@ applicability or a finding, and published proof of concepts must not be executed
         )
         return WorkflowDecision(status=effective_status, reason=reason)
 
-    def _phase_budget_cap(self, plan: OperationPlan, phase: PlanPhase) -> float:
-        """Return the dependency-aware mandatory budget boundary for a plan phase."""
-
-        return float(self._phase_budget_cap_context(plan, phase)["effective_cap"])
-
-    def _phase_budget_cap_context(self, plan: OperationPlan, phase: PlanPhase) -> dict[str, Any]:
-        """Extend an immediate producer through its candidate-dependent consumer's normal boundary."""
-
-        denominator = max(1, plan.total_phases)
-        base_cap = max(1, phase.id) / denominator * 100
-        ordered = sorted(plan.phases, key=lambda item: item.id)
-        phase_index = next((index for index, item in enumerate(ordered) if item.id == phase.id), -1)
-        next_phase = ordered[phase_index + 1] if 0 <= phase_index < len(ordered) - 1 else None
-        unresolved_candidates = [
-            record
-            for record in self.state.list_finding_records()
-            if not str(record.get("resolution") or "").strip()
-        ]
-        extended = bool(
-            next_phase
-            and next_phase.status == "pending"
-            and _phase_semantically_requires_finding_candidates(next_phase)
-            and not _phase_semantically_requires_finding_candidates(phase)
-            and not unresolved_candidates
-        )
-        effective_cap = (
-            max(base_cap, max(1, next_phase.id) / denominator * 100)
-            if extended and next_phase is not None
-            else base_cap
-        )
-        return {
-            "base_cap": base_cap,
-            "effective_cap": effective_cap,
-            "extended": extended,
-            "dependent_phase_id": next_phase.id if extended and next_phase is not None else None,
-            "extension_reason": "future_phase_requires_finding_candidates" if extended else "",
-        }
-
     @staticmethod
     def _evaluator_repair_from_data(data: dict[str, Any]) -> dict[str, Any]:
         """Return the evaluator's protocol-neutral, controller-routable repair request."""
@@ -18092,87 +18816,6 @@ applicability or a finding, and published proof of concepts must not be executed
         if kind == "execution" and not normalized_gaps and not receipt_gaps:
             raise WorkflowInvariantError("task evaluator execution repair requires evidence_gaps")
         return {"kind": kind, "evidence_gaps": normalized_gaps, "execution_receipt_gaps": receipt_gaps}
-
-    def _close_phase_at_hard_cap(
-        self,
-        plan: OperationPlan,
-        phase: PlanPhase,
-        progress: float,
-        phase_cap: float,
-    ) -> OperationPlan:
-        """Stop phase work at its budget boundary, classify it, and advance."""
-
-        active_tasks = self.state.list_tasks(phase=phase.id, status=["active"])
-        cap_context = self._phase_budget_cap_context(plan, phase)
-        unresolved_candidate_count = len([
-            record
-            for record in self.state.list_finding_records()
-            if not str(record.get("resolution") or "").strip()
-        ])
-        for active_task in active_tasks:
-            reason = (
-                f"Phase budget hard cap reached at {progress:.2f}% (cap {phase_cap:.2f}%); "
-                "task deferred until continuation"
-            )
-            self._log_workflow(
-                "deferring active task at phase hard cap task=%s progress=%.2f cap=%.2f",
-                self._task_label(active_task),
-                progress,
-                phase_cap,
-            )
-            deferred_task = self.state.defer_task(active_task, reason)
-            self._emit_task_deferred(deferred_task)
-
-        self._emit_workflow_event({
-            "type": "phase_hard_cap",
-            "phase": phase.id,
-            "progress": progress,
-            "cap": phase_cap,
-            "base_cap": cap_context["base_cap"],
-            "effective_cap": cap_context["effective_cap"],
-            "cap_extended": cap_context["extended"],
-            "dependent_phase_id": cap_context["dependent_phase_id"],
-            "extension_reason": cap_context["extension_reason"],
-            "deferred_task_count": len(active_tasks),
-            "unresolved_candidate_count": unresolved_candidate_count,
-        })
-        cap_attributes = {
-            "workflow.event.name": "phase_hard_cap",
-            "workflow.phase.id": int(phase.id),
-            "workflow.phase_cap.progress": float(progress),
-            "workflow.phase_cap.base": float(cap_context["base_cap"]),
-            "workflow.phase_cap.effective": float(cap_context["effective_cap"]),
-            "workflow.phase_cap.extended": bool(cap_context["extended"]),
-            "workflow.phase_cap.dependent_phase_id": int(cap_context["dependent_phase_id"] or 0),
-            "workflow.phase_cap.extension_reason": str(cap_context["extension_reason"]),
-        }
-        try:
-            tracer = otel_trace.get_tracer(__name__)
-            with tracer.start_as_current_span("phase_hard_cap", attributes=cap_attributes):
-                pass
-        except Exception:
-            logger.debug("Failed to emit phase hard cap trace span", exc_info=True)
-
-        decision, status_counts = self._classify_phase_from_durable_state(phase, hard_cap=phase_cap)
-        self._emit_workflow_event({
-            "type": "phase_durable_state_classification",
-            "phase": phase.id,
-            "status": decision.status,
-            "reason": decision.reason,
-            "task_status_counts": dict(sorted(status_counts.items())),
-            "hard_cap": phase_cap,
-        })
-
-        self._log_workflow(
-            "marking capped phase=%s status=%s reason=%s",
-            self._phase_label(phase),
-            decision.status,
-            self._short(decision.reason),
-        )
-        previous_signature = self._plan_signature(plan)
-        updated_plan = self._mark_phase(plan, phase.id, decision.status)
-        self._emit_plan_output("updated", updated_plan, previous_signature)
-        return updated_plan
 
     @staticmethod
     def _task_evaluator_artifact_refs(task: Task, acceptance_results: list[Any]) -> list[str]:
@@ -18370,7 +19013,8 @@ applicability or a finding, and published proof of concepts must not be executed
 
     def _phase_review_context(self, phase_id: int) -> str:
         """Freeze detailed records outside the initial prompt; inspection is optional."""
-        tasks = current_workflow_tasks(self.state.list_tasks(phase=phase_id))
+        # Evaluator tasks are controller bookkeeping, not assessed work.
+        tasks = _non_evaluator_tasks(current_workflow_tasks(self.state.list_tasks(phase=phase_id)))
         records = [
             {"task": task.to_dict(), "acceptance_results": [
                 result.to_dict() for result in self.state.list_task_acceptance_results(task.task_uid)
@@ -18433,6 +19077,13 @@ Return only the requested JSON decision, with at most three concrete evidence ga
     def _phase_evaluator_system_prompt(self) -> str:
         system_prompt = self._evaluator_system_prompt()
         termination_policy = str(getattr(self.runtime, "termination_policy", "") or "").strip()
+        if self._is_ctf_mode() and "CTF MODE OVERLAY" not in termination_policy:
+            try:
+                overlay = get_module_loader().load_ctf_overlay_prompt("termination_policy")
+            except Exception:
+                overlay = ""
+            if overlay.strip():
+                termination_policy = f"{termination_policy}\n\n{overlay}" if termination_policy else overlay
         if not termination_policy:
             return system_prompt
         return f"{system_prompt}\n\n## Module Termination Policy\n{termination_policy}"
@@ -19962,6 +20613,7 @@ evidence, or restate the plan. Return only the structured payload.{finding_conte
             return self._expand_authentication_comparisons(self.state.get_plan(), phase, tasks, existing)
 
         return build_create_tasks_submitter(
+            phase_id=phase.id,
             prompt_token_limit=getattr(self.runtime, "prompt_token_limit", 48_000),
             coverage_item_ids=batch.item_ids if batch.snapshot_ref else None,
             hypothesis_source_task_uids_by_item_id=batch.hypothesis_source_task_uids,
@@ -20167,50 +20819,6 @@ evidence, or restate the plan. Return only the structured payload.{finding_conte
             return False
         system_prompt = self._remove_tool_guide_from_prompt(self.runtime.system_prompt)
         return any(batch.item_ids for batch in self._task_creation_batches(plan, phase, system_prompt))
-
-    def _should_evaluate_phase(self, phase: PlanPhase) -> bool:
-        pending = self.state.list_tasks(phase=phase.id, status=["pending", "active"])
-        if not pending:
-            phase_tasks = current_workflow_tasks(self.state.list_tasks(phase=phase.id))
-            self._log_workflow(
-                "phase evaluation trigger phase=%s reason=no_pending_or_active has_tasks=%s",
-                self._phase_label(phase),
-                bool(phase_tasks),
-            )
-            return bool(phase_tasks)
-        checkpoint = self._consume_crossed_checkpoint()
-        if checkpoint:
-            if any(task.kind in VALIDATION_TASK_KINDS for task in pending):
-                self._log_workflow(
-                    "phase evaluation deferred phase=%s reason=pending_finding_validation checkpoint=%s",
-                    self._phase_label(phase),
-                    checkpoint,
-                )
-                return False
-            self._log_workflow(
-                "phase evaluation deferred phase=%s reason=pending_tasks checkpoint=%s pending=%s",
-                self._phase_label(phase),
-                checkpoint,
-                len(pending),
-            )
-            return False
-        return False
-
-    def _consume_crossed_checkpoint(self) -> int | None:
-        """Record and return the highest newly crossed budget checkpoint, if any.
-
-        Checkpoints are workflow control signals, not prompt instructions. When
-        one is crossed, the controller asks the phase evaluator whether to keep
-        spending budget on the current phase before activating more pending work.
-        Existing active tasks still run first.
-        """
-
-        progress = float(self.runtime.callback_handler.get_budget_progress())
-        crossed = [band for band in CHECKPOINT_BANDS if progress >= band and band not in self._crossed_checkpoints]
-        if not crossed:
-            return None
-        self._crossed_checkpoints.update(crossed)
-        return crossed[-1]
 
     @staticmethod
     def _validate_taxonomy_annotation_response(data: dict[str, Any]) -> None:
@@ -21777,8 +22385,11 @@ Set `technique_contexts` to explicit activity identifiers: reconnaissance, hypot
 vulnerability_verification, execution, or analysis. These control technique trigger recommendations.
 Set `task_creation_mode` explicitly: standard for ordinary work, snapshot_dependent for frozen-inventory work,
 hypothesis_dependent for comprehensive testing of every completed hypothesis from an earlier hypothesis-producing
-phase, finding_dependent for work that creates tasks from persisted candidates, and finding_validation when Python
-owns the candidate verification tasks. A finding_validation phase must not use generic task creation.
+phase, finding_dependent for work that creates tasks from persisted candidates, finding_validation when Python
+owns the candidate verification tasks, and objective_dependent for CTF flag-confirmation work that creates tasks
+from persisted objective candidates (or, when no candidates exist yet, only once every prior phase is terminal).
+A finding_validation phase must not use generic task creation. Use objective_dependent only in CTF mode; in other
+modules, objective-confirmation work is standard.
 Every finding-dependent phase must follow a finding_validation phase that can verify its candidate inputs. Do not place
 exploit-chain, correlation, impact-composition, or other finding-dependent work before its required validation phase.
 
@@ -21845,11 +22456,11 @@ uses a frozen snapshot of that inventory; later discoveries become follow-up wor
 {termination_policy_section}
 
 Return JSON exactly:
-{{\"objective\": string, \"constraints\": [string], \"current_phase\": 1, \"phases\": [{{
-  \"id\": int, \"title\": string, \"status\": \"pending\", \"criteria\": string,
+{{\"objective\": string, \"constraints\": [string], \"phases\": [{{
+  \"id\": int, \"title\": string, \"criteria\": string,
   \"produces_hypotheses\": boolean,
   \"requires_finding_candidates\": boolean,
-  \"task_creation_mode\": \"standard|snapshot_dependent|hypothesis_dependent|finding_dependent|finding_validation\",
+  \"task_creation_mode\": \"standard|snapshot_dependent|hypothesis_dependent|finding_dependent|finding_validation|objective_dependent\",
   \"controller_owned_phase_kind\": \"\",
   \"provided_workstreams\": [string]
 }}]}}.
@@ -21904,7 +22515,8 @@ Approve only when the draft:
   states how the finite inventory is produced and frozen;
 - follows the required plan schema; and
 - sets `produces_hypotheses` true only for detailed hypothesis-generation phases and false otherwise; and
-- assigns each phase a task_creation_mode consistent with its structured dependencies and controller ownership; and
+- assigns each phase a task_creation_mode consistent with its structured dependencies and controller ownership,
+  including objective_dependent for CTF flag-confirmation phases only; and
 - places a finding_validation phase before every finding-dependent phase that consumes verified findings; and
 - excludes specific tools and every report, executive-summary, findings-consolidation, evidence-consolidation, or
   equivalent post-processing phase, regardless of its title;
@@ -21974,11 +22586,11 @@ retain their evidence and coverage outcomes, and document any omitted inapplicab
 {json.dumps(feedback, indent=2)}
 
 Return JSON exactly:
-{{"objective": string, "constraints": [string], "current_phase": 1, "phases": [{{
-  "id": int, "title": string, "status": "pending", "criteria": string,
+{{"objective": string, "constraints": [string], "phases": [{{
+  "id": int, "title": string, "criteria": string,
   "produces_hypotheses": boolean,
   "requires_finding_candidates": boolean,
-  "task_creation_mode": "standard|snapshot_dependent|hypothesis_dependent|finding_dependent|finding_validation",
+  "task_creation_mode": "standard|snapshot_dependent|hypothesis_dependent|finding_dependent|finding_validation|objective_dependent",
   "controller_owned_phase_kind": "",
   "provided_workstreams": [string]
 }}]}}.
@@ -21988,8 +22600,17 @@ Output only the revised plan:
 
     def _module_termination_policy_section(self) -> str:
         """Return module completion policy context for operation planning roles."""
+
         policy = str(getattr(self.runtime, "termination_policy", "") or "").strip()
-        if not policy:
+        overlay = ""
+        if self._is_ctf_mode():
+            try:
+                overlay = get_module_loader().load_ctf_overlay_prompt("termination_policy")
+            except Exception:
+                overlay = ""
+            if overlay and "CTF MODE OVERLAY" in overlay and "CTF MODE OVERLAY" not in policy:
+                overlay = f"\n\n{overlay}"
+        if not policy and not overlay.strip():
             return ""
         return f"""## Module Completion Policy
 The following policy is trusted module guidance. Use it to shape plan phases and measurable criteria; do not execute it
@@ -21997,7 +22618,7 @@ while planning.
 
 {self._workspace_access_guidance()}
 
-{policy}"""
+{policy}{overlay}"""
 
     @staticmethod
     def _credential_execution_guidance(
@@ -22250,7 +22871,7 @@ while planning.
             "objective": plan.objective,
             "targets": [target.to_dict() for target in plan.targets
                         if task.target_scope == "all" or target.target_id in task.target_ids],
-            "current_phase": phase.id,
+            "phase_id": phase.id,
         }, sort_keys=True)
 
     @staticmethod
@@ -22953,6 +23574,22 @@ the task explicitly tests that difference.
             if record.get("finding_uid") and str(record.get("resolution") or "").strip() == "verified"
         ]
 
+    def _objective_candidate_uids(self) -> list[str]:
+        """Return persisted objective-candidate UIDs for input-readiness checks."""
+
+        client = getattr(self.state, "client", None)
+        list_candidates = getattr(client, "list_objective_candidates", None) if client is not None else None
+        if not callable(list_candidates):
+            return []
+        try:
+            records = list_candidates(self.state.operation_id)
+        except Exception:
+            return []
+        if not isinstance(records, (list, tuple)):
+            return []
+        return [str(record.get("candidate_uid")) for record in records
+                if isinstance(record, dict) and record.get("candidate_uid")]
+
     def _task_creator_finding_context(self, phase: PlanPhase | None = None) -> str:
         """Return compact controller-approved finding ownership for task creation."""
 
@@ -23394,8 +24031,8 @@ Return JSON only: {{"status":"done|partial_failure|blocked","reason": string,"in
 ## Acceptance guardrails: plan constraints
 {plan.constraints_to_toon()}
 
-## Context only: active phase
-{json.dumps({"id": phase.id, "title": phase.title, "status": phase.status})}
+## Context only: assigned phase
+{json.dumps({"id": phase.id, "title": phase.title, "terminal_status": phase.terminal_status or "unevaluated"}) }
 
 ## Task history
 {self._task_prompt_history_context(phase.id, task)}
@@ -23446,16 +24083,8 @@ Return JSON only: {{"status":"done|partial_failure|blocked","reason": string,"in
         self,
         plan: OperationPlan,
         phase: PlanPhase,
-        *,
-        hard_cap: float | None = None,
     ) -> str:
-        if hard_cap is None:
-            status_contract = '"continue|done|partial_failure|blocked"'
-            budget_policy = ""
-        else:
-            status_contract = '"done|partial_failure|blocked"'
-            budget_policy = """\nThe phase has reached its mandatory budget cap. Further phase work is prohibited. You must return a
-terminal classification; `continue` is invalid.\n"""
+        status_contract = '"continue|done|partial_failure|blocked"'
         return f"""Review existing evidence and classify the active phase; do not perform phase work, execute tasks, pursue
 the operation objective, modify artifacts, or gather new evidence. Apply the module termination policy only as decision
 criteria. Optional read_artifact and search_artifact inspect supplied evaluation files only.
@@ -23472,11 +24101,10 @@ inaccessible, and not assessed; cite confirmed absent or inaccessible evidence d
 Apply this precedence table exactly:
 - `done`: every applicable phase criterion is terminal and evidence-backed.
 - `blocked`: a concrete external prerequisite, authorization, or capability prevents progress.
-- `partial_failure`: useful evidence exists, but a hard cap, unresolved non-runnable work, or evidenced guardrail
+- `partial_failure`: useful evidence exists, but unresolved non-runnable work or an evidenced guardrail
   violation prevents further phase work now.
-- `continue`: only when runnable pending work remains, no hard cap applies, and no concrete blocker prevents it.
+- `continue`: only when runnable pending work remains and no concrete blocker prevents it.
 Do not return `continue` merely because work is incomplete when the task history shows it cannot proceed.
-{budget_policy}
 
 ## Structured task roles and coverage
 {self._phase_mapping_review_contract(phase.id)}
@@ -26596,7 +27224,8 @@ tools and durable evidence before relying on it."""
     def _phase_acceptance_ledger(self, phase_id: int) -> str:
         """Render every effective task and criterion without duplicating full acceptance records."""
 
-        tasks = current_workflow_tasks(self.state.list_tasks(phase=phase_id))
+        # Evaluator tasks are controller bookkeeping, not assessed work.
+        tasks = _non_evaluator_tasks(current_workflow_tasks(self.state.list_tasks(phase=phase_id)))
         rows = []
         acceptance_counts: Counter[str] = Counter()
         for task in tasks:

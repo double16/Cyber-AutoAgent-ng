@@ -15,7 +15,7 @@ possible, so parse with `JSONDecoder.raw_decode`, not a whole-line parse).
 | Work | `task_started` / `task_done` counts, `workflow_activity` counts | New work in this window only. |
 | Errors | `error` events, `Traceback` lines, ` - ERROR - ` plain lines | ≥3 new error lines in one window is an error-burst alert. Individual tool failures are not forensic issues (see forensics skill). |
 | Termination | `operation_terminated` / `operation_finalized` events | Always an alert; includes `termination_reason`, `assessment_complete`, and `workflow_coverage_summary`. |
-| DB counts | SQLite online-backup snapshot + `PRAGMA integrity_check` gate | `plans.current_phase/total_phases/assessment_complete`, `tasks` status counts, `finding_records` count. Unavailable → log-only, never fatal. |
+| DB counts | SQLite online-backup snapshot + `PRAGMA integrity_check` gate | `plans.total_phases/assessment_complete`, `tasks` status counts, `finding_records` count. Unavailable → log-only, never fatal. |
 
 ## Quiet
 

@@ -30,7 +30,7 @@ TASK_STATUSES = {"active", "pending", "done", "partial_failure", "blocked", "sup
 
 
 def _scalar_valid(field: str, value: Any) -> bool:
-    if field in {"phase", "current_phase", "total_phases"}:
+    if field in {"phase", "total_phases"}:
         return isinstance(value, int) and value > 0
     if field == "status":
         return value in TASK_STATUSES
@@ -59,7 +59,7 @@ def inspect_record(row: sqlite3.Row, table: str, operation_id: str) -> tuple[dic
     scalars = (
         TASK_SCALAR_FIELDS
         if table == "tasks"
-        else ("objective", "current_phase", "total_phases", "assessment_complete")
+        else ("objective", "total_phases", "assessment_complete")
     )
     damaged.extend(field for field in scalars if not _scalar_valid(field, row[field]))
     if table == "tasks" and row["target_scope"] == "subset" and not decoded.get("target_ids"):
@@ -74,7 +74,7 @@ def _snapshot_fields(table: str, snapshot: dict[str, Any], operation_id: str) ->
         value = plan.to_dict()
         return {
             "plan_data": value,
-            **{key: value[key] for key in ("objective", "current_phase", "total_phases", "assessment_complete")},
+            **{key: value[key] for key in ("objective", "total_phases", "assessment_complete")},
         }
     task = Task.from_obj(snapshot)
     values = task.to_dict()

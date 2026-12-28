@@ -204,15 +204,14 @@ def query_db_summary(db_path: Path, logical_target: str, operation_id: str) -> d
             summary: dict = {"available": True}
             if table_exists(check, "plans"):
                 row = check.execute(
-                    "SELECT current_phase, total_phases, assessment_complete "
+                    "SELECT total_phases, assessment_complete "
                     "FROM plans WHERE logical_target=? AND operation_id=?",
                     (logical_target, operation_id),
                 ).fetchone()
                 if row:
                     summary["plan"] = {
-                        "current_phase": row[0],
-                        "total_phases": row[1],
-                        "assessment_complete": row[2],
+                        "total_phases": row[0],
+                        "assessment_complete": row[1],
                     }
             if table_exists(check, "tasks"):
                 rows = check.execute(
@@ -408,7 +407,7 @@ def render_digest(digest: dict) -> str:
     if digest["db"].get("available"):
         plan = digest["db"].get("plan") or {}
         lines.append(
-            f"DB: phase {plan.get('current_phase')}/{plan.get('total_phases')} "
+            f"DB: {plan.get('total_phases')} phases "
             f"assessment_complete={plan.get('assessment_complete')} "
             f"tasks={digest['db'].get('tasks_by_status', {})} findings={digest['db'].get('finding_records')}"
         )

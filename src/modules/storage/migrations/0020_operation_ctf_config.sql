@@ -1,0 +1,3 @@
+ALTER TABLE operations ADD COLUMN ctf_mode INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE operations ADD COLUMN flag_format TEXT;
+ALTER TABLE operations ADD COLUMN flag_length INTEGER;

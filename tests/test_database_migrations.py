@@ -35,6 +35,9 @@ def test_packaged_migrations_create_schema_once(tmp_path):
         credential_task_authorization_columns = {
             row[1] for row in conn.execute("PRAGMA table_info(credential_task_authorizations)")
         }
+        plan_columns = {row[1] for row in conn.execute("PRAGMA table_info(plans)")}
+        operation_columns = {row[1] for row in conn.execute("PRAGMA table_info(operations)")}
+    assert {"ctf_mode", "flag_format", "flag_length"}.issubset(operation_columns)
     assert applied == [
         (1, "0001_initial_schema.sql"),
         (2, "0002_operation_model_metrics.sql"),
@@ -52,16 +55,24 @@ def test_packaged_migrations_create_schema_once(tmp_path):
         (14, "0014_techniques.sql"),
         (15, "0015_technique_use_context.sql"),
         (16, "0016_technique_generation_version.sql"),
+        (17, "0017_drop_plans_current_phase.sql"),
+        (18, "0018_task_priority.sql"),
+        (19, "0019_phase_creation_ledger.sql"),
+        (20, "0020_operation_ctf_config.sql"),
     ]
+    assert "current_phase" not in plan_columns
+    assert {"logical_target", "operation_id", "objective", "total_phases"}.issubset(plan_columns)
     assert {
         "operations", "plans", "tasks", "operation_model_metrics", "finding_evidence_receipts",
         "credential_records", "credential_status_events", "credential_usage_records", "mfa_challenges",
         "credential_rotation_requests",
         "authentication_flow_records",
         "credential_task_authorizations",
+        "phase_creation_ledger",
     }.issubset(tables)
     assert "correction_categories" in metric_columns
     assert "auth_context" in task_columns
+    assert "priority" in task_columns
     assert "task_uid" in mfa_challenge_columns
     assert {"staged_credential_id", "completed_at"}.issubset(rotation_columns)
     assert {"logical_target", "operation_id", "task_uid", "credential_id", "authorization_kind"}.issubset(
@@ -92,7 +103,7 @@ def test_concurrent_startup_applies_each_migration_once(tmp_path):
 
     assert results == [None, None]
     with closing(sqlite3.connect(db_path)) as conn, conn:
-        assert conn.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0] == 16
+        assert conn.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0] == 20
 
 
 def test_technique_use_context_migration_preserves_existing_feedback(tmp_path, monkeypatch):
@@ -305,3 +316,39 @@ def test_worker_authorization_migration_preserves_existing_permissions(tmp_path,
                 ("target", "op", "bad-task", credential["credential_id"], "unknown", "now"),
             )
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+
+
+def test_task_priority_migrates_existing_database_with_default(tmp_path, monkeypatch):
+    db_path = str(tmp_path / "legacy-task-priority.db")
+    packaged_migrations = SQLiteMigrationRunner._load_migrations()
+    legacy_migrations = [migration for migration in packaged_migrations if migration[0] < 18]
+    monkeypatch.setattr(SQLiteMigrationRunner, "_load_migrations", staticmethod(lambda: legacy_migrations))
+    SQLiteMigrationRunner(db_path).migrate()
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        assert "priority" not in {row[1] for row in conn.execute("PRAGMA table_info(tasks)")}
+        conn.execute(
+            "INSERT INTO operations(logical_target, operation_id, created_at) VALUES ('target', 'op', 'now')"
+        )
+        conn.execute(
+            "INSERT INTO tasks(logical_target, task_uid, operation_id, acceptance_contract) "
+            "VALUES ('target', 'legacy-task', 'op', '{}')"
+        )
+    monkeypatch.setattr(SQLiteMigrationRunner, "_load_migrations", staticmethod(lambda: packaged_migrations))
+    SQLiteMigrationRunner(db_path).migrate()
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        assert "priority" in {row[1] for row in conn.execute("PRAGMA table_info(tasks)")}
+        assert conn.execute("SELECT priority FROM tasks WHERE task_uid = 'legacy-task'").fetchone() == (100,)
+
+
+def test_plans_current_phase_drop_migrates_existing_database(tmp_path, monkeypatch):
+    db_path = str(tmp_path / "legacy-current-phase.db")
+    packaged_migrations = SQLiteMigrationRunner._load_migrations()
+    legacy_migrations = [migration for migration in packaged_migrations if migration[0] < 17]
+    monkeypatch.setattr(SQLiteMigrationRunner, "_load_migrations", staticmethod(lambda: legacy_migrations))
+    SQLiteMigrationRunner(db_path).migrate()
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        assert "current_phase" in {row[1] for row in conn.execute("PRAGMA table_info(plans)")}
+    monkeypatch.setattr(SQLiteMigrationRunner, "_load_migrations", staticmethod(lambda: packaged_migrations))
+    SQLiteMigrationRunner(db_path).migrate()
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        assert "current_phase" not in {row[1] for row in conn.execute("PRAGMA table_info(plans)")}

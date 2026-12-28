@@ -11,7 +11,7 @@ import time
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
 from strands.types.exceptions import MaxTokensReachedException
@@ -81,9 +81,8 @@ def test_restore_continuation_state_uses_persisted_objective_and_targets(tmp_pat
         operation_id,
         OperationPlan(
             objective="Assess the authenticated service",
-            current_phase=1,
             total_phases=1,
-            phases=[PlanPhase(1, "Recon", "active", "Map the service")],
+            phases=[PlanPhase(1, "Recon", criteria="Map the service")],
             targets=targets,
         ),
     )
@@ -196,6 +195,210 @@ def test_rerun_operation_evaluation_uses_persisted_objective_and_reports_failure
     assert emitted[-1]["metrics_skipped"] == 1
 
 
+def test_main_rejects_invalid_work_selection_env(monkeypatch, capsys):
+    monkeypatch.setenv("CYBER_WORK_SELECTION", "bogus")
+    monkeypatch.setattr(
+        cyberautoagent.sys,
+        "argv",
+        ["cyberautoagent", "--target", "example.com", "--objective", "test"],
+    )
+
+    with pytest.raises(SystemExit, match="2"):
+        cyberautoagent.main()
+    assert "CYBER_WORK_SELECTION" in capsys.readouterr().err
+
+
+def test_main_accepts_work_selection_flag_and_exports_it(monkeypatch, tmp_path):
+    reset_failed_mock = Mock(return_value=(1, 1))
+    reset_phases_mock = Mock(return_value=(1, (2,)))
+    latest = tmp_path / cyberautoagent.sanitize_target_name("example.com") / "OP_20260904_120000"
+    latest.mkdir(parents=True)
+    try:
+        _run_main_until_telemetry(
+            monkeypatch, tmp_path, ["--work-selection", "impact", "--reset-failed"],
+            reset_failed_mock, reset_phases_mock,
+        )
+        assert os.environ.get("CYBER_WORK_SELECTION") == "impact"
+    finally:
+        os.environ.pop("CYBER_WORK_SELECTION", None)
+
+
+def test_main_rejects_module_ctf(monkeypatch, capsys):
+    monkeypatch.setattr(
+        cyberautoagent.sys,
+        "argv",
+        ["cyberautoagent", "--target", "example.com", "--objective", "test", "--module", "ctf"],
+    )
+    with pytest.raises(SystemExit, match="2"):
+        cyberautoagent.main()
+    assert "--ctf" in capsys.readouterr().err
+
+
+def test_main_rejects_invalid_flag_format(monkeypatch, capsys):
+    monkeypatch.setattr(
+        cyberautoagent.sys,
+        "argv",
+        ["cyberautoagent", "--target", "example.com", "--objective", "test", "--ctf", "--flag-format", "([invalid"],
+    )
+    with pytest.raises(SystemExit, match="2"):
+        cyberautoagent.main()
+    assert "--flag-format" in capsys.readouterr().err
+
+
+def test_main_rejects_invalid_flag_length(monkeypatch, capsys):
+    monkeypatch.setattr(
+        cyberautoagent.sys,
+        "argv",
+        ["cyberautoagent", "--target", "example.com", "--objective", "test", "--ctf", "--flag-length", "0"],
+    )
+    with pytest.raises(SystemExit, match="2"):
+        cyberautoagent.main()
+    assert "--flag-length" in capsys.readouterr().err
+
+
+def test_ctf_env_is_documented_and_forwarded():
+    root = Path(__file__).resolve().parent.parent
+    env_example = (root / ".env.example").read_text(encoding="utf-8")
+    compose = (root / "docker" / "docker-compose.yml").read_text(encoding="utf-8")
+    assert "# CYBER_CTF=false" in env_example
+    assert "CYBER_CTF=${CYBER_CTF:-}" in compose
+    assert compose.index("CYBER_CTF=${CYBER_CTF:-}") > compose.index("CYBER_WORK_SELECTION=")
+
+
+def test_ctf_flag_env_vars_are_documented_and_forwarded():
+    root = Path(__file__).resolve().parent.parent
+    env_example = (root / ".env.example").read_text(encoding="utf-8")
+    compose = (root / "docker" / "docker-compose.yml").read_text(encoding="utf-8")
+    readme = (root / "README.md").read_text(encoding="utf-8")
+    assert "# CYBER_FLAG_FORMAT=" in env_example
+    assert "# CYBER_FLAG_LENGTH=" in env_example
+    assert "CYBER_FLAG_FORMAT=${CYBER_FLAG_FORMAT:-}" in compose
+    assert "CYBER_FLAG_LENGTH=${CYBER_FLAG_LENGTH:-}" in compose
+    assert "| `CYBER_FLAG_FORMAT`" in readme
+    assert "| `CYBER_FLAG_LENGTH`" in readme
+
+
+def test_main_continue_ctf_preserves_persisted_flag_config(monkeypatch, tmp_path):
+    """--continue --ctf without flag arguments must not erase persisted flag config."""
+    server_config = SimpleNamespace(
+        output=SimpleNamespace(base_dir=str(tmp_path)),
+        llm=SimpleNamespace(model_id="test-model", temperature=0.0, max_tokens=100, top_p=None),
+        embedding=SimpleNamespace(model_id="test-embedding"),
+    )
+    fake_manager = SimpleNamespace(
+        get_server_config=Mock(return_value=server_config),
+        get_mcp_config=Mock(return_value=SimpleNamespace(enabled=False, connections=[])),
+        get_default_region=Mock(return_value="us-east-1"),
+        get_provider=Mock(return_value="bedrock"),
+    )
+    persisted = {"ctf_mode": True, "flag_format": r"ZZ-\d+", "flag_length": 6}
+    store = MagicMock()
+    store.get_operation_ctf_config.return_value = persisted
+    store.set_operation_ctf_config.reset_mock()
+    monkeypatch.setattr(cyberautoagent, "get_config_manager", lambda: fake_manager)
+    monkeypatch.setattr(cyberautoagent, "setup_logging", Mock(return_value=Mock()))
+    monkeypatch.setattr(cyberautoagent, "ensure_workspace_marker_files", Mock())
+    monkeypatch.setattr(cyberautoagent, "restore_continuation_state", Mock(return_value=("test", None)))
+    monkeypatch.setattr(cyberautoagent, "create_application_store", Mock(return_value=store))
+    monkeypatch.setattr(cyberautoagent, "get_application_database_path", lambda _cfg: str(tmp_path / "app.db"))
+    monkeypatch.setattr(cyberautoagent, "update_latest_output_pointer", Mock(return_value=SimpleNamespace(success=False, pointer_path="", message="")))
+    monkeypatch.setattr(cyberautoagent, "setup_telemetry", Mock(side_effect=_StopAfterReset))
+    monkeypatch.setenv("CYBER_AGENT_OUTPUT_DIR", str(tmp_path))
+    for name in ("CYBER_CTF", "CYBER_FLAG_FORMAT", "CYBER_FLAG_LENGTH"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(cyberautoagent.sys, "argv", [
+        "cyberautoagent", "--target", "example.com", "--objective", "test",
+        "--region", "us-east-1", "--output-dir", str(tmp_path),
+        "--continue", "OP_PERSISTED", "--ctf",
+    ])
+    with pytest.raises(_StopAfterReset):
+        cyberautoagent.main()
+    store.set_operation_ctf_config.assert_called_once_with(
+        "OP_PERSISTED", ctf_mode=True, flag_format=r"ZZ-\d+", flag_length=6,
+    )
+
+
+def _mock_continue_ctf_main_with_empty_env(monkeypatch, tmp_path):
+    """Mock main() for a continuation with CTF env vars set but empty.
+
+    Docker Compose forwards the CTF variables as `${VAR:-}`, so they are
+    present-but-empty when unset; empty values must count as unset.
+    """
+    server_config = SimpleNamespace(
+        output=SimpleNamespace(base_dir=str(tmp_path)),
+        llm=SimpleNamespace(model_id="test-model", temperature=0.0, max_tokens=100, top_p=None),
+        embedding=SimpleNamespace(model_id="test-embedding"),
+    )
+    fake_manager = SimpleNamespace(
+        get_server_config=Mock(return_value=server_config),
+        get_mcp_config=Mock(return_value=SimpleNamespace(enabled=False, connections=[])),
+        get_default_region=Mock(return_value="us-east-1"),
+        get_provider=Mock(return_value="bedrock"),
+    )
+    persisted = {"ctf_mode": True, "flag_format": r"ZZ-\d+", "flag_length": 6}
+    store = MagicMock()
+    store.get_operation_ctf_config.return_value = persisted
+    store.set_operation_ctf_config.reset_mock()
+    monkeypatch.setattr(cyberautoagent, "get_config_manager", lambda: fake_manager)
+    monkeypatch.setattr(cyberautoagent, "setup_logging", Mock(return_value=Mock()))
+    monkeypatch.setattr(cyberautoagent, "ensure_workspace_marker_files", Mock())
+    monkeypatch.setattr(cyberautoagent, "restore_continuation_state", Mock(return_value=("test", None)))
+    monkeypatch.setattr(cyberautoagent, "create_application_store", Mock(return_value=store))
+    monkeypatch.setattr(cyberautoagent, "get_application_database_path", lambda _cfg: str(tmp_path / "app.db"))
+    monkeypatch.setattr(
+        cyberautoagent, "update_latest_output_pointer",
+        Mock(return_value=SimpleNamespace(success=False, pointer_path="", message="")),
+    )
+    monkeypatch.setattr(cyberautoagent, "setup_telemetry", Mock(side_effect=_StopAfterReset))
+    monkeypatch.setenv("CYBER_AGENT_OUTPUT_DIR", str(tmp_path))
+    for name in ("CYBER_CTF", "CYBER_FLAG_FORMAT", "CYBER_FLAG_LENGTH"):
+        monkeypatch.setenv(name, "")
+    return store
+
+
+def test_main_continue_preserves_persisted_ctf_with_empty_env(monkeypatch, tmp_path):
+    """Plain --continue with empty CTF env vars must inherit persisted CTF config."""
+    store = _mock_continue_ctf_main_with_empty_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(cyberautoagent.sys, "argv", [
+        "cyberautoagent", "--target", "example.com", "--objective", "test",
+        "--region", "us-east-1", "--output-dir", str(tmp_path),
+        "--continue", "OP_PERSISTED",
+    ])
+    with pytest.raises(_StopAfterReset):
+        cyberautoagent.main()
+    # Inheritance only reads persisted config; it must not rewrite it as
+    # ctf_mode=False / flag_format=None / flag_length=None.
+    store.get_operation_ctf_config.assert_called_once_with("OP_PERSISTED")
+    store.set_operation_ctf_config.assert_not_called()
+
+
+def test_main_continue_ctf_preserves_persisted_flag_config_with_empty_env(monkeypatch, tmp_path):
+    """--continue --ctf with empty CTF env vars must not erase persisted flag config."""
+    store = _mock_continue_ctf_main_with_empty_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(cyberautoagent.sys, "argv", [
+        "cyberautoagent", "--target", "example.com", "--objective", "test",
+        "--region", "us-east-1", "--output-dir", str(tmp_path),
+        "--continue", "OP_PERSISTED", "--ctf",
+    ])
+    with pytest.raises(_StopAfterReset):
+        cyberautoagent.main()
+    store.set_operation_ctf_config.assert_called_once_with(
+        "OP_PERSISTED", ctf_mode=True, flag_format=r"ZZ-\d+", flag_length=6,
+    )
+
+
+def test_work_selection_env_is_documented_and_forwarded():
+    root = Path(__file__).resolve().parent.parent
+    env_example = (root / ".env.example").read_text(encoding="utf-8")
+    compose = (root / "docker" / "docker-compose.yml").read_text(encoding="utf-8")
+    assert "# CYBER_WORK_SELECTION=auto" in env_example
+    assert "CYBER_WORK_SELECTION=${CYBER_WORK_SELECTION:-}" in compose
+    # Forwarded next to the other workflow settings, not in an unrelated service.
+    assert compose.index("CYBER_WORK_SELECTION=${CYBER_WORK_SELECTION:-}") > compose.index(
+        "CYBER_WORKFLOW_PLAN_REFINEMENT_ITERATIONS"
+    )
+
+
 def test_restore_continuation_state_warns_when_database_missing(tmp_path):
     logger = Mock()
     objective, restored = cyberautoagent.restore_continuation_state(
@@ -220,7 +423,6 @@ def test_reset_continuation_failed_work_resets_persisted_operation(tmp_path):
         operation_id,
         OperationPlan(
             objective="Assess service",
-            current_phase=1,
             total_phases=1,
             phases=[PlanPhase(1, "Recon", "partial_failure")],
         ),
@@ -236,9 +438,8 @@ def test_reset_continuation_failed_work_resets_persisted_operation(tmp_path):
     assert counts == (0, 1)
     reset = store.get_plan(operation_id)
     assert reset is not None
-    assert reset.current_phase == 1
     assert reset.assessment_complete is False
-    assert reset.phases[0].status == "active"
+    assert reset.phases[0].terminal_status is None
 
 
 def test_reset_continuation_failed_work_handles_empty_reset(monkeypatch, tmp_path):
@@ -302,7 +503,6 @@ def test_reset_continuation_phases_archives_selected_phase_tasks(tmp_path):
         operation_id,
         OperationPlan(
             objective="Assess service",
-            current_phase=2,
             total_phases=2,
             phases=[PlanPhase(1, "Recon", "done"), PlanPhase(2, "Validate", "done")],
             assessment_complete=True,
@@ -664,14 +864,14 @@ def test_cli_metrics_and_workflow_summary_cover_empty_state_and_task_failures(mo
     assert callback.process_metrics.call_count == 0
     assert cyberautoagent.extract_last_assistant_text(42) == ""
 
-    phase = SimpleNamespace(id=1, title="Recon", status="active")
+    phase = SimpleNamespace(id=1, title="Recon", terminal_status=None)
     state = SimpleNamespace(list_tasks=Mock(side_effect=RuntimeError("store unavailable")))
     monkeypatch.setattr(cyberautoagent, "get_memory_client", lambda **_kwargs: state)
     assert cyberautoagent._workflow_coverage_summary(SimpleNamespace(phases=[phase])) == [
         {
             "phase_id": 1,
             "title": "Recon",
-            "status": "active",
+            "terminal_status": "unevaluated",
             "task_count": 0,
             "task_status_counts": {},
             "archived_replanned_task_count": 0,
@@ -748,7 +948,7 @@ def test_terminal_policy_covers_successful_tools_and_text_limit():
 
 
 def test_cli_workflow_coverage_summary_excludes_replanned_tasks(monkeypatch):
-    phase = SimpleNamespace(id=6, title="Impact", status="done")
+    phase = SimpleNamespace(id=6, title="Impact", terminal_status="done")
     state = SimpleNamespace(
         list_tasks=Mock(
             return_value=[
@@ -763,7 +963,7 @@ def test_cli_workflow_coverage_summary_excludes_replanned_tasks(monkeypatch):
         {
             "phase_id": 6,
             "title": "Impact",
-            "status": "done",
+            "terminal_status": "done",
             "task_count": 1,
             "task_status_counts": {"done": 1},
             "archived_replanned_task_count": 1,
@@ -772,7 +972,7 @@ def test_cli_workflow_coverage_summary_excludes_replanned_tasks(monkeypatch):
 
 
 def test_final_termination_uses_filtered_workflow_coverage(monkeypatch):
-    phase = SimpleNamespace(id=6, title="Impact", status="done")
+    phase = SimpleNamespace(id=6, title="Impact", terminal_status="done")
     plan = SimpleNamespace(phases=[phase], assessment_complete=False)
     state = SimpleNamespace(
         get_active_plan=lambda: plan,
@@ -828,9 +1028,8 @@ def test_restore_continuation_state_preserves_explicit_objective(tmp_path):
         operation_id,
         OperationPlan(
             objective="Persisted objective",
-            current_phase=1,
             total_phases=1,
-            phases=[PlanPhase(1, "Recon", "active", "Map the service")],
+            phases=[PlanPhase(1, "Recon", criteria="Map the service")],
         ),
     )
 

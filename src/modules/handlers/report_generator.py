@@ -1361,7 +1361,7 @@ def _validate_report_consistency(
         for phase in phase_rows
         if isinstance(phase, dict)
         and isinstance(phase.get("phase_id"), int)
-        and str(phase.get("status") or "") not in {"done", "not_applicable"}
+        and str(phase.get("terminal_status") or "") not in {"done", "not_applicable"}
     ]
     if completion_status.get("assessment_complete") and incomplete_phase_ids:
         errors.append("Assessment was marked complete while one or more phases were incomplete.")
@@ -2064,7 +2064,7 @@ def _compact_next_steps_source(
                 for key in (
                     "phase_id",
                     "title",
-                    "status",
+                    "terminal_status",
                     "inventory_item_count",
                     "assessed_item_count",
                     "omitted_item_count",
@@ -2104,7 +2104,7 @@ def _format_operation_plan(plan: Any) -> str:
             continue
         phase_id = _markdown_table_cell(phase.get("id") or "—")
         title = _markdown_table_cell(phase.get("title") or phase.get("name") or "Unnamed phase")
-        status = _markdown_table_cell(phase.get("status") or "Not recorded")
+        status = _markdown_table_cell(phase.get("terminal_status") or "unevaluated")
         criteria = _markdown_table_cell(phase.get("criteria") or "Not recorded")
         lines.append(f"| {phase_id} | {status} | **{title}:** {criteria} |")
     return "\n".join(lines) if len(lines) > 2 else "No operation plan phases were recorded."
@@ -3207,7 +3207,7 @@ def _apply_next_steps_budget_scope(
     phase_coverage = source.get("phase_coverage", [])
     phase_coverage = phase_coverage if isinstance(phase_coverage, list) else []
     incomplete = not bool(completion_status.get("assessment_complete")) or any(
-        isinstance(phase, dict) and str(phase.get("status") or "") not in {"done", "not_applicable"}
+        isinstance(phase, dict) and str(phase.get("terminal_status") or "") not in {"done", "not_applicable"}
         for phase in phase_coverage
     )
     if not incomplete:
@@ -3251,7 +3251,7 @@ def _next_steps_fallback(
     incomplete_phases = [
         phase
         for phase in phase_coverage
-        if isinstance(phase, dict) and str(phase.get("status") or "") not in {"done", "not_applicable"}
+        if isinstance(phase, dict) and str(phase.get("terminal_status") or "") not in {"done", "not_applicable"}
     ]
     incomplete = not bool(completion_status.get("assessment_complete")) or bool(incomplete_phases)
     coverage_gaps: list[str] = []
@@ -3264,7 +3264,7 @@ def _next_steps_fallback(
     for phase in incomplete_phases:
         phase_id = phase.get("phase_id", "unknown")
         title = str(phase.get("title") or "Unnamed phase")
-        status = str(phase.get("status") or "incomplete").replace("_", " ")
+        status = str(phase.get("terminal_status") or "unevaluated").replace("_", " ")
         counts = phase.get("task_status_counts", {})
         counts = counts if isinstance(counts, dict) else {}
         count_text = ", ".join(f"{value} {key}" for key, value in sorted(counts.items()))
@@ -3931,6 +3931,7 @@ def _assemble_security_assessment_report(
     has_observations: bool,
     report_parts_files: list[str],
     model_metrics: dict[str, Any],
+    ctf_status_block: str | None = None,
 ) -> str:
     """Combine report parts and append deterministic operation metadata."""
     report_filename = filename or os.path.join(output_path, "security_assessment_report.md")
@@ -3955,6 +3956,9 @@ def _assemble_security_assessment_report(
             completion_notice,
         ]
     )
+    if ctf_status_block:
+        parts.append(ctf_status_block)
+        parts.append("\n")
     for part_file in report_parts_files:
         with open(part_file, encoding="utf-8") as part_file_handle:
             parts.extend([part_file_handle.read(), "\n\n"])
@@ -4191,6 +4195,10 @@ def generate_deterministic_fallback_report(
                 f"- **Confidence:** {metadata.get('confidence', 'N/A')}\n"
                 f"- **Reason:** {metadata.get('validation_reason') or metadata.get('summary') or 'Not recorded'}\n\n"
             )
+    if _report_ctf_mode(config_params, operation_id):
+        ctf_block = _ctf_flag_status_block(operation_id)
+        if ctf_block:
+            parts.append(_PAGE_BREAK + ctf_block)
     if observations:
         parts.append(_PAGE_BREAK + '<a name="observations-and-discoveries"></a>\n## OBSERVATIONS AND DISCOVERIES\n\n')
         parts.extend(_format_observation(item, index) + "\n" for index, item in enumerate(observations))
@@ -4230,7 +4238,7 @@ def _fallback_sections_from_operation_snapshot(snapshot: dict[str, Any]) -> dict
     plan = snapshot.get("plan") if isinstance(snapshot.get("plan"), dict) else {}
     phase_rows = plan.get("phases") if isinstance(plan.get("phases"), list) else []
     phase_coverage = "\n".join(
-        f"- Phase {item.get('id')}: {item.get('title')} — {item.get('status')}"
+        f"- Phase {item.get('id')}: {item.get('title')} — {item.get('terminal_status') or 'unevaluated'}"
         for item in phase_rows if isinstance(item, dict)
     ) or "No phase coverage data was retained."
     return {
@@ -4447,6 +4455,27 @@ def generate_security_report(
             if module_report_prompt
             else "Apply general security assessment best practices focusing on common vulnerability patterns."
         )
+        ctf_status_block: str | None = None
+        if _report_ctf_mode(config_params, operation_id):
+            try:
+                from modules.prompts import get_module_loader as _fresh_module_loader
+
+                _overlay_loader = _fresh_module_loader()
+                overlay_report = _overlay_loader.load_ctf_overlay_prompt("report")
+                overlay_finding = _overlay_loader.load_ctf_overlay_prompt(
+                    "report_agent_finding_executive"
+                )
+            except Exception:
+                overlay_report = ""
+                overlay_finding = ""
+            if overlay_report:
+                module_guidance = f"{module_guidance}\n\n{overlay_report}"
+            if overlay_finding:
+                module_report_agent_finding_system_prompt = (
+                    f"{module_report_agent_finding_system_prompt}\n\n{overlay_finding}"
+                    if module_report_agent_finding_system_prompt else overlay_finding
+                )
+            ctf_status_block = _ctf_flag_status_block(operation_id)
         completion_guidance = _completion_status_guidance(completion_status)
         completion_notice = _completion_status_notice(completion_status)
 
@@ -4899,6 +4928,7 @@ Finding narrative context:
             has_observations=has_observations,
             report_parts_files=report_parts_files,
             model_metrics=model_metrics,
+            ctf_status_block=ctf_status_block,
         )
 
         logger.info("Final combined report generated: %s", filename)
@@ -5088,6 +5118,59 @@ def _sanitize_mermaid_diagrams(text: str) -> str:
 
     # Match ```mermaid ... ``` blocks
     return _RE_MERMAID_BLOCK.sub(process_mermaid_block, text)
+
+
+def _report_ctf_mode(config_params: dict[str, Any] | None, operation_id: str | None = None) -> bool:
+    """Return whether a report should use the CTF overlay (config, env, or persisted)."""
+
+    if isinstance(config_params, dict) and isinstance(config_params.get("ctf_mode"), bool):
+        return bool(config_params["ctf_mode"])
+    from modules.modes.ctf.config import resolve_ctf_mode
+
+    if resolve_ctf_mode(None):
+        return True
+    if operation_id:
+        try:
+            from modules.tools.memory import _get_database_store
+
+            getter = getattr(_get_database_store(), "get_operation_ctf_config", None)
+            persisted = getter(operation_id) if callable(getter) else None
+            if isinstance(persisted, dict):
+                return bool(persisted.get("ctf_mode"))
+        except Exception:
+            return False
+    return False
+
+
+def _ctf_flag_status_block(operation_id: str) -> str:
+    """Render redacted flag-capture status from persisted candidates only.
+
+    Flag values are never rendered; only candidate identifiers, resolutions,
+    validation outcomes, and confidence are shown. Python owns this status.
+    """
+
+    try:
+        from modules.tools.memory import _get_database_store
+
+        list_candidates = getattr(_get_database_store(), "list_objective_candidates", None)
+        if not callable(list_candidates):
+            return ""
+        records = list_candidates(operation_id)
+    except Exception:
+        return ""
+    if not isinstance(records, (list, tuple)) or not records:
+        return "## Flag Capture Status\n\nNo flag candidates were recorded for this operation.\n"
+    lines = ["## Flag Capture Status", ""]
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        candidate_uid = str(record.get("candidate_uid") or "")
+        validation = record.get("validation_data") if isinstance(record.get("validation_data"), dict) else {}
+        outcome = str(validation.get("outcome") or record.get("resolution") or "pending_validation")
+        confidence = validation.get("confidence")
+        confidence_text = f", confidence {confidence}" if isinstance(confidence, int) else ""
+        lines.append(f"- Candidate `{candidate_uid}`: {outcome}{confidence_text}. Flag values are redacted.")
+    return "\n".join(lines) + "\n"
 
 
 def _get_module_report_prompt(module_name: str | None) -> str | None:
@@ -5897,7 +5980,7 @@ def build_report_sections(
             phase_row = {
                 "phase_id": phase.id,
                 "title": phase.title,
-                "status": phase.status,
+                "terminal_status": phase.terminal_status or "unevaluated",
                 "task_status_counts": dict(sorted(phase_state["task_status_counts"].items())),
                 "archived_replanned_task_count": sum(
                     1 for task in archived_replanned_tasks if task.phase == phase.id
@@ -5906,7 +5989,7 @@ def build_report_sections(
                 "assessed_item_count": len(assessed_items),
                 "omitted_item_count": len(expected_items - assessed_items),
             }
-            if phase.status == "not_applicable":
+            if phase.terminal_status == "not_applicable":
                 phase_row["status_reason"] = "No finding candidates required validation."
             phase_coverage.append(phase_row)
 

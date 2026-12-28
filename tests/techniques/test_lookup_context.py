@@ -15,7 +15,7 @@ from modules.techniques.documents import TechniqueDocument
 @pytest.mark.parametrize("module,filename,phase,kind,observation", [
     ("code_security", "source-to-sink.md", "analysis", "symbol", "Controlled input reaches a bound SQL parameter"),
     ("context_navigator", "read-only-context.md", "reconnaissance", "host", "Configuration declares a dependency"),
-    ("ctf", "evidence-hypotheses.md", "hypothesis_generation", "challenge", "An input changes recorded behavior"),
+    ("ctf-overlay", "evidence-hypotheses.md", "hypothesis_generation", "challenge", "An input changes recorded behavior"),
     ("threat_emulation", "marker-emulation.md", "execution", "trace", "Authorized marker and telemetry are defined"),
     ("web", "jwt-verification.md", "hypothesis_generation", "endpoint", "A captured response contains a token"),
 ])
@@ -23,7 +23,10 @@ def test_real_module_guidance_reuses_with_local_context_and_durable_feedback(
     scripted_service, module, filename, phase, kind, observation,
 ):
     state = scripted_service
-    path = Path("src/modules/operation_plugins") / module / "techniques" / filename
+    if module == "ctf-overlay":
+        path = Path("src/modules/modes/ctf/techniques") / filename
+    else:
+        path = Path("src/modules/operation_plugins") / module / "techniques" / filename
     document = TechniqueDocument(path.read_text())
     revision = state.service.store.publish(document, f"module:{module}:{filename}", f"module:{module}")
     context = LookupContext(

@@ -77,7 +77,6 @@ class PlanPhaseOutput(StrictStructuredOutput):
     id: int
     title: str
     produces_hypotheses: bool
-    status: str = "pending"
     criteria: str = ""
     requires_finding_candidates: bool = False
     task_creation_mode: Literal[
@@ -86,6 +85,7 @@ class PlanPhaseOutput(StrictStructuredOutput):
         "hypothesis_dependent",
         "finding_dependent",
         "finding_validation",
+        "objective_dependent",
     ] = "standard"
     controller_owned_phase_kind: str = ""
     provided_workstreams: list[str] = Field(default_factory=list)
@@ -100,7 +100,6 @@ class PlanOutput(StrictStructuredOutput):
 
     objective: str
     constraints: list[str] = Field(default_factory=list)
-    current_phase: int = 1
     phases: list[PlanPhaseOutput] = Field(min_length=1)
 
 

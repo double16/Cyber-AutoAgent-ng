@@ -674,6 +674,19 @@ export class PythonExecutionService extends EventEmitter {
         '--memory-mode', config.memoryMode || 'operation',
       ];
 
+      if (config.workSelection) {
+        args.push('--work-selection', config.workSelection);
+      }
+      if (config.ctfMode) {
+        args.push('--ctf');
+      }
+      if (config.flagFormat) {
+        args.push('--flag-format', config.flagFormat);
+      }
+      if (config.flagLength) {
+        args.push('--flag-length', String(config.flagLength));
+      }
+
       if (config.budgetMaxTokens) {
         args.push('--max-tokens', String(config.budgetMaxTokens));
       }

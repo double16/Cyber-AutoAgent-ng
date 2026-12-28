@@ -8,6 +8,16 @@ from typing import Any, Literal
 from strands import ToolContext
 
 
+def _resolve_phase(memory: Any, phase: int | None) -> int:
+    if phase is not None:
+        return phase
+    try:
+        resolved = memory._earliest_non_terminal_phase_id(memory._get_active_plan())
+    except ValueError:
+        return 1
+    return resolved or 1
+
+
 def active_task_message(
     memory: Any,
     active_task: Any | None = None,
@@ -60,17 +70,22 @@ def store_plan(memory: Any, plan: Any, tool_context: ToolContext = None) -> str:
         )
 
     prev_plan = client.get_active_plan(user_id=user_id)
+    def _verdict_signature(plan):
+        return tuple((phase.id, phase.terminal_status) for phase in plan.phases)
+
     if (
         not plan_obj.assessment_complete
         and prev_plan
-        and plan_obj.current_phase != prev_plan.current_phase
+        and _verdict_signature(plan_obj) != _verdict_signature(prev_plan)
         and tool_context
         and tool_context.agent
         and hasattr(tool_context.agent, "callback_handler")
     ):
         active_task, _activated = client.get_or_activate_next_task_in_phase(
             user_id=user_id,
-            phase=prev_plan.current_phase,
+            phase=_resolve_phase(memory, None) if not prev_plan else (
+                memory._earliest_non_terminal_phase_id(prev_plan) or prev_plan.phases[0].id
+            ),
         )
         budget_progress = getattr(tool_context.agent.callback_handler, "get_budget_progress", lambda: 0)()
         if active_task and budget_progress < 90:
@@ -91,7 +106,7 @@ def list_uncompleted_tasks(memory: Any, phase: int | None = None) -> str:
     client = memory._ensure_memory_client()
     user_id = memory._user_id()
     try:
-        current_phase = phase if phase is not None else memory._get_plan_current_phase()
+        current_phase = _resolve_phase(memory, phase)
         return memory.Task.list_to_toon(
             client.list_tasks(user_id=user_id, phase=current_phase, status=["pending", "active"])
         )
@@ -102,7 +117,7 @@ def list_uncompleted_tasks(memory: Any, phase: int | None = None) -> str:
 def activate_next_task_message(memory: Any, phase: int) -> str:
     client = memory._ensure_memory_client()
     task, activated = client.get_or_activate_next_task_in_phase(user_id=memory._user_id(), phase=phase)
-    return active_task_message(memory, task, activated, current_phase=phase)
+    return active_task_message(memory, task, activated)
 
 
 def mark_task_done(
@@ -115,7 +130,7 @@ def mark_task_done(
     client = memory._ensure_memory_client()
     user_id = memory._user_id()
     try:
-        current_phase = phase if phase is not None else memory._get_plan_current_phase()
+        current_phase = _resolve_phase(memory, phase)
     except ValueError:
         return active_task_message(memory)
 
@@ -129,4 +144,4 @@ def mark_task_done(
         new_status_reason=reason,
         task_uid=task_uid,
     )
-    return active_task_message(memory, next_active, next_active is not None, updated, current_phase=current_phase)
+    return active_task_message(memory, next_active, next_active is not None, updated)

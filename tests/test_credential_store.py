@@ -971,9 +971,8 @@ def _store_active_target_task(store, operation_id="op-1", target="https://app.ex
         operation_id,
         OperationPlan(
             objective="Assess application",
-            current_phase=1,
             total_phases=1,
-            phases=[PlanPhase(id=1, title="Testing", status="active")],
+            phases=[PlanPhase(id=1, title="Testing",)],
             targets=[OperationTarget(target_id="app", value=target, type="network")],
         ),
     )
@@ -1588,9 +1587,8 @@ def test_checkout_and_auth_context_bind_credentials_to_the_active_task_target(tm
     monkeypatch.setattr("modules.tools.credentials._operation_id", lambda: "op-1")
     plan = OperationPlan(
         objective="Assess application",
-        current_phase=1,
         total_phases=1,
-        phases=[PlanPhase(id=1, title="Testing", status="active")],
+        phases=[PlanPhase(id=1, title="Testing",)],
         targets=[OperationTarget(target_id="app", value="https://app.example.test", type="network")],
     )
     store.store_plan("op-1", plan)
@@ -1638,9 +1636,8 @@ def test_validation_tasks_reject_credential_ids_outside_their_frozen_binding(tmp
         "op-1",
         OperationPlan(
             objective="Assess application",
-            current_phase=1,
             total_phases=1,
-            phases=[PlanPhase(id=1, title="Verification", status="active")],
+            phases=[PlanPhase(id=1, title="Verification",)],
             targets=[OperationTarget(target_id="app", value="https://app.example.test", type="network")],
         ),
     )
@@ -1821,9 +1818,8 @@ def test_checkout_rejects_a_credential_outside_the_active_task_target(tmp_path, 
         "op-1",
         OperationPlan(
             objective="Assess application",
-            current_phase=1,
             total_phases=1,
-            phases=[PlanPhase(id=1, title="Testing", status="active")],
+            phases=[PlanPhase(id=1, title="Testing",)],
             targets=[OperationTarget(target_id="app", value="https://app.example.test", type="network")],
         ),
     )

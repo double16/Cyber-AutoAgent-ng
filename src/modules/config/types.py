@@ -277,6 +277,9 @@ class AgentConfig:
     memory_mode: Literal["shared", "operation"] = "operation"
     operation_mode: str = "execution"
     module: str = "web"
+    ctf_mode: bool = False
+    flag_format: str | None = None
+    flag_length: int | None = None
     bug_bounty_headers: dict[str, str] = field(default_factory=dict)
     mcp_connections: list[MCPConnection] = field(default_factory=list)
 

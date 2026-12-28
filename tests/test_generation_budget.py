@@ -446,7 +446,7 @@ def test_structured_reasoning_recovery_is_bounded_and_preserves_contract(kind, f
     )
     controller._emit_workflow_event = events.append
     contract = controller._plan_critic_prompt({
-        "objective": "assess", "constraints": ["authorized scope only"], "current_phase": 1,
+        "objective": "assess", "constraints": ["authorized scope only"],
         "phases": [{"title": "Inventory", "completion_criteria": ["Produce a bounded inventory"]}],
     }, ["Preserve negative controls"])
     if fail_twice:

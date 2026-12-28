@@ -1244,6 +1244,21 @@ def test_budget_minutes_progress_and_internal_step_tracking(monkeypatch):
     assert progress_event["progressPercent"] == handler.get_budget_progress()
 
 
+def test_budget_progress_fraction_is_untruncated(monkeypatch):
+    handler = make_handler()
+    handler.budget_max_duration = 0
+    handler.budget_max_tokens = 1000
+    handler.budget_max_cost = None
+    monkeypatch.setattr(
+        handler,
+        "_budgeted_usage_totals",
+        lambda: {"input_tokens": 709, "output_tokens": 0, "cost": 0.0},
+    )
+
+    assert handler.get_budget_progress() == 70
+    assert handler.get_budget_progress_fraction() == pytest.approx(0.709)
+
+
 def test_budget_progress_and_stop_include_report_reservation_for_tokens_and_cost(monkeypatch):
     handler = make_handler()
     handler.budget_max_duration = 0

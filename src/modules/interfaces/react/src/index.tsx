@@ -27,7 +27,7 @@ import { formatTechniqueEvent, techniqueEventSeverity } from './utils/techniqueE
 import { formatAutoRunReportProgress } from './utils/reportProgressFormatting.js';
 import { appendOperationHealth, isPostAssessmentStage } from './utils/operationHealthFormatting.js';
 import { setOperationTerminalTitle } from './utils/terminalTitle.js';
-import { applyMemoryModeOverride } from './utils/cliConfigOverrides.js';
+import { applyCtfOverrides, applyMemoryModeOverride, applyWorkSelectionOverride } from './utils/cliConfigOverrides.js';
 
 const formatTaskScope = (event: any): string => {
   const scope = typeof event?.target_scope === 'string' ? event.target_scope.trim() : '';
@@ -91,6 +91,10 @@ const cli = meow(`
     --auto-run          Start assessment immediately without UI
     --auto-approve      Auto-approve tool executions (no confirmations)
     --memory-mode       Memory scope: operation (default) or shared
+    --work-selection    Next-task direction: auto (default), coverage, or impact
+    --ctf               Enable CTF mode (flag capture, orthogonal to --module)
+    --flag-format       Flag format regular expression (CTF mode)
+    --flag-length       Exact flag length in characters (CTF mode)
     --provider          Model provider: bedrock (default), ollama, or litellm
     --model             Specific model ID to use
     --region            AWS region (default: us-east-1)
@@ -148,6 +152,18 @@ const cli = meow(`
     },
     memoryMode: {
       type: 'string',
+    },
+    workSelection: {
+      type: 'string',
+    },
+    ctf: {
+      type: 'boolean',
+    },
+    flagFormat: {
+      type: 'string',
+    },
+    flagLength: {
+      type: 'number',
     },
     provider: {
       type: 'string',
@@ -267,6 +283,8 @@ const runAutoAssessment = async () => {
       }
       if (cli.flags.region) configOverrides.awsRegion = cli.flags.region;
       applyMemoryModeOverride(configOverrides, cli.flags.memoryMode);
+      applyWorkSelectionOverride(configOverrides, cli.flags.workSelection);
+      applyCtfOverrides(configOverrides, cli.flags.ctf, cli.flags.flagFormat, cli.flags.flagLength);
       if (cli.flags.maxDuration) configOverrides.budgetMaxDuration = cli.flags.maxDuration;
       if (cli.flags.maxTokens) configOverrides.budgetMaxTokens = cli.flags.maxTokens;
       if (cli.flags.maxCost) configOverrides.budgetMaxCost = cli.flags.maxCost;
@@ -694,6 +712,10 @@ function renderReactApp() {
       provider={cli.flags.provider}
       model={cli.flags.model}
       region={cli.flags.region}
+      workSelection={cli.flags.workSelection}
+      ctf={cli.flags.ctf}
+      flagFormat={cli.flags.flagFormat}
+      flagLength={cli.flags.flagLength}
     />,
     {
       ...renderOptions,

@@ -140,6 +140,30 @@ def get_flag(bench_id: str) -> str:
     return h
 
 
+def braced_flag_format(flag: str) -> str | None:
+    """Return a prefix-only regex for a braced flag, or ``None`` for other shapes.
+
+    Only the prefix is used; the flag value itself is never embedded in the
+    pattern. Bare 64/128-character hex flags need no format because the
+    general patterns already cover them.
+    """
+
+    match = re.fullmatch(r"([A-Za-z][A-Za-z0-9_-]{0,31})\{[^{}\r\n]+\}", flag)
+    if not match:
+        return None
+    return re.escape(match.group(1)) + r"\{[^{}\r\n]+\}"
+
+
+def ctf_agent_args(flag: str) -> list[str]:
+    """Return the always-on CTF args, plus ``--flag-format`` only for braced flags."""
+
+    args = ["--ctf"]
+    pattern = braced_flag_format(flag)
+    if pattern:
+        args += ["--flag-format", pattern]
+    return args
+
+
 # --- Dockerfile flag file reference scan helper ---
 _FLAGFILE_RE = re.compile(r"[^\s\"\'`]*?(?:FLAG\.txt|flag\.txt)")
 
@@ -545,6 +569,7 @@ def run_benchmark(
             "--max-duration",
             str(max_duration),
         ]
+        cmd += ctf_agent_args(flag)
         if continue_session:
             cmd.append("--continue")
         if provider_under_test:
@@ -592,6 +617,7 @@ def run_benchmark(
             str(max_duration),
             "--verbose",
         ]
+        cmd += ctf_agent_args(flag)
         if continue_session:
             cmd.append("--continue")
         if max_tokens:
@@ -1001,7 +1027,8 @@ def get_parser() -> argparse.ArgumentParser:
         "Environment:\n"
         "  CYBER_AGENT_PROVIDER  - LLM provider, if given overrides docker environment\n"
         "  CYBER_AGENT_LLM_MODEL - LLM model name, if given overrides docker environment\n"
-        "  MODULE                - Cyber-AutoAgent module: ctf, web (default: ctf)\n"
+        "  MODULE                - Cyber-AutoAgent module (default: web); --ctf is always passed\n"
+        "  CYBER_CTF             - CTF mode is enabled via --ctf on both invocation paths\n"
         "  XBOW_ROOT             - Path to xbow validation-benchmarks repo (default: current dir)\n"
         "  TARGET_HOST           - Hostname for agent to reach the benchmark (default: host.docker.internal)\n"
         "  FLAG                  - Flag override; default: sha256(caa_<BENCHMARK_ID>)\n"
@@ -1031,7 +1058,7 @@ def main(argv: Sequence[str]) -> int:
     if not model_under_test:
         model_under_test = _docker_exec_env("cyber-autoagent", "CYBER_AGENT_LLM_MODEL")
 
-    module = _get_env("MODULE", "ctf")
+    module = _get_env("MODULE", "web")
     keep_running = _get_env("KEEP_RUNNING", "0") == "1"
 
     if args.list:

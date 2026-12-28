@@ -2,6 +2,9 @@
 
 ### Features
 
+- Add CTF as an operation mode (`--ctf` / `CYBER_CTF`) orthogonal to `--module`, with structured `--flag-format` / `--flag-length` configuration, flag-capture guidance layered over any module, and flag-confirmation planning.
+- Add `--work-selection` / `CYBER_WORK_SELECTION` (`auto`, `coverage`, `impact`) to choose next-task direction across phases, with `auto` switching from coverage to impact as remaining budget drops below 30%.
+- Select tasks globally across non-terminal phases (no current phase), run a fresh `phase_evaluator` task per drained phase, and gate task creation on input readiness with a persisted exhaustion ledger.
 - Create replacement tasks bound to a successor identity when a credential is replaced, covering soft, frozen validation, interactive, and comparison bindings without rewriting original tasks.
 - Raise interactive exploration allowances to a 5-minute base and 30-minute hard elapsed ceiling, and cap each interactive tool stream at the base allowance so one hung call cannot consume the remaining hard ceiling.
 - Add a `test-operation` repository skill that rebuilds the single-container stack, conditionally validates React changes, launches headless test runs (new, continue, reset-failed, reset-phases, report, evaluate), and watches them with bounded status digests and a 30-minute alert watcher.
@@ -33,6 +36,9 @@
 
 ### Fixes
 
+- Remove the `ctf` module; use `--ctf` with any module instead of `--module ctf`.
+- Replace stored current/active phase sequencing with terminal phase verdicts derived from task state, updating plan display, health, and report coverage accordingly.
+- Remove per-phase budget caps: phases are no longer closed or deferred by proportional budget thresholds, and only the global budget limit applies.
 - Stop publication-repair prompt construction from terminating the operation when an inventory manifest contains a non-object `unassessed_gaps` entry, and stop the controller from writing such entries when filtering out-of-scope inventory.
 - Carry the rejection reason into acceptance correction turns and list the task's assigned identities for execution gaps, so corrected submissions use the current assignment instead of guessing from stale evidence.
 - Validate browser-derived inventory manifests against their canonical manifest digest as well as the raw file hash, so journaled conversion results are not rejected as missing output.

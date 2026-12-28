@@ -462,7 +462,7 @@ def test_module_prompt_loader_find_module_dir_deep_search(tmp_path, monkeypatch)
 
 def test_built_in_modules_define_advisory_phase_contracts():
     root = Path(__file__).parent.parent / "src" / "modules" / "operation_plugins"
-    modules = ("code_security", "context_navigator", "ctf", "threat_emulation", "web", "web_recon")
+    modules = ("code_security", "context_navigator", "threat_emulation", "web", "web_recon")
 
     for module in modules:
         policy = (root / module / "termination_policy.md").read_text()
@@ -474,7 +474,7 @@ def test_built_in_modules_define_advisory_phase_contracts():
 
 def test_built_in_phase_contract_titles_have_one_primary_outcome():
     root = Path(__file__).parent.parent / "src" / "modules" / "operation_plugins"
-    modules = ("code_security", "context_navigator", "ctf", "threat_emulation", "web", "web_recon")
+    modules = ("code_security", "context_navigator", "threat_emulation", "web", "web_recon")
 
     for module in modules:
         policy = (root / module / "termination_policy.md").read_text()
@@ -487,21 +487,18 @@ def test_built_in_phase_contract_titles_have_one_primary_outcome():
         assert all("** &" not in line and "& **" not in line for line in phase_lines)
 
 
-def test_ctf_phase_contract_preserves_chain_evidence_and_flag_completion():
-    root = Path(__file__).parent.parent / "src" / "modules" / "operation_plugins"
-    policy = (root / "ctf" / "termination_policy.md").read_text()
+def test_ctf_overlay_phase_contract_preserves_chain_evidence_and_flag_completion():
+    from modules.modes.ctf.prompts import load_ctf_overlay_prompt
 
-    assert "Challenge Surface Mapping" in policy
-    assert "Generate Exploit Hypotheses from the Challenge Surface" in policy
-    assert "Exploit Chain Analysis" in policy
-    assert "Flag Retrieval and Confirmation" in policy
+    policy = load_ctf_overlay_prompt("termination_policy")
+
+    assert "flag-confirmation phase" in policy
+    assert "objective_dependent" in policy
+    assert "flag_path" in policy
+    assert "advisory, not forced" in policy
     assert "Coverage Closure" not in policy
-    assert "each prerequisite, transition, required server-side acceptance" in policy
-    assert "failed links" in policy
-    assert "failed links and alternative branches" in policy
-    assert "prerequisite, action, observed transition, and artifact" in policy
-    assert "direct single-step flag path does not require artificial" in policy
-    assert "chain records" in policy
+    assert "at least 80%" in policy
+    assert "input-ready only when objective candidates already exist" in policy
 
 
 def test_web_phase_contract_uses_distinct_industry_aligned_capabilities():
@@ -538,7 +535,7 @@ def test_finding_validation_precedes_finding_dependent_phase_contracts(module):
     assert policy.index("**Finding Validation**") < policy.index(dependent_phase)
 
 
-@pytest.mark.parametrize("module", ["web", "ctf", "code_security"])
+@pytest.mark.parametrize("module", ["web", "code_security"])
 def test_chain_phase_contracts_are_analytical_and_conditionally_applicable(module):
     root = Path(__file__).parent.parent / "src" / "modules" / "operation_plugins"
     policy = (root / module / "termination_policy.md").read_text()

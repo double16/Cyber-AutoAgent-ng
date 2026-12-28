@@ -205,6 +205,14 @@ export interface Config {
 
   // Memory Settings
   memoryMode: 'shared' | 'operation'; // Qdrant query scope
+  /** Next-task direction passed to Python as --work-selection; unset lets the Python default/env apply */
+  workSelection?: 'auto' | 'coverage' | 'impact';
+  /** CTF mode passed to Python as --ctf; unset lets the Python default/env apply */
+  ctfMode?: boolean;
+  /** Flag format regex passed to Python as --flag-format */
+  flagFormat?: string;
+  /** Exact flag length passed to Python as --flag-length */
+  flagLength?: number;
   keepMemory: boolean; // Keep memory data after operation completes
   qdrantUrl?: string; // Optional Qdrant service URL; local filesystem storage is the default
   qdrantApiKey?: string;

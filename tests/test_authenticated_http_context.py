@@ -35,9 +35,8 @@ def _activate_task(store: SQLiteApplicationStore, target: str) -> None:
         "OP_AUTH",
         OperationPlan(
             objective="Authenticate",
-            current_phase=1,
             total_phases=1,
-            phases=[PlanPhase(id=1, title="Authentication", status="active")],
+            phases=[PlanPhase(id=1, title="Authentication",)],
             targets=[OperationTarget(target_id="target", value=target, type="network")],
         ),
     )

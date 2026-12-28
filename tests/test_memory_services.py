@@ -30,7 +30,7 @@ from tests.helpers.acceptance import acceptance_dict, make_acceptance, task_prop
         (mod.NormalizedEvidenceStrategy, "negative-control", "differential"),
         (mod.NormalizedTaskStatus, "in progress", "active"),
         (mod.NormalizedTaskStatus, "replaced", "superseded"),
-        (mod.NormalizedPlanStatus, "N-A", "not_applicable"),
+        (mod.NormalizedTerminalPlanStatus, "N-A", "not_applicable"),
     ],
 )
 def test_shared_semantic_enum_normalization(adapter_type, alias, canonical):
@@ -45,7 +45,7 @@ def test_shared_semantic_enum_normalization(adapter_type, alias, canonical):
         mod.NormalizedFindingValidationOutcome,
         mod.NormalizedEvidenceStrategy,
         mod.NormalizedTaskStatus,
-        mod.NormalizedPlanStatus,
+        mod.NormalizedTerminalPlanStatus,
     ],
 )
 def test_shared_semantic_enum_normalization_keeps_unknown_values_invalid(adapter_type):
@@ -58,12 +58,11 @@ def test_sqlite_store_resets_failed_work_without_discarding_task_context(tmp_pat
     operation_id = "OP_RESET"
     plan = mod.OperationPlan(
         objective="Assess target",
-        current_phase=3,
         total_phases=3,
         phases=[
-            mod.PlanPhase(id=1, title="Recon", status="done"),
-            mod.PlanPhase(id=2, title="Validate", status="partial_failure"),
-            mod.PlanPhase(id=3, title="Close", status="blocked"),
+            mod.PlanPhase(id=1, title="Recon", terminal_status="done"),
+            mod.PlanPhase(id=2, title="Validate", terminal_status="partial_failure"),
+            mod.PlanPhase(id=3, title="Close", terminal_status="blocked"),
         ],
         assessment_complete=True,
     )
@@ -103,9 +102,8 @@ def test_sqlite_store_resets_failed_work_without_discarding_task_context(tmp_pat
     reset_plan, task_count, phase_count = store.reset_failed_work(operation_id)
 
     assert (task_count, phase_count) == (3, 2)
-    assert reset_plan.current_phase == 2
     assert reset_plan.assessment_complete is False
-    assert [phase.status for phase in reset_plan.phases] == ["done", "active", "pending"]
+    assert [phase.terminal_status for phase in reset_plan.phases] == ["done", None, None]
     tasks = {task.task_uid: task for task in store.get_tasks(operation_id)}
     assert tasks["failed"].status == "pending"
     assert "Prior reason: Response timed out" in tasks["failed"].status_reason
@@ -118,23 +116,56 @@ def test_sqlite_store_resets_failed_work_without_discarding_task_context(tmp_pat
     assert "Prior reason: Credentials unavailable" in tasks["blocked"].status_reason
 
 
+def test_sqlite_store_phase_creation_ledger_roundtrip_and_reset_clearing(tmp_path):
+    store = mod.SQLiteApplicationStore(str(tmp_path / "cyber_autoagent.db"), "logical-target")
+    operation_id = "OP_LEDGER"
+    plan = mod.OperationPlan(
+        objective="Assess target",
+        total_phases=2,
+        phases=[
+            mod.PlanPhase(id=1, title="Recon", terminal_status="partial_failure"),
+            mod.PlanPhase(id=2, title="Map"),
+        ],
+    )
+    store.store_plan(operation_id, plan)
+    failed = mod.Task(
+        task_uid="failed", title="Failed", objective="Run", acceptance=make_acceptance("failed"),
+        phase=1, status="partial_failure",
+    )
+    store.store_task(operation_id, failed)
+    assert store.get_phase_creation_attempt(operation_id, 1) is None
+    store.record_phase_creation_attempt(operation_id, 1, "fp-1", exhausted=True)
+    store.record_phase_creation_attempt(operation_id, 2, "fp-2", exhausted=False)
+    assert store.get_phase_creation_attempt(operation_id, 1) == ("fp-1", True)
+    assert store.get_phase_creation_attempt(operation_id, 2) == ("fp-2", False)
+    store.record_phase_creation_attempt(operation_id, 1, "fp-1b", exhausted=False)
+    assert store.get_phase_creation_attempt(operation_id, 1) == ("fp-1b", False)
+
+    _plan, _task_count, _phase_count = store.reset_failed_work(operation_id)
+    assert store.get_phase_creation_attempt(operation_id, 1) is None
+    assert store.get_phase_creation_attempt(operation_id, 2) == ("fp-2", False)
+
+    store.reset_phases_for_replan(operation_id, [2])
+    assert store.get_phase_creation_attempt(operation_id, 2) is None
+    store.clear_phase_creation_attempts(operation_id, [])
+    assert store.get_phase_creation_attempt(operation_id, 99) is None
+
+
 def test_sqlite_store_failed_work_reset_is_a_noop_without_failures(tmp_path):
     store = mod.SQLiteApplicationStore(str(tmp_path / "cyber_autoagent.db"), "logical-target")
     operation_id = "OP_NO_RESET"
     plan = mod.OperationPlan(
         objective="Assess target",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Recon", status="done")],
+        phases=[mod.PlanPhase(id=1, title="Recon", terminal_status="done")],
         assessment_complete=True,
     )
     store.store_plan(operation_id, plan)
 
     reset_plan, task_count, phase_count = store.reset_failed_work(operation_id)
 
-    assert reset_plan.current_phase == plan.current_phase
     assert reset_plan.assessment_complete == plan.assessment_complete
-    assert [phase.status for phase in reset_plan.phases] == ["done"]
+    assert [phase.terminal_status for phase in reset_plan.phases] == ["done"]
     assert (task_count, phase_count) == (0, 0)
 
 
@@ -143,12 +174,11 @@ def test_sqlite_store_replans_selected_phases_without_discarding_task_context(tm
     operation_id = "OP_REPLAN"
     plan = mod.OperationPlan(
         objective="Assess target",
-        current_phase=3,
         total_phases=3,
         phases=[
-            mod.PlanPhase(id=1, title="Recon", status="done"),
-            mod.PlanPhase(id=2, title="Map", status="done"),
-            mod.PlanPhase(id=3, title="Validate", status="active"),
+            mod.PlanPhase(id=1, title="Recon", terminal_status="done"),
+            mod.PlanPhase(id=2, title="Map", terminal_status="done"),
+            mod.PlanPhase(id=3, title="Validate",),
         ],
         assessment_complete=True,
     )
@@ -192,9 +222,8 @@ def test_sqlite_store_replans_selected_phases_without_discarding_task_context(tm
 
     assert task_count == 3
     assert selected_phase_ids == (2, 3)
-    assert reset_plan.current_phase == 2
     assert reset_plan.assessment_complete is False
-    assert [phase.status for phase in reset_plan.phases] == ["done", "active", "pending"]
+    assert [phase.terminal_status for phase in reset_plan.phases] == ["done", None, None]
     tasks = {task.task_uid: task for task in store.get_tasks(operation_id)}
     assert tasks["archived"].status == "replanned"
     assert "Archived for explicit phase replan from done." in tasks["archived"].status_reason
@@ -232,9 +261,8 @@ def test_sqlite_store_replan_rejects_unknown_phase_without_mutating_state(tmp_pa
     operation_id = "OP_REPLAN_INVALID"
     plan = mod.OperationPlan(
         objective="Assess target",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Recon", status="done")],
+        phases=[mod.PlanPhase(id=1, title="Recon", terminal_status="done")],
         assessment_complete=True,
     )
     store.store_plan(operation_id, plan)
@@ -258,9 +286,8 @@ def test_sqlite_store_replan_rejects_unknown_phase_without_mutating_state(tmp_pa
 def test_task_service_scope_violations_enforces_assigned_scheme_host_and_port_only():
     plan = mod.OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Recon", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Recon",)],
         targets=[
             mod.OperationTarget(
                 target_id="target-1", type="network", value="custom-scheme://service.example:4280"
@@ -308,9 +335,8 @@ def test_task_service_scope_violations_enforces_assigned_scheme_host_and_port_on
 
     host_only_plan = mod.OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Recon", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Recon",)],
         targets=[mod.OperationTarget(target_id="target-1", type="network", value="service.example")],
     )
     assert mod.task_service_scope_violations(
@@ -321,9 +347,8 @@ def test_task_service_scope_violations_enforces_assigned_scheme_host_and_port_on
 def test_task_scope_ignores_non_network_tokens_but_detects_numeric_hostname_references():
     plan = mod.OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Recon", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Recon",)],
         targets=[mod.OperationTarget(target_id="target-1", type="network", value="10.0.0.5:4280")],
     )
     task = mod.Task(
@@ -348,9 +373,8 @@ def test_task_scope_ignores_non_network_tokens_but_detects_numeric_hostname_refe
 def test_technology_task_scope_does_not_treat_version_as_host_port():
     plan = mod.OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Hypotheses", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Hypotheses",)],
         targets=[mod.OperationTarget(target_id="target-1", type="network", value="http://service.example:4280")],
     )
     acceptance = make_acceptance("validate-the-assigned-technology")
@@ -821,8 +845,8 @@ def test_recovery_works_without_sqlite3_cli(tmp_path, monkeypatch):
     monkeypatch.setattr(mod.shutil, "which", lambda _name: (_ for _ in ()).throw(AssertionError("CLI lookup")))
     database = tmp_path / "source.db"
     store = mod.SQLiteApplicationStore(str(database), "target")
-    plan = mod.OperationPlan(objective="Check scope", current_phase=1, total_phases=1,
-                             phases=[mod.PlanPhase(id=1, title="Inspect", status="active")])
+    plan = mod.OperationPlan(objective="Check scope", total_phases=1,
+                             phases=[mod.PlanPhase(id=1, title="Inspect",)])
     store.store_plan("operation", plan)
 
     assert store._recover_database() is True
@@ -1045,8 +1069,8 @@ def test_backup_for_recovery_handles_missing_main_file(tmp_path):
 def test_recover_database_tolerates_vanishing_sidecar_while_dumping(tmp_path, monkeypatch):
     database = tmp_path / "source.db"
     store = mod.SQLiteApplicationStore(str(database), "target")
-    plan = mod.OperationPlan(objective="Check scope", current_phase=1, total_phases=1,
-                             phases=[mod.PlanPhase(id=1, title="Inspect", status="active")])
+    plan = mod.OperationPlan(objective="Check scope", total_phases=1,
+                             phases=[mod.PlanPhase(id=1, title="Inspect",)])
     store.store_plan("operation", plan)
     Path(f"{database}-wal").write_bytes(b"wal sidecar")
     real_copy2 = mod.shutil.copy2
@@ -1144,9 +1168,8 @@ def test_read_only_plan_store_preserves_existing_database(tmp_path, monkeypatch)
         "op1",
         mod.OperationPlan(
             objective="test",
-            current_phase=1,
             total_phases=1,
-            phases=[mod.PlanPhase(id=1, title="Test", status="pending")],
+            phases=[mod.PlanPhase(id=1, title="Test",)],
         ),
     )
 
@@ -1209,9 +1232,8 @@ def test_inventory_manifest_infers_missing_schema_version_for_compatible_shape(f
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
         objective="Assess http://target.test",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Inventory", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Inventory",)],
         targets=[mod.OperationTarget(target_id="target-1", value="http://target.test", type="network")],
     )
     logger_info = Mock()
@@ -1380,9 +1402,8 @@ def test_strict_acceptance_components_cover_positive_and_negative_shapes():
 def test_proposal_acceptance_error_identifies_the_rejected_criterion():
     plan = mod.OperationPlan(
         objective="Assess target",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Inventory", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Inventory",)],
     )
     proposal = TypeAdapter(mod.TaskProposal).validate_python({
         "title": "Unbounded inventory",
@@ -1626,9 +1647,8 @@ def test_create_tasks_rejects_accidental_multi_route_http_proposal_atomically(fa
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
         objective="Assess target",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Testing", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Testing",)],
         targets=[mod.OperationTarget(target_id="target-1", value="http://target.test", type="network")],
     )
     proposal = task_proposal(
@@ -1648,9 +1668,8 @@ def test_create_tasks_accepts_single_http_route_method_and_query_variants(fake_m
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
         objective="Assess target",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Testing", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Testing",)],
         targets=[mod.OperationTarget(target_id="target-1", value="http://target.test", type="network")],
     )
     proposal = task_proposal(
@@ -1670,9 +1689,8 @@ def test_create_tasks_accepts_batch_of_separate_http_route_proposals(fake_memory
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
         objective="Assess target",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Testing", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Testing",)],
         targets=[mod.OperationTarget(target_id="target-1", value="http://target.test:3001", type="network")],
     )
     proposals = [
@@ -1706,9 +1724,8 @@ def test_http_route_atomicity_treats_registered_base_url_as_scope_not_route(fake
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
         objective="Assess target",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Testing", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Testing",)],
         targets=[mod.OperationTarget(target_id="target-1", value="http://target.test:3001", type="network")],
     )
     proposal = task_proposal(
@@ -1728,9 +1745,8 @@ def test_create_tasks_accepts_declared_multi_route_workflow(fake_memory_client):
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
         objective="Assess target",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Testing", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Testing",)],
         targets=[mod.OperationTarget(target_id="target-1", value="http://target.test", type="network")],
     )
     proposal = task_proposal(
@@ -1750,9 +1766,8 @@ def test_create_tasks_does_not_apply_http_route_atomicity_to_filesystem_targets(
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
         objective="Assess source",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Testing", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Testing",)],
         targets=[mod.OperationTarget(target_id="target-1", value="/repo", type="filesystem")],
     )
     proposal = task_proposal(
@@ -1807,9 +1822,8 @@ def test_task_proposal_defaults_procedure_output_to_artifact():
     proposal = mod.TaskProposal.model_validate(payload)
     plan = mod.OperationPlan(
         objective="Assess",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Check", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Check",)],
     )
 
     contract = mod._proposal_acceptance_contract(proposal, plan)
@@ -1847,9 +1861,8 @@ def test_task_proposal_compiler_generates_short_task_scoped_criterion_id():
     proposal = mod.TaskProposal.model_validate(payload)
     plan = mod.OperationPlan(
         objective="Assess",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Check", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Check",)],
     )
 
     contract = mod._proposal_acceptance_contract(proposal, plan)
@@ -1862,9 +1875,8 @@ def test_task_proposal_criterion_id_is_independent_of_description_characters():
     proposal = mod.TaskProposal.model_validate(payload)
     plan = mod.OperationPlan(
         objective="Assess",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Check", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Check",)],
     )
 
     contract = mod._proposal_acceptance_contract(proposal, plan)
@@ -1893,9 +1905,8 @@ def test_task_proposal_rejects_multiple_criteria():
 def test_task_proposal_criterion_ids_are_scoped_to_each_task():
     plan = mod.OperationPlan(
         objective="Assess",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Check", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Check",)],
     )
     first = mod.TaskProposal.model_validate(task_proposal("First", "First task", "Store result"))
     second = mod.TaskProposal.model_validate(task_proposal("Second", "Second task", "Store result"))
@@ -1977,9 +1988,8 @@ def test_create_tasks_tool_accepts_scalar_positive_limits(fake_memory_client):
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
         objective="Assess",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Check", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Check",)],
     )
     proposal = task_proposal("Check", "Check target")
     proposal["limits"] = 7
@@ -2105,9 +2115,8 @@ def test_task_proposal_compiler_builds_snapshot_outcome_contract():
     proposal = mod.TaskProposal.model_validate(payload)
     plan = mod.OperationPlan(
         objective="Assess",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Review", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Review",)],
     )
 
     contract = mod._proposal_acceptance_contract(proposal, plan)
@@ -2289,9 +2298,8 @@ def test_inventory_manifest_filters_out_of_scope_items_before_validation(fake_me
     monkeypatch.setattr(mod.logger, "info", logger_info)
     store.plan = mod.OperationPlan(
         objective="Assess http://target.test:8080",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Inventory", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Inventory",)],
         targets=[mod.OperationTarget(target_id="target-1", value="http://target.test:8080", type="network")],
     )
     manifest = _write_inventory_manifest()
@@ -2346,9 +2354,8 @@ def test_inventory_manifest_rejects_when_scope_filter_removes_every_item(fake_me
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
         objective="Assess http://target.test:8080",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Inventory", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Inventory",)],
         targets=[mod.OperationTarget(target_id="target-1", value="http://target.test:8080", type="network")],
     )
     manifest = _write_inventory_manifest()
@@ -2384,9 +2391,8 @@ def test_inventory_manifest_does_not_filter_ambiguous_invalid_items(fake_memory_
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
         objective="Assess http://target.test",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Inventory", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Inventory",)],
         targets=[mod.OperationTarget(target_id="target-1", value="http://target.test", type="network")],
     )
     manifest = _write_inventory_manifest()
@@ -2404,9 +2410,8 @@ def test_inventory_manifest_normalizes_protocol_neutral_interaction_and_raw_targ
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
         objective="Inspect /workspace/application",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Inventory", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Inventory",)],
         targets=[mod.OperationTarget(target_id="target-1", value="/workspace/application", type="filesystem")],
     )
     manifest = _write_inventory_manifest()
@@ -2452,9 +2457,8 @@ def test_inventory_manifest_rejects_invalid_interaction_metadata(fake_memory_cli
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
         objective="Assess http://target.test",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Inventory", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Inventory",)],
         targets=[mod.OperationTarget(target_id="target-1", value="http://target.test", type="network")],
     )
     manifest = _write_inventory_manifest()
@@ -2470,9 +2474,8 @@ def test_deterministic_inventory_candidates_preserve_html_form_operation(fake_me
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
         objective="Assess http://target.test",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Inventory", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Inventory",)],
         targets=[mod.OperationTarget(target_id="target-1", value="http://target.test", type="network")],
     )
     artifact_dir = Path(mod._operation_output_root()) / "artifacts"
@@ -2540,9 +2543,8 @@ def test_create_tasks_preserves_explicit_replacement_lineage(fake_memory_client)
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
         objective="Assess http://target.test",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Testing", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Testing",)],
         targets=[mod.OperationTarget(target_id="target-1", value="http://target.test", type="network")],
     )
     parent = mod.Task(
@@ -2609,9 +2611,8 @@ def test_create_tasks_rejects_unknown_replacement_parent(fake_memory_client):
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
         objective="Assess http://target.test",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Testing", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Testing",)],
         targets=[mod.OperationTarget(target_id="target-1", value="http://target.test", type="network")],
     )
 
@@ -2631,9 +2632,8 @@ def test_create_tasks_compiles_bounded_procedure_proposal(fake_memory_client, de
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
         objective="Assess http://target.test",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Inventory", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Inventory",)],
         targets=[mod.OperationTarget(target_id="target-1", value="http://target.test", type="network")],
     )
 
@@ -2672,9 +2672,8 @@ def test_create_tasks_rejects_ports_outside_explicit_service_target(fake_memory_
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
         objective="Assess host.docker.internal:32769",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Inventory", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Inventory",)],
         targets=[
             mod.OperationTarget(
                 target_id="target-1",
@@ -2703,9 +2702,8 @@ def test_create_tasks_accepts_exact_explicit_service_port_and_unrelated_limits(f
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
         objective="Assess host.docker.internal:32769",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Inventory", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Inventory",)],
         targets=[
             mod.OperationTarget(
                 target_id="target-1",
@@ -2735,9 +2733,8 @@ def test_create_tasks_checks_all_scope_text_fields_for_explicit_service_ports(fa
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
         objective="Assess host.docker.internal:32769",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Inventory", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Inventory",)],
         targets=[mod.OperationTarget(target_id="target-1", value="host.docker.internal:32769", type="network")],
     )
     payload = task_proposal(
@@ -2760,9 +2757,8 @@ def test_create_tasks_allows_multiple_selected_exact_service_ports(fake_memory_c
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
         objective="Assess two services",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Inventory", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Inventory",)],
         targets=[
             mod.OperationTarget(target_id="target-1", value="first.test:32769", type="network"),
             mod.OperationTarget(target_id="target-2", value="second.test:32770", type="network"),
@@ -2787,9 +2783,8 @@ def test_create_tasks_keeps_bare_host_target_behavior(fake_memory_client):
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
         objective="Assess target.test",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Inventory", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Inventory",)],
         targets=[mod.OperationTarget(target_id="target-1", value="target.test", type="network")],
     )
 
@@ -2811,9 +2806,8 @@ def test_create_tasks_uses_exact_contract_deduplication_and_allows_failed_retry(
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
         objective="Assess http://target.test",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Assessment", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Assessment",)],
         targets=[mod.OperationTarget(target_id="target-1", value="http://target.test", type="network")],
     )
     proposal = task_proposal("Inspect target", "Inspect the assigned target", "Store exact result")
@@ -2833,9 +2827,8 @@ def test_create_tasks_does_not_guess_semantic_duplicates(fake_memory_client):
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
         objective="Assess target",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Assessment", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Assessment",)],
     )
     first = task_proposal(
         "Inspect authenticated admin route",
@@ -2858,9 +2851,8 @@ def test_create_tasks_accepts_mixed_procedure_and_snapshot_proposals(fake_memory
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
         objective="Assess http://target.test",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Assessment", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Assessment",)],
         targets=[mod.OperationTarget(target_id="target-1", value="http://target.test", type="network")],
     )
     manifest = _write_inventory_manifest()
@@ -2891,9 +2883,8 @@ def test_create_tasks_infers_all_targets_and_compiles_single_criterion(fake_memo
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
         objective="Assess two targets",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Inventory", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Inventory",)],
         targets=[
             mod.OperationTarget(target_id="target-1", value="http://one.test", type="network"),
             mod.OperationTarget(target_id="target-2", value="http://two.test", type="network"),
@@ -2913,9 +2904,8 @@ def test_create_tasks_accepts_inventory_and_workflow_artifact_procedures(fake_me
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
         objective="Assess http://target.test",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Mapping", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Mapping",)],
         targets=[mod.OperationTarget(target_id="target-1", value="http://target.test", type="network")],
     )
 
@@ -2947,9 +2937,8 @@ def test_create_tasks_freezes_valid_coverage_manifest(fake_memory_client):
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
         objective="Assess inventory",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Coverage", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Coverage",)],
     )
     manifest = _write_inventory_manifest()
 
@@ -2979,9 +2968,8 @@ def test_create_tasks_groups_endpoint_parameter_and_trailing_slash_variants(fake
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
         objective="Assess inventory",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Coverage", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Coverage",)],
         targets=[mod.OperationTarget(target_id="target-1", value="http://target.test", type="network")],
     )
     manifest = Path(mod._operation_output_root()) / "route-inventory.json"
@@ -3185,9 +3173,8 @@ def test_inventory_manifest_persists_normalized_charset_url(fake_memory_client):
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
         objective="Assess http://target.test",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Assessment", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Assessment",)],
         targets=[mod.OperationTarget(target_id="target-1", value="http://target.test", type="network")],
     )
     manifest = _write_inventory_manifest()
@@ -3205,9 +3192,8 @@ def test_inventory_manifest_deduplicates_normalized_endpoints(fake_memory_client
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
         objective="Assess http://target.test",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Assessment", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Assessment",)],
         targets=[mod.OperationTarget(target_id="target-1", value="http://target.test", type="network")],
     )
     manifest = _write_inventory_manifest()
@@ -3251,9 +3237,8 @@ def test_inventory_url_normalization_accepts_target_bound_filesystem_looking_rou
 def test_bound_executable_target_corrects_model_copied_port(monkeypatch):
     plan = mod.OperationPlan(
         objective="Test",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Assess", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Assess",)],
         targets=[mod.OperationTarget(
             target_id="target-1",
             value="http://host.docker.internal:4280",
@@ -3349,9 +3334,8 @@ def test_create_tasks_binds_canonical_manifest_per_route_independent_of_context(
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
         objective="Assess inventory",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Coverage", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Coverage",)],
         targets=[mod.OperationTarget(target_id="target-1", value="http://target.test", type="network")],
     )
     manifest = Path(mod._operation_output_root()) / "large-inventory.json"
@@ -3404,9 +3388,8 @@ def test_bound_create_tasks_tool_limits_snapshot_fanout_to_assigned_batch(fake_m
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
         objective="Assess inventory",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Coverage", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Coverage",)],
         targets=[mod.OperationTarget(target_id="target-1", value="http://target.test", type="network")],
     )
     manifest = Path(mod._operation_output_root()) / "batched-inventory.json"
@@ -3466,8 +3449,8 @@ def test_bound_create_tasks_tool_limits_snapshot_fanout_to_assigned_batch(fake_m
 def test_hypothesis_producer_requires_frozen_snapshot_before_persistence(fake_memory_client):
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
-        objective="Assess target", current_phase=1, total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Hypotheses", status="active", produces_hypotheses=True)],
+        objective="Assess target", total_phases=1,
+        phases=[mod.PlanPhase(id=1, title="Hypotheses", produces_hypotheses=True)],
     )
     proposal = task_proposal("Develop hypotheses", "Develop future tests", "hypotheses")
     with pytest.raises(ValueError, match="require assigned frozen inventory"):
@@ -3481,8 +3464,8 @@ def test_native_hypothesis_role_repair_still_requires_controller_snapshot_accept
 
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
-        objective="Develop controlled hypotheses", current_phase=4, total_phases=1,
-        phases=[mod.PlanPhase(id=4, title="Hypotheses", status="active", produces_hypotheses=True)],
+        objective="Develop controlled hypotheses", total_phases=1,
+        phases=[mod.PlanPhase(id=4, title="Hypotheses", produces_hypotheses=True)],
         targets=[mod.OperationTarget(target_id="target-1", value="http://target.test", type="network")],
     )
     manifest = Path(mod._operation_output_root()) / "hypothesis-inventory.json"
@@ -3528,9 +3511,8 @@ def test_bound_create_tasks_tool_rejects_preflight_batch_before_persisting(fake_
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
         objective="Assess target",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Recon", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Recon",)],
         targets=[mod.OperationTarget(target_id="target-1", value="http://target.test", type="network")],
     )
 
@@ -3559,9 +3541,8 @@ def test_bound_create_tasks_tool_rejects_duplicate_preflight_batch(fake_memory_c
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
         objective="Assess target",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Recon", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Recon",)],
         targets=[mod.OperationTarget(target_id="target-1", value="http://target.test", type="network")],
     )
     proposal = {
@@ -3588,9 +3569,8 @@ def test_bound_create_tasks_tool_fans_out_distinct_snapshot_workstreams_atomical
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
         objective="Assess inventory",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Coverage", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Coverage",)],
         targets=[mod.OperationTarget(target_id="target-1", value="http://target.test", type="network")],
     )
     manifest = Path(mod._operation_output_root()) / "single-proposal-batch.json"
@@ -3669,9 +3649,8 @@ def test_bound_create_tasks_tool_resolves_controller_ownership_per_snapshot_grou
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
         objective="Assess inventory",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Coverage", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Coverage",)],
         targets=[mod.OperationTarget(target_id="target-1", value="http://target.test", type="network")],
     )
     manifest = Path(mod._operation_output_root()) / "controller-ownership-inventory.json"
@@ -3752,9 +3731,8 @@ def test_bound_create_tasks_tool_rejects_wrong_snapshot_and_split_route(fake_mem
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
         objective="Assess inventory",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Coverage", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Coverage",)],
         targets=[mod.OperationTarget(target_id="target-1", value="http://target.test", type="network")],
     )
     manifest = Path(mod._operation_output_root()) / "atomic-route-inventory.json"
@@ -3809,9 +3787,8 @@ def test_create_tasks_coverage_retry_excludes_previously_dispositioned_items(fak
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
         objective="Assess inventory",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Coverage", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Coverage",)],
         targets=[mod.OperationTarget(target_id="target-1", value="http://target.test", type="network")],
     )
     manifest = Path(mod._operation_output_root()) / "retry-inventory.json"
@@ -3869,9 +3846,8 @@ def test_bound_snapshot_coverage_families_remain_independently_eligible(fake_mem
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
         objective="Assess inventory",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Coverage", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Coverage",)],
         targets=[mod.OperationTarget(target_id="target-1", value="http://target.test", type="network")],
     )
     manifest = Path(mod._operation_output_root()) / "coverage-family-inventory.json"
@@ -3960,12 +3936,11 @@ def test_create_tasks_rejects_semantic_cross_phase_duplicate(fake_memory_client)
         "unassessed_gaps": [],
     }))
     phases = [
-        mod.PlanPhase(id=1, title="Mapping", status="active"),
-        mod.PlanPhase(id=2, title="Assessment", status="pending"),
+        mod.PlanPhase(id=1, title="Mapping",),
+        mod.PlanPhase(id=2, title="Assessment",),
     ]
     store.plan = mod.OperationPlan(
         objective="Map and assess inventory",
-        current_phase=1,
         total_phases=2,
         phases=phases,
         targets=[mod.OperationTarget(target_id="target-1", value="http://target.test", type="network")],
@@ -3996,10 +3971,9 @@ def test_create_tasks_rejects_semantic_cross_phase_duplicate(fake_memory_client)
     )]
     store.plan = replace(
         store.plan,
-        current_phase=2,
         phases=[
-            replace(phases[0], status="done"),
-            replace(phases[1], status="active"),
+            replace(phases[0], terminal_status="done"),
+            replace(phases[1], terminal_status=None),
         ],
     )
 
@@ -4040,9 +4014,8 @@ def test_bound_create_tasks_tool_keeps_duplicate_only_call_correctable(fake_memo
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
         objective="Assess target",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Assessment", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Assessment",)],
     )
     duplicate = task_proposal("Existing task", "Inspect target", "existing")
     mod.create_tasks([duplicate])
@@ -4798,9 +4771,8 @@ def test_bound_create_tasks_tool_allows_correction_then_only_one_success(fake_me
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
         objective="Assess target",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Inventory", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Inventory",)],
     )
     create_tool = mod.build_create_tasks_tool()
     with pytest.raises(ValueError, match="title"):
@@ -4872,9 +4844,8 @@ def test_bound_create_tasks_tool_reports_success_to_observer(fake_memory_client)
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
         objective="Assess target",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Inventory", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Inventory",)],
     )
     observed = []
     create_tool = mod.build_create_tasks_tool(
@@ -4893,9 +4864,8 @@ def test_bound_create_tasks_tool_requires_and_persists_candidate_source_refs(fak
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
         objective="Assess target",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Impact Demonstration", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Impact Demonstration",)],
     )
     proposal = task_proposal("Demonstrate impact", "Demonstrate the assigned finding", "impact")
 
@@ -4909,9 +4879,8 @@ def test_finding_dependent_tasks_inherit_or_reject_frozen_authentication_binding
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
         objective="Assess target",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Impact Demonstration", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Impact Demonstration",)],
     )
     binding = {
         "auth_context": {"mode": "authenticated", "credential_ids": ["credential-1"]},
@@ -4998,9 +4967,8 @@ def test_create_tasks_rejects_missing_or_incomplete_coverage_basis_atomically(fa
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
         objective="Assess target",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Inventory", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Inventory",)],
     )
     missing = Path(mod._operation_output_root()) / "missing.json"
 
@@ -5027,9 +4995,8 @@ def test_acceptance_basis_reference_resolution_rejects_invalid_sources(fake_memo
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
         objective="Assess target",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Inventory", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Inventory",)],
         targets=[mod.OperationTarget(target_id="target-1", value="http://target.test", type="network")],
     )
     def snapshot(*references):
@@ -5388,9 +5355,8 @@ def test_store_observation_uses_active_task_target_and_rejects_conflicting_locat
     client, store = fake_memory_client
     plan = mod.OperationPlan(
         objective="assess",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Recon", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Recon",)],
         targets=[mod.OperationTarget(target_id="target-1", type="network", value="http://target.test:4280")],
     )
     task = mod.Task(
@@ -5476,9 +5442,8 @@ def test_inventory_requirement_ignores_non_manifest_when_valid_manifest_is_also_
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
         objective="Assess http://target.test",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Inventory", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Inventory",)],
         targets=[mod.OperationTarget(target_id="target-1", value="http://target.test", type="network")],
     )
     manifest = _write_inventory_manifest()
@@ -5613,9 +5578,8 @@ def test_store_plan_does_not_complete_terminal_phases_with_actionable_tasks(fake
     client, store = fake_memory_client
     plan = mod.OperationPlan(
         objective="Assess",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Assess", status="partial_failure")],
+        phases=[mod.PlanPhase(id=1, title="Assess", terminal_status="partial_failure")],
     )
     store.store_task("op1", mod.Task(
         task_uid="remaining",
@@ -5636,9 +5600,8 @@ def test_create_tasks_rejects_unknown_target_ids(fake_memory_client):
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
         objective="Assess http://target.test",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Recon", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Recon",)],
         targets=[
             mod.OperationTarget(
                 target_id="target-1",
@@ -5894,19 +5857,18 @@ def test_removed_plan_task_tools_are_not_exported_from_tools_module():
         )
 
     phase = mod.PlanPhase.from_obj({
-        "id": 1, "title": "Recon", "status": "active", "criteria": None, "produces_hypotheses": False
+        "id": 1, "title": "Recon", "criteria": None, "produces_hypotheses": False
     })
     with pytest.raises(ValueError, match="source_manifest_refs"):
         mod.PlanPhase.from_obj({
-            "id": 1, "title": "Recon", "status": "active", "produces_hypotheses": False,
+            "id": 1, "title": "Recon", "produces_hypotheses": False,
             "source_manifest_refs": ["target:outside"],
         })
     plan = mod.OperationPlan.from_obj(
         {
             "objective": "Assess target",
             "constraints": ["Read-only checks", "Keep evidence in artifacts"],
-            "current_phase": 1,
-            "phases": [phase.to_dict(), {"id": 2, "title": "Exploit", "status": "pending", "produces_hypotheses": False}],
+            "phases": [phase.to_dict(), {"id": 2, "title": "Exploit", "produces_hypotheses": False}],
         }
     )
     assert "plan_overview[1]" in plan.to_toon()
@@ -5921,63 +5883,56 @@ def test_removed_plan_task_tools_are_not_exported_from_tools_module():
     explicit_plan = mod.OperationPlan.from_obj(
         {
             "objective": "Legacy",
-            "current_phase": 1,
-            "phases": [{"id": 1, "title": "Recon", "status": "active", "produces_hypotheses": False}],
+            "phases": [{"id": 1, "title": "Recon", "produces_hypotheses": False}],
         }
     )
     assert explicit_plan.constraints == []
     assert "plan_constraints[0]{constraint}:" in explicit_plan.to_toon()
     with pytest.raises(ValueError):
-        mod.PlanPhase(id=-1, title="bad", status="pending")
+        mod.PlanPhase(id=-1, title="bad",)
     with pytest.raises(ValueError):
-        mod.OperationPlan(objective="x", current_phase=1, total_phases=1, phases=[])
+        mod.OperationPlan(objective="x", total_phases=1, phases=[])
     scalar_plan = mod.OperationPlan.from_obj(
         {
             "objective": "Scalar",
             "constraints": "  read-only  ",
-            "current_phase": 1,
-            "phases": [{"id": 1, "title": "Recon", "status": "active", "produces_hypotheses": False}],
+            "phases": [{"id": 1, "title": "Recon", "produces_hypotheses": False}],
         }
     )
     assert scalar_plan.constraints == ["read-only"]
     tuple_plan = mod.OperationPlan(
         objective="Tuple",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Recon", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Recon",)],
         constraints=("  first  ", 2),
     )
     assert tuple_plan.constraints == ["first", "2"]
     null_plan = mod.OperationPlan(
         objective="Null",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Recon", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Recon",)],
         constraints=None,
     )
     assert null_plan.constraints == []
     with pytest.raises(ValueError, match="string, list, tuple, or null"):
         mod.OperationPlan(
             objective="Bad",
-            current_phase=1,
             total_phases=1,
-            phases=[mod.PlanPhase(id=1, title="Recon", status="active")],
+            phases=[mod.PlanPhase(id=1, title="Recon",)],
             constraints={"constraint": "read-only"},
         )
     with pytest.raises(ValueError, match="coercible to non-empty strings"):
         mod.OperationPlan(
             objective="Bad",
-            current_phase=1,
             total_phases=1,
-            phases=[mod.PlanPhase(id=1, title="Recon", status="active")],
+            phases=[mod.PlanPhase(id=1, title="Recon",)],
             constraints=[""],
         )
     with pytest.raises(ValueError, match="coercible to non-empty strings"):
         mod.OperationPlan(
             objective="Bad nested shape",
-            current_phase=1,
             total_phases=1,
-            phases=[mod.PlanPhase(id=1, title="Recon", status="active")],
+            phases=[mod.PlanPhase(id=1, title="Recon",)],
             constraints=[["nested"]],
         )
 
@@ -5988,9 +5943,8 @@ def test_removed_plan_task_tools_are_not_exported_from_tools_module():
     with pytest.raises(ValueError, match="coercible to non-empty strings"):
         mod.OperationPlan(
             objective="Bad conversion",
-            current_phase=1,
             total_phases=1,
-            phases=[mod.PlanPhase(id=1, title="Recon", status="active")],
+            phases=[mod.PlanPhase(id=1, title="Recon",)],
             constraints=[UnstringifiableConstraint()],
         )
 
@@ -6007,7 +5961,7 @@ def test_memory_helpers_and_tool_wrappers(fake_memory_client, monkeypatch, tmp_p
     assert mod._normalize_id("https://x.test/users/123?id=456").count(":id") == 1
     assert "/admin/:id" in mod._extract_sensitive_patterns("see /admin/123 and ./file.txt")
     assert mod._has_valid_proof_pack({"proof_pack": {"artifacts": [str(proof)]}}) is True
-    assert memory_tasks.active_task_message(mod, None, current_phase=2).startswith("<active_task")
+    assert memory_tasks.active_task_message(mod, None).startswith("<active_task")
     assert mod.memory_create_time({"metadata": {"created_at": "1"}}) == "1"
     mod._MEMORY_CONFIG["memory_mode"] = "shared"
     assert mod.memory_is_cross_operation() is True
@@ -6031,9 +5985,8 @@ def test_memory_helpers_and_tool_wrappers(fake_memory_client, monkeypatch, tmp_p
 
     plan = mod.OperationPlan(
         objective="Assess",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Done", status="done")],
+        phases=[mod.PlanPhase(id=1, title="Done", terminal_status="done")],
     )
     assert "All phases complete" in memory_tasks.store_plan(mod, plan)
     assert "plan_overview[1]" in mod.get_plan()
@@ -6056,13 +6009,12 @@ def test_create_tasks_assigns_every_proposal_to_active_phase(fake_memory_client)
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
         objective="Assess",
-        current_phase=3,
         total_phases=4,
         phases=[
-            mod.PlanPhase(id=1, title="One", status="done"),
-            mod.PlanPhase(id=2, title="Two", status="done"),
-            mod.PlanPhase(id=3, title="Three", status="active"),
-            mod.PlanPhase(id=4, title="Four", status="pending"),
+            mod.PlanPhase(id=1, title="One", terminal_status="done"),
+            mod.PlanPhase(id=2, title="Two", terminal_status="done"),
+            mod.PlanPhase(id=3, title="Three",),
+            mod.PlanPhase(id=4, title="Four",),
         ],
     )
 
@@ -6090,9 +6042,8 @@ def test_inventory_reconciliation_adds_in_scope_html_routes(fake_memory_client):
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
         objective="Assess http://target.test",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Inventory", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Inventory",)],
         targets=[mod.OperationTarget(target_id="target-1", value="http://target.test", type="network")],
     )
     manifest = _write_inventory_manifest()
@@ -6137,9 +6088,8 @@ def test_inventory_typed_fanout_and_unsupported_kind(fake_memory_client):
     _client, _store = fake_memory_client
     _store.plan = mod.OperationPlan(
         objective="Assess http://target.test",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Assessment", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Assessment",)],
         targets=[mod.OperationTarget(target_id="target-1", value="http://target.test", type="network")],
     )
     manifest = _write_inventory_manifest()
@@ -6180,9 +6130,8 @@ def test_inventory_snapshot_fanout_deduplicates_staged_routes(fake_memory_client
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
         objective="Assess http://target.test",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Assessment", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Assessment",)],
         targets=[mod.OperationTarget(target_id="target-1", value="http://target.test", type="network")],
     )
     manifest = _write_inventory_manifest()
@@ -6208,9 +6157,8 @@ def test_inventory_snapshot_fanout_preserves_distinct_objectives(fake_memory_cli
     monkeypatch.setattr(mod.logger, "info", logger_info)
     store.plan = mod.OperationPlan(
         objective="Assess http://target.test",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Assessment", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Assessment",)],
         targets=[mod.OperationTarget(target_id="target-1", value="http://target.test", type="network")],
     )
     manifest = _write_inventory_manifest()
@@ -6250,9 +6198,8 @@ def test_inventory_snapshot_fanout_preserves_distinct_acceptance_intent(fake_mem
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
         objective="Assess http://target.test",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Assessment", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Assessment",)],
         targets=[mod.OperationTarget(target_id="target-1", value="http://target.test", type="network")],
     )
     manifest = _write_inventory_manifest()
@@ -6282,9 +6229,8 @@ def test_create_tasks_identifies_controller_generated_coverage_criterion_error(f
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
         objective="Assess http://target.test",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Assessment", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Assessment",)],
         targets=[mod.OperationTarget(target_id="target-1", value="http://target.test", type="network")],
     )
     manifest = _write_inventory_manifest()
@@ -6315,9 +6261,8 @@ def test_exhausted_snapshot_with_gap_creates_inventory_refinement(fake_memory_cl
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
         objective="Assess http://target.test",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Assessment", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Assessment",)],
         targets=[mod.OperationTarget(target_id="target-1", value="http://target.test", type="network")],
     )
     manifest = _write_inventory_manifest()
@@ -6361,9 +6306,8 @@ def test_coverage_expansion_only_uses_current_task_results(fake_memory_client, p
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
         objective="Assess http://target.test",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Assessment", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Assessment",)],
         targets=[mod.OperationTarget(target_id="target-1", value="http://target.test", type="network")],
     )
     manifest = _write_inventory_manifest()
@@ -6695,19 +6639,17 @@ def test_qdrant_memory_client_scope_and_workflow_methods(fake_memory_client, mon
 
     prev = mod.OperationPlan(
         objective="Old",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Old", status="done")],
+        phases=[mod.PlanPhase(id=1, title="Old", terminal_status="done")],
         assessment_complete=True,
     )
     store.plan = prev
     expanded = mod.OperationPlan(
         objective="New",
-        current_phase=1,
         total_phases=2,
         phases=[
-            mod.PlanPhase(id=1, title="Old", status="done"),
-            mod.PlanPhase(id=2, title="New", status="pending"),
+            mod.PlanPhase(id=1, title="Old", terminal_status="done"),
+            mod.PlanPhase(id=2, title="New",),
         ],
     )
     result = mod.QdrantMemoryClient.store_plan(client, expanded, operation_id="op1")
@@ -6828,8 +6770,8 @@ def test_sqlite_recovery_validates_candidate_before_installing(tmp_path, damaged
 
     database = tmp_path / "source.db"
     store = mod.SQLiteApplicationStore(str(database), "target")
-    plan = mod.OperationPlan(objective="Check scope", current_phase=1, total_phases=1,
-                             phases=[mod.PlanPhase(id=1, title="Inspect", status="active")])
+    plan = mod.OperationPlan(objective="Check scope", total_phases=1,
+                             phases=[mod.PlanPhase(id=1, title="Inspect",)])
     store.store_plan("operation", plan)
     if damaged:
         # Close (checkpoint) so the damaged row lives in the main file, not only
@@ -6861,8 +6803,8 @@ def test_sqlite_recovery_validates_candidate_before_installing(tmp_path, damaged
 def test_task_proposal_authentication_requirement_survives_compilation(fake_memory_client, target_type, target):
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
-        objective="Assess authorized target", current_phase=1, total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Assessment", status="active")],
+        objective="Assess authorized target", total_phases=1,
+        phases=[mod.PlanPhase(id=1, title="Assessment",)],
         targets=[mod.OperationTarget(target_id="target-1", value=target, type=target_type)],
     )
     proposal = task_proposal("Authenticated check", "Inspect assigned target", "auth-check")
@@ -6890,8 +6832,8 @@ def test_task_proposal_schema_advertises_authentication_requirement():
 @pytest.mark.parametrize("comparison", ["none", "account"])
 def test_module_comparison_requirement_is_enforced_before_task_publication(fake_memory_client, comparison):
     _client, store = fake_memory_client
-    store.plan = mod.OperationPlan(objective="Assess target", current_phase=1, total_phases=1,
-                                   phases=[mod.PlanPhase(id=1, title="Assessment", status="active")])
+    store.plan = mod.OperationPlan(objective="Assess target", total_phases=1,
+                                   phases=[mod.PlanPhase(id=1, title="Assessment",)])
     contract = PhaseTaskContract(module="fixture", phase_id=1, mode="fanout", min_mapping_tasks=1,
                                  mapping_workstreams=frozenset({"authorization"}),
                                  authentication_comparison_workstreams=frozenset({"authorization"}))
@@ -6910,8 +6852,8 @@ def test_module_comparison_requirement_is_enforced_before_task_publication(fake_
 def test_snapshot_fanout_retains_distinct_authentication_requirements(fake_memory_client):
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
-        objective="Assess target", current_phase=1, total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Assessment", status="active")],
+        objective="Assess target", total_phases=1,
+        phases=[mod.PlanPhase(id=1, title="Assessment",)],
         targets=[mod.OperationTarget(target_id="target-1", value="http://target.test", type="network")],
     )
     manifest = _write_inventory_manifest()
@@ -6990,8 +6932,8 @@ def test_snapshot_workstream_correction_survives_shared_submitter_sqlite(
     monkeypatch.setattr(mod, "_operation_output_root", lambda: str(tmp_path))
     store = mod.SQLiteApplicationStore(str(tmp_path / "repair.db"), "target")
     plan = mod.OperationPlan(
-        objective="Assess", current_phase=1, total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Develop hypotheses", status="active")],
+        objective="Assess", total_phases=1,
+        phases=[mod.PlanPhase(id=1, title="Develop hypotheses",)],
         targets=[mod.OperationTarget("target-1", value, "filesystem" if value.startswith("/") else "network")],
     )
     store.store_plan("op1", plan)
@@ -7122,12 +7064,12 @@ def hypothesis_generation_controller(fake_memory_client, tmp_path, monkeypatch):
 
     def initialize(items, targets=None):
         phase = mod.PlanPhase(
-            id=2, title="Develop future tests", status="active", produces_hypotheses=True,
+            id=2, title="Develop future tests", produces_hypotheses=True,
             criteria="Derive evidence-grounded future tests from frozen observations",
         )
         plan = mod.OperationPlan(
-            objective="Assess assigned subjects", current_phase=2, total_phases=2,
-            phases=[mod.PlanPhase(id=1, title="Inventory", status="done"), phase],
+            objective="Assess assigned subjects", total_phases=2,
+            phases=[mod.PlanPhase(id=1, title="Inventory", terminal_status="done"), phase],
             targets=targets or [mod.OperationTarget("target-1", "https://target.test", "network")],
         )
         store.store_plan("op1", plan)
@@ -7297,7 +7239,7 @@ def test_hypothesis_generation_requires_prior_inventory_phase(hypothesis_generat
     controller, _store, initialize, _events = hypothesis_generation_controller
     plan, phase, _manifest = initialize([])
     phase = replace(phase, id=1)
-    plan = replace(plan, current_phase=1, total_phases=1, phases=[phase])
+    plan = replace(plan, total_phases=1, phases=[phase])
     controller.state.store_plan(plan)
     with pytest.raises(ValueError, match="requires a completed prior inventory manifest"):
         controller._create_tasks(plan, phase)
@@ -7380,8 +7322,8 @@ def test_outage_reopens_completed_phase_and_archives_acceptance(tmp_path):
     store = mod.SQLiteApplicationStore(str(database), "target")
     operation = "OP_OUTAGE"
     store.store_plan(operation, mod.OperationPlan(
-        objective="Check target", current_phase=1, total_phases=1, assessment_complete=True,
-        phases=[mod.PlanPhase(id=1, title="Check", status="done")],
+        objective="Check target", total_phases=1, assessment_complete=True,
+        phases=[mod.PlanPhase(id=1, title="Check", terminal_status="done")],
     ))
     store.store_task(operation, mod.Task(
         task_uid="running", title="Check", objective="Check target", acceptance=make_acceptance("check"),
@@ -7396,7 +7338,7 @@ def test_outage_reopens_completed_phase_and_archives_acceptance(tmp_path):
     assert store.get_acceptance_results(operation, "running") == []
     plan = store.get_plan(operation)
     assert plan.assessment_complete is False
-    assert plan.phases[0].status == "active"
+    assert plan.phases[0].terminal_status is None
     archive = store.get_tasks(operation)[0].recovery_context["invalidated_target_outage_results"]
     assert archive[0]["acceptance_results"][0][3] == "stale"
 
@@ -7536,8 +7478,8 @@ def test_task_repair_shared_scope(indexes):
 def test_shared_snapshot_rejection_reports_all_affected_before_persistence(fake_memory_client, monkeypatch):
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
-        objective="Assess", current_phase=1, total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Coverage", status="active")],
+        objective="Assess", total_phases=1,
+        phases=[mod.PlanPhase(id=1, title="Coverage",)],
     )
     monkeypatch.setattr(mod, "_resolve_proposal_snapshot_refs", lambda proposal, existing: proposal)
     proposals = [
@@ -7571,10 +7513,10 @@ def test_shared_snapshot_rejection_reports_all_affected_before_persistence(fake_
 def test_snapshot_dependency_survives_sqlite_consumer_reset(fake_memory_client, tmp_path, monkeypatch, subject):
     _client, _fake = fake_memory_client
     store = mod.SQLiteApplicationStore(str(tmp_path / "dependency.db"), "target")
-    plan = mod.OperationPlan(objective="Assess", current_phase=3, total_phases=3,
-        phases=[mod.PlanPhase(id=1, title="Map", status="done"),
-                mod.PlanPhase(id=2, title="Prepare", status="done"),
-                mod.PlanPhase(id=3, title="Assess", status="active")])
+    plan = mod.OperationPlan(objective="Assess", total_phases=3,
+        phases=[mod.PlanPhase(id=1, title="Map", terminal_status="done"),
+                mod.PlanPhase(id=2, title="Prepare", terminal_status="done"),
+                mod.PlanPhase(id=3, title="Assess",)])
     store.store_plan("op1", plan)
     manifest = _write_inventory_manifest()
     payload = json.loads(manifest.read_text())
@@ -7812,8 +7754,8 @@ def test_mapping_execution_gap_schema_enforces_reason_enum_and_required_fields(f
 def test_inventory_role_declarations_preserve_evidence_without_credentials(fake_memory_client, target):
     _client, store = fake_memory_client
     store.plan = mod.OperationPlan(
-        objective="Map roles", current_phase=1, total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Mapping", status="active")],
+        objective="Map roles", total_phases=1,
+        phases=[mod.PlanPhase(id=1, title="Mapping",)],
         targets=[mod.OperationTarget("target-1", target, "filesystem" if target.startswith("/") else "network")],
     )
     manifest = _write_inventory_manifest()

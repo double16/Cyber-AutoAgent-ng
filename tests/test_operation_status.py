@@ -295,7 +295,7 @@ def test_query_db_summary_success(tmp_path):
     conn.close()
     summary = status.query_db_summary(db, "bc", "OP_1")
     assert summary["available"] is True
-    assert summary["plan"] == {"current_phase": 2, "total_phases": 8, "assessment_complete": 0}
+    assert summary["plan"] == {"total_phases": 8, "assessment_complete": 0}
     assert summary["tasks_by_status"] == {"done": 1, "pending": 1}
     assert summary["finding_records"] == 1
 

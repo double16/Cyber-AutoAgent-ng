@@ -51,6 +51,7 @@ def isolate_technique_bootstrap(monkeypatch):
         assert service.events.private_values == service.private_values
 
     service.synchronize_module = synchronize
+    service.synchronize_ctf_overlay = lambda: None
     monkeypatch.setattr("modules.techniques.bootstrap.operation_techniques", lambda *args, **kwargs: service)
 
 
@@ -1130,6 +1131,133 @@ def test_create_agent_runtime_resources_builds_integrated_runtime_with_module_fa
     names = {get_tool_name(item) for item in [*runtime.tools_list, *runtime.optional_tools_list]}
     assert not names & {"environment", "load_tool", "tavily_search"}
     assert "load_tool(" not in runtime.system_prompt
+
+
+@pytest.mark.parametrize(
+    ("module", "ctf_mode"),
+    [("web", True), ("code_security", True), ("web", False), ("code_security", False)],
+)
+def test_create_agent_runtime_resources_registers_flag_tool_only_in_ctf_mode(monkeypatch, tmp_path, module, ctf_mode):
+    """Flag discovery is a CTF-mode tool; the overlay follows the module prompt."""
+
+    class FakeConfigManager:
+        def validate_requirements(self, _provider):
+            return None
+
+        def get_server_config(self, _provider, **_overrides):
+            return SimpleNamespace(
+                llm=SimpleNamespace(model_id="default-model", max_tokens=256, temperature=0.1),
+                swarm=SimpleNamespace(llm=SimpleNamespace(model_id="swarm-model")),
+                output=SimpleNamespace(base_dir=str(tmp_path)),
+                sdk=SimpleNamespace(conversation_window_size=12),
+            )
+
+        def get_default_region(self):
+            return "us-test-1"
+
+        def get_qdrant_memory_config(self, _provider):
+            return {}
+
+        def ensure_operation_output_dirs(self, *_args, **_kwargs):
+            return {"root": str(tmp_path), "artifacts": str(tmp_path / "artifacts"), "tools": str(tmp_path / "tools")}
+
+        def getenv(self, name, default=None):
+            return {"CYBER_SDK_CONTEXT_MANAGER": "", "CYBER_UI_MODE": "cli"}.get(name, default)
+
+        def getenv_bool(self, _name, default=False):
+            return default
+
+        def getenv_int(self, _name, default):
+            return default
+
+    class FakeLoader:
+        last_loaded_execution_prompt_source = None
+        last_loaded_termination_policy_source = None
+
+        def discover_module_tools(self, _module):
+            return [], []
+
+        def load_module_execution_prompt(self, mod, operation_root=None):
+            return f"MODULE-GUIDANCE:{mod}"
+
+        def load_module_termination_policy(self, _module):
+            return "module termination policy"
+
+        def load_ctf_execution_prompt(self, _config):
+            return "CTF-OVERLAY:execution"
+
+        def load_ctf_overlay_prompt(self, kind):
+            return f"CTF-OVERLAY:{kind}"
+
+    class FakeCallback:
+        def __init__(self, **kwargs):
+            self.__dict__.update(kwargs)
+            self.emitter = object()
+            self.coordinator = object()
+            self.agent_run_id = "run-1"
+
+        def emit_ui_event(self, _event):
+            return None
+
+    class FakeHooks:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+    config = AgentConfig(target="example.test", objective="assess", provider="ollama", op_id="OP_CTF")
+    config.module = module
+    config.ctf_mode = ctf_mode
+    config.flag_format = r"ZZ-\d+" if ctf_mode else None
+    config.available_tools = []
+    memory_client = SimpleNamespace(
+        get_memory_overview=lambda: {"has_memories": False},
+        get_active_plan=lambda **_kwargs: None,
+    )
+
+    monkeypatch.setattr(cyber_agent_module, "configure_sdk_logging", lambda **_kwargs: None)
+    monkeypatch.setattr(cyber_agent_module, "get_config_manager", lambda: FakeConfigManager())
+    monkeypatch.setattr(cyber_agent_module, "resolve_operation_targets", lambda *_args: [SimpleNamespace(value="https://example.test")])
+    monkeypatch.setattr(cyber_agent_module, "sanitize_target_name", lambda _target: "example_test")
+    monkeypatch.setattr(cyber_agent_module, "require_prompt_token_limit", lambda *_args: 32_000)
+    monkeypatch.setattr(cyber_agent_module, "resolve_tool_result_max_chars", lambda *_args: 6000)
+    monkeypatch.setattr(cyber_agent_module, "initialize_browser", lambda **_kwargs: None)
+    monkeypatch.setattr(cyber_agent_module, "initialize_memory_system", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(cyber_agent_module, "get_memory_client", lambda **_kwargs: memory_client)
+    monkeypatch.setattr(cyber_agent_module.prompts, "get_module_loader", lambda: FakeLoader())
+    monkeypatch.setattr(cyber_agent_module.prompts, "get_system_prompt", lambda **_kwargs: "base prompt")
+    monkeypatch.setattr(cyber_agent_module, "discover_mcp_tools", lambda _config: [])
+    monkeypatch.setattr(cyber_agent_module, "resolve_seclists_root", lambda: str(tmp_path / "seclists"))
+    monkeypatch.setattr(cyber_agent_module, "tool_append_description", lambda *_args: None)
+    monkeypatch.setattr(cyber_agent_module, "create_absolute_path_editor", lambda editor: editor)
+    monkeypatch.setattr(cyber_agent_module, "create_artifact_reader", lambda *_args, **_kwargs: "artifact_reader")
+    monkeypatch.setattr(cyber_agent_module, "get_capabilities", lambda *_args: SimpleNamespace(supports_tools=True))
+    monkeypatch.setattr(cyber_agent_module, "set_memory_event_emitter", lambda _emitter: None)
+    monkeypatch.setattr(cyber_agent_module, "init_agent_factory", lambda _config: None)
+    monkeypatch.setattr(cyber_agent_module, "ConcurrentToolExecutor", lambda: "executor")
+    monkeypatch.setattr(cyber_agent_module, "print_status", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(cyber_agent_module, "ToolRepeatGuardHook", lambda *_args: "repeat-guard")
+
+    import modules.handlers.react.agent_event_handler as event_handler_module
+    import modules.handlers.react.hooks as hooks_module
+
+    FakeCallback.record_external_model_usage = Mock()
+    browser_usage_binding = Mock()
+    monkeypatch.setattr("modules.tools.browser.set_browser_usage_callback", browser_usage_binding)
+    monkeypatch.setattr(event_handler_module, "AgentEventHandler", FakeCallback)
+    monkeypatch.setattr(hooks_module, "ReactHooks", FakeHooks)
+
+    runtime = cyber_agent_module.create_agent_runtime_resources("example.test", "assess", config)
+
+    from modules.handlers.utils import get_tool_name
+
+    names = {get_tool_name(item) for item in [*runtime.tools_list, *runtime.optional_tools_list]}
+    if ctf_mode:
+        assert "discover_flag_candidates" in names
+        assert runtime.system_prompt.index(f"MODULE-GUIDANCE:{module}") < runtime.system_prompt.index("CTF-OVERLAY:execution")
+        assert runtime.termination_policy == "module termination policy\n\nCTF-OVERLAY:termination_policy"
+    else:
+        assert "discover_flag_candidates" not in names
+        assert "CTF-OVERLAY" not in runtime.system_prompt
+        assert runtime.termination_policy == "module termination policy"
 
 
 def test_create_agent_runtime_resources_handles_degraded_integrations(monkeypatch, tmp_path):

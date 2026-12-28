@@ -60,15 +60,15 @@ describe('toolFormatters source coverage', () => {
         expect(toolFormatters.memory_get({query: {target: 'example.com'}})).toContain('target');
         expect(toolFormatters.memory_get({query: '{bad json'})).toContain('{bad json');
 
-        const toon = `plan_overview[1]{objective,current_phase,total_phases}:
-  Test portal,2,4
-plan_phases[4]{id,title,status,criteria}:
+        const toon = `plan_overview[1]{objective,total_phases}:
+  Test portal,4
+plan_phases[4]{id,title,terminal_status,criteria}:
   1,Recon,done,map
-  2,Auth,active,test login`;
+  2,Auth,unevaluated,test login`;
 
-        expect(getToonPlanPreview(toon)).toBe('Test portal (Phase 2/4 – Auth)');
+        expect(getToonPlanPreview(toon)).toBe('Test portal (4 phases – Auth)');
         expect(getToonPlanPreview('not a toon plan')).toBeNull();
-        expect(getToonPlanPreview('plan_overview[1]{objective,current_phase,total_phases}:\nOnly objective')).toBeNull();
+        expect(getToonPlanPreview('plan_overview[1]{objective,total_phases}:\nOnly objective')).toBeNull();
     });
 
     it('formats shell input variants with flags and extras', () => {

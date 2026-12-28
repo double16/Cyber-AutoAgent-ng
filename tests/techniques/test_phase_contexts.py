@@ -10,7 +10,7 @@ from modules.tools.memory import PlanPhase
 
 
 def test_phase_contexts_survive_wire_and_structured_output_round_trip():
-    phase = PlanPhase(id=1, title="Arbitrary title", status="active", technique_contexts=("hypothesis_generation",))
+    phase = PlanPhase(id=1, title="Arbitrary title", technique_contexts=("hypothesis_generation",))
     assert PlanPhase.from_obj(phase.to_dict()).technique_contexts == ("hypothesis_generation",)
     output = PlanPhaseOutput(
         id=1, title="Arbitrary title", produces_hypotheses=True, technique_contexts=["hypothesis_generation"]
@@ -18,7 +18,7 @@ def test_phase_contexts_survive_wire_and_structured_output_round_trip():
     assert PlanPhase.from_obj(output.model_dump()).technique_contexts == phase.technique_contexts
     assert (
         PlanPhase.from_obj(
-            {"id": 1, "title": "Legacy", "status": "pending", "produces_hypotheses": False}
+            {"id": 1, "title": "Legacy", "produces_hypotheses": False}
         ).technique_contexts
         == ()
     )
@@ -31,7 +31,6 @@ def test_invalid_phase_context_metadata_is_rejected(contexts):
             {
                 "id": 1,
                 "title": "Arbitrary",
-                "status": "pending",
                 "produces_hypotheses": False,
                 "technique_contexts": contexts,
             }

@@ -17,7 +17,7 @@ def controller_for(monkeypatch, responses, *, corrections=3, subject="https://ta
     plan = _plan()
     phase = replace(plan.phases[0], id=4, title="Generate evidence-grounded hypotheses",
                     technique_contexts=("hypothesis_generation",))
-    plan = replace(plan, current_phase=4, phases=[phase])
+    plan = replace(plan, phases=[phase])
     state = FakeState(plan)
     prompts, submissions, events = [], [], []
     responses = iter(responses)

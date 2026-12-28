@@ -237,7 +237,7 @@ Browser operations and typed login actions share the following timeout. Docker C
 
 ## Operation modules
 
-Bundled modules are `web`, `web_recon`, `ctf`, `threat_emulation`, `context_navigator`, and `code_security`. Module
+Bundled modules are `web`, `web_recon`, `threat_emulation`, `context_navigator`, and `code_security`. CTF is an operation mode (`--ctf` / `CYBER_CTF`), orthogonal to the module, with optional structured `--flag-format` and `--flag-length` configuration. Module
 selection is available in both interfaces. See [`operation_plugins.md`](operation_plugins.md) for module manifests,
 prompt inheritance, and custom-tool development.
 

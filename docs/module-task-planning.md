@@ -85,11 +85,8 @@ required.
 | --- | --- | --- | --- |
 | `web` | `fanout_with_synthesis` | `entrypoint_technology`, `bounded_crawl`, `client_side_api`, `auth_workflow` | Controller-owned `inventory_synthesis` producing `inventory_manifest` |
 | `web_recon` | `fanout` | `service_entrypoints`, `technology_trust_boundary`, `access_context_session`, `workflow_high_value_areas`, `safe_read_only_verification` | None |
-| `ctf` | `fanout_with_synthesis` | `challenge_hints`, `endpoint_capabilities`, `access_context`, `flag_path` | Controller-owned `challenge_surface_synthesis` producing an `artifact` |
 
-All three contracts require at least three mapping tasks. `ctf` additionally permits a direct single-step task for
-the `flag_path` workstream when the challenge is demonstrably a single-step case; the proposal must include an
-inapplicability or scope rationale as required by the contract.
+Both contracts require at least three mapping tasks. In CTF mode, plan guidance additionally suggests a `flag_path` workstream and a final `objective_dependent` flag-confirmation phase where the module's planning allows it; that decomposition is advisory.
 
 The following modules have no phase-task contract and retain the generic task-creation behavior:
 
@@ -106,10 +103,11 @@ The controller prioritizes mapping tasks before synthesis tasks within a phase. 
 mapping workstream dependencies so the intended ordering is visible in durable task metadata.
 
 The contract guarantees validated fan-out at task creation; it does not reserve execution time for every planned
-task. Phase budget caps can still defer contracted tasks. Before a later phase creates work for a missing contracted
-producer, the controller resumes actionable (`active` or `pending`) mapping work before synthesis work from that
-earlier contract. The resumed task keeps its owning phase context while consuming the later phase's available budget,
-so the old phase cap is not applied a second time.
+task. There are no per-phase budget caps: budget is global only, terminating the operation at the global limit and,
+in `auto` work-selection mode, switching from coverage to impact once remaining budget drops strictly below 30%.
+Before a later phase creates work for a missing contracted producer, the controller resumes actionable (`active` or
+`pending`) mapping work before synthesis work from that earlier contract. The resumed task keeps its owning phase
+context.
 
 Terminal `partial_failure` and `blocked` contract tasks are not retried automatically. They retain the normal
 replacement-task workflow. If no actionable producer task remains and the required output is still unavailable, the
@@ -128,7 +126,7 @@ provenance checks.
 ## Implementation reference
 
 - Contract model and validation: `src/modules/operation_plugins/planning_contracts.py`
-- Module declarations: `src/modules/operation_plugins/{web,web_recon,ctf}/module.yaml`
+- Module declarations: `src/modules/operation_plugins/{web,web_recon}/module.yaml`
 - Proposal metadata and persistence: `src/modules/tools/memory.py`
 - Contract loading and task selection: `src/modules/agents/multi_agent_workflow.py`
 - Contract tests: `tests/test_planning_contracts.py`

@@ -288,7 +288,7 @@ Use read-only queries with explicit operation scope. Replace the placeholders wi
 
 ```bash
 sqlite3 -readonly -header -column "$snapshot" \
-  "SELECT logical_target, operation_id, created_at
+  "SELECT logical_target, operation_id, ctf_mode, flag_format, flag_length, created_at
      FROM operations
     ORDER BY created_at DESC
     LIMIT 20;"
@@ -296,13 +296,13 @@ sqlite3 -readonly -header -column "$snapshot" \
 
 ```bash
 sqlite3 -readonly -header -column "$snapshot" \
-  "SELECT p.logical_target, p.operation_id, p.objective, p.current_phase,
+  "SELECT p.logical_target, p.operation_id, p.objective,
           p.total_phases, p.assessment_complete, p.created_at, p.updated_at
      FROM plans AS p
     WHERE p.logical_target = 'TARGET'
       AND p.operation_id = 'OPERATION_ID';
 
-   SELECT phase, status, title, task_uid, kind, target_scope, status_reason,
+   SELECT phase, status, title, task_uid, kind, priority, target_scope, status_reason,
           created_at, updated_at
      FROM tasks
     WHERE logical_target = 'TARGET'
@@ -404,6 +404,17 @@ sqlite3 -readonly -header -column "$snapshot" \
     WHERE logical_target = 'TARGET'
       AND discovered_operation_id = 'OPERATION_ID'
     ORDER BY updated_at DESC, flow_id;"
+```
+
+Phases (including `terminal_status` and `task_creation_mode`) are stored in the `plans.plan_data` JSON document
+for the plan selected above; there is no separate `plan_phases` table and `plans` has no `current_phase` column.
+
+```sql
+SELECT logical_target, operation_id, phase_id, last_attempted_fingerprint, exhausted, updated_at
+  FROM phase_creation_ledger
+ WHERE logical_target = 'TARGET'
+   AND operation_id = 'OPERATION_ID'
+ ORDER BY phase_id;
 ```
 
 Use `credential_target_aliases` when checking user-declared target aliases. Treat database rows as structured

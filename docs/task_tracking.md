@@ -6,7 +6,8 @@ The task tracking system implements **phase-aware persistent state** using a loc
 
 Long operations degrade when a single model conversation owns all orchestration. The current design separates durable workflow control from model reasoning:
 
-- **Python controller**: owns plan creation/recovery, active phase selection, task activation, phase advancement, budget checks, and task closure.
+- **Python controller**: owns plan creation/recovery, global next-task selection, task activation, phase
+  terminal verdicts, budget checks, and task closure.
 - **Short-lived agents**: create plans, build prompts, execute task objectives, create new tasks when permitted, and evaluate task/phase outcomes.
 - **SQLite application store**: persists target/operation-scoped workflow state across context pruning, model failures,
   continued runs, and append-only per-model metric captures in the shared `outputs/cyber_autoagent.db` database.
@@ -22,12 +23,12 @@ The workflow controller creates focused agents as needed:
 |------|---------|-----------------------------|
 | `plan_creator` | Create or revise an initial high-level plan | No; returns structured plan data for Python to store |
 | `plan_critic` | Approve a proposed plan or return actionable revision feedback | No |
-| `task_creator` | Return typed task proposals for the current phase | No; Python validates and persists the payload |
+| `task_creator` | Return typed task proposals for the creation-target phase | No; Python validates and persists the payload |
 | `task_prompt_builder` | Build a task-specific execution prompt and select applicable memory/tools | No |
 | `task_prompt_critic` | Approve a proposed task prompt or return actionable revision feedback | No |
 | `task_executor` | Execute one active task objective | Records acceptance results and may create contracted follow-up work |
 | `task_evaluator` | Decide whether the active task is `done`, `partial_failure`, or `blocked` | No; returns a structured decision |
-| `phase_evaluator` | Decide whether the active phase should continue or become terminal | No; returns a structured decision |
+| `phase_evaluator` | Decide whether a drained phase should continue or become terminal | No; runs as a fresh priority -1 task per drain and returns a structured decision |
 
 Task and phase evaluators are review-only roles. They receive only `editor` for reading referenced artifacts and
 `memory_retrieve` for reviewing existing memories. They do not receive shell or execution tools and must not perform the
@@ -46,7 +47,8 @@ The task creator receives a deterministic controller-owned prompt and a flat `Ta
 contains its title, objective, required limits object, one concise criterion, and optional procedure, snapshot, and
 target fields. For snapshot proposals, Python silently discards `limits` and `output_kind`; procedure methods remain
 invalid. Python compiles the full
-immutable acceptance contract, assigns pending status and the active phase, and infers target scope from `target_ids`.
+immutable acceptance contract, assigns pending status and the creation-target phase, and infers target scope from
+`target_ids`.
 The controller permits a configurable number of corrected structured payloads after an initial rejection and stops the
 role when that allowance is exhausted. It never retries after tasks are successfully stored.
 
@@ -130,13 +132,12 @@ For example, one failed combined task can be split into two successful tasks:
 ```json
 {
   "objective": "Assess the web application",
-  "current_phase": 1,
   "total_phases": 3,
   "assessment_complete": false,
   "phases": [
-    {"id": 1, "title": "Reconnaissance", "status": "active", "criteria": "Map reachable attack surface"},
-    {"id": 2, "title": "Validation", "status": "pending", "criteria": "Validate high-signal hypotheses"},
-    {"id": 3, "title": "Reporting Prep", "status": "pending", "criteria": "Ensure evidence is complete"}
+    {"id": 1, "title": "Reconnaissance", "terminal_status": null, "criteria": "Map reachable attack surface"},
+    {"id": 2, "title": "Validation", "terminal_status": null, "criteria": "Validate high-signal hypotheses"},
+    {"id": 3, "title": "Reporting Prep", "terminal_status": null, "criteria": "Ensure evidence is complete"}
   ]
 }
 ```
@@ -237,16 +238,29 @@ The controller runs this loop:
 1. Load the current plan.
 2. If no plan exists, run `plan_creator`, then apply the configured critic/revision cycle before storing an approved
    plan. A final critic rejection fails the workflow without persisting the draft.
-3. If a plan was previously marked complete at startup, reopen the earliest phase with active or pending tasks and
-   mark later phases with actionable tasks pending.
-4. Ensure exactly one active phase, or mark the plan complete if all phases are terminal.
-5. If an active task exists for the active phase, run it first.
-6. If no active task exists, choose the next pending task unless the phase is at or beyond its soft budget cap.
-7. If no task should be activated, run `phase_evaluator`.
-8. If the phase evaluator returns a terminal status, Python marks the phase and activates the next pending phase.
-9. If the phase should continue but has no active/pending task, run task creation. Missing snapshot prerequisites
-   reject dependent coverage tasks; the repair pass creates a bounded inventory task in the active phase first.
-10. If task creation and its bounded prerequisite repair both produce no tasks, raise a workflow invariant error.
+3. If a plan was previously marked complete at startup, reopen it: only `assessment_complete` is reset, and phase
+   `terminal_status` values are kept (display state is derived from tasks, never stored). A completed plan is
+   reworked only through the global selector below.
+4. Select the next work globally over all non-terminal phases (there is no current or active phase and at most one
+   globally active task): the active task if one exists; otherwise the globally best pending task under the
+   effective work-selection direction (`coverage` ascending phase, `impact` descending, or `auto`, which switches
+   from coverage to impact once remaining budget drops strictly below 30%); otherwise the earliest input-ready,
+   non-exhausted creator-eligible phase for task creation; otherwise a drainable phase in work-selection
+   direction; otherwise the first open phase in that direction.
+5. Run the active task first when one exists.
+6. Activate the globally selected pending task, including a pending `phase_evaluator` task created on a drain.
+7. With no pending or active work, run task creation for the creator-eligible target phase. Creation is gated on
+   input readiness per `task_creation_mode` (snapshot, hypothesis, finding, and objective dependencies defer until
+   their inputs exist or prior phases are terminal) and on a per-fingerprint creation ledger, so a repeated
+   empty creation does not loop. Missing snapshot prerequisites reject dependent coverage tasks; the repair pass
+   creates a bounded inventory task in the creation-target phase first.
+8. Once creation for a fingerprint has drained (no new pending work), Python creates a fresh `phase_evaluator`
+   task (priority -1, selected last) for that drain and runs it through the normal task path. The evaluator
+   returns `continue`, `done`, `partial_failure`, or `blocked`; Python marks the phase terminal when the verdict
+   is terminal, and a later drain creates a new evaluator task. Controller-owned phases drain through direct
+   classification instead of generic creation or evaluation.
+9. With no creator-eligible or drainable phase and inputs still not ready, defer: the loop re-selects globally
+   instead of closing a phase prematurely. A persistent no-progress signature raises a workflow invariant error.
 11. For each active task:
     - run `task_prompt_builder`, then apply the configured critic/revision cycle
     - validate assigned credentials and establish the opaque authentication context after prompt approval and before
@@ -261,7 +275,7 @@ The controller runs this loop:
     - treat the semantic evaluator verdict as terminal because the atomic acceptance ledger is immutable
     - stop the executor event loop immediately after complete acceptance is stored
     - after the configured cycle limit, Python marks the task with the evaluator's final status and reason
-    - loop back to active phase/task selection
+    - loop back to global next-task selection
 12. When all phases are terminal, Python marks the plan complete and emits the completion `termination_reason` event for UI consumers.
 
 Controller-owned inventory synthesis and web baseline tasks bypass prompt building and executor creation. Their
@@ -406,48 +420,24 @@ access another system.
 Operation-objective candidates use a separate lifecycle. `store_objective_candidate` creates an
 `objective_validation` task, and `record_objective_validation` records confirmed, rejected, or inconclusive objective
 status with confidence and artifacts. Candidate registration rejects values absent from the cited artifact and values
-that violate explicit objective constraints. The CTF module additionally exposes `discover_flag_candidates`, which
-deterministically scans artifacts for braced flags and standalone 64- or 128-character hexadecimal flags, then returns
-opaque candidate references. Objective validation never changes a vulnerability finding's resolution. For flag
-objectives, Python also enforces objective-derived format and exact-length constraints and requires at least 80%
-confidence for confirmation. Reports show these results under **Objective Validation**, outside vulnerability counts.
+that violate structured flag constraints (`--flag-format` / `--flag-length`, persisted on the operation). In CTF mode,
+`discover_flag_candidates` deterministically scans artifacts for braced flags and standalone 64- or 128-character hexadecimal
+flags (or only the configured format when set), then returns opaque candidate references. Objective validation never
+changes a vulnerability finding's resolution. For flag objectives, Python enforces configured format and exact-length
+constraints and requires at least 80% confidence for confirmation. Reports show these results under **Objective Validation**, outside vulnerability counts.
 
 After creating or durably changing a plan, the controller also emits a standard `output` event containing the
-objective, current phase, and status of every phase. These snapshots appear in interactive and headless output.
+objective and the `terminal_status` (or `unevaluated`) of every phase. These snapshots appear in interactive and headless output.
 Unchanged plan reads do not emit an event, and display failures do not interrupt persistence or workflow execution.
 
 ## Budget Policy
 
-Budget progress is distributed across phases using mandatory proportional caps:
-
-```text
-phase_cap = phase_id / total_phases * 100
-```
-
-When a phase reaches its cap, the controller performs no more task work for that phase. An active task returns to
-`pending` with a hard-cap deferral reason, existing pending tasks remain pending, and `phase_evaluator` must return
-`done`, `partial_failure`, or `blocked` before Python advances the plan. Task deferral emits `task_deferred`; it does
-not emit `task_done` or finalize a pending finding validation as failed. If terminal evaluation fails, Python closes
-the phase as `partial_failure` so the current run still advances to later phases.
-
-On continuation, phases containing deferred work reopen in plan order. The earliest actionable phase becomes active,
-later actionable phases become pending, and the normal phase transition processes all of them within the continued
-run's new budget.
-
-```mermaid
-stateDiagram-v2
-    active_task --> pending_task: phase hard cap / task_deferred
-    active_phase --> terminal_phase: terminal phase evaluation
-    terminal_phase --> active_phase: continuation with pending tasks
-    pending_task --> active_task: resumed execution
-```
-
-The controller also tracks advisory budget checkpoints at 20%, 40%, 60%, 80%, and 90%. Below the phase cap, crossing
-a checkpoint asks the phase evaluator whether continuing the current phase is still the best use of remaining budget.
-These checkpoints may return `continue` and are not injected as prompt instructions.
-
-This design prefers reaching all phases and deferring unfinished tasks for an explicitly continued operation over
-spending too much of the current run's budget on one phase.
+There are no per-phase budget caps. Budget progress is global: the controller raises `BudgetLimitReached` when the
+global budget limit is reached, and in `auto` work-selection mode it switches from coverage to impact once remaining
+budget drops strictly below 30%. Phase evaluation may return `continue`, `done`, `partial_failure`, or `blocked`
+based on phase evidence and durable task state; no phase is closed or deferred solely because global budget progress
+crossed a proportional threshold. Reporting and evaluation reserves cover tokens and cost only, and budget may be
+exceeded while required reporting and evaluation completes.
 
 ## Tool Policy
 
@@ -547,7 +537,7 @@ Python decides when any pending task becomes active.
 
 `create_tasks` returns structured JSON containing `complete`, `created_count`, and `duplicate_count`. It does not
 activate pending tasks or return active-task XML. Exact task identities and completed snapshot item filtering are
-scoped to the active phase: reuse of one inventory in a later phase creates new work for that phase. A duplicate-only
+scoped to the creation-target phase: reuse of one inventory in a later phase creates new work for that phase. A duplicate-only
 result does not close the retained creator tool, so a bounded correction can still create actionable tasks.
 
 Shell command arrays are fail-fast: sequential arrays stop at the first failed command, while parallel arrays finish
@@ -645,7 +635,7 @@ Short-lived agents reduce dependence on preserving one huge conversation. Each w
 
 - base Cyber-AutoAgent system prompt
 - module execution guidance
-- current plan and active phase objective
+- current plan and selected phase objective
 - active task objective, when applicable
 - relevant Qdrant memory items
 - selected tool names and short descriptions
@@ -670,8 +660,8 @@ Successful work scores highest, active work has a small cost, pending/deferred w
 contains unfinished or failed tasks. Pending future phases do not count as failures.
 
 When the previous phase produced a valid inventory manifest, Python reuses the deterministic task fan-out grouping to
-predict the number of tasks expected in the current phase. Missing fan-out modestly reduces health after that phase is
-active. Prediction is telemetry only and never creates tasks or changes workflow state.
+predict the number of tasks expected in the selected phase. Missing fan-out modestly reduces health after that phase
+drains. Prediction is telemetry only and never creates tasks or changes workflow state.
 
 Health also estimates whether the remaining assessment coverage fits the remaining budget reported by
 `progressPercent`. It compares inventory-weighted unfinished tasks and predicted fan-out with the remaining utilization
@@ -706,7 +696,8 @@ The task system now combines durable state with multi-agent execution:
 - Python owns state transitions.
 - Agents do short, defined work.
 - Active tasks run before pending tasks.
-- Budget progress is a soft phase cap.
+- Global budget progress only terminates the run at the global limit and, in `auto` mode, switches work selection
+  to impact below 30% remaining budget.
 - `create_tasks` remains available for durable work capture.
 - Phase terminal states are explicit: `done`, `partial_failure`, and `blocked`. Task terminal states additionally
   include `superseded` for resolved replacement lineage.

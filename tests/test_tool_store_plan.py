@@ -11,8 +11,8 @@ from tests.helpers.memory_tasks import store_plan
 
 
 def test_store_plan_with_operation_plan_object():
-    plan_data = {"objective": "Test", "current_phase": 1, "total_phases": 1,
-                 "phases": [{"id": 1, "title": "P1", "status": "active", "criteria": "c1", "produces_hypotheses": False}]}
+    plan_data = {"objective": "Test", "total_phases": 1,
+                 "phases": [{"id": 1, "title": "P1", "criteria": "c1", "produces_hypotheses": False}]}
     plan_obj = OperationPlan.from_obj(plan_data)
     with patch("modules.tools.memory._ensure_memory_client") as mc, patch("modules.tools.memory._user_id") as mui, patch("modules.tools.memory._operation_id") as mopid:
         mock_client = MagicMock()
@@ -27,8 +27,8 @@ def test_store_plan_with_operation_plan_object():
 
 
 def test_store_plan_with_dict():
-    plan_dict = {"objective": "Test", "current_phase": 1, "total_phases": 1,
-                 "phases": [{"id": 1, "title": "P1", "status": "active", "criteria": "c1", "produces_hypotheses": False}]}
+    plan_dict = {"objective": "Test", "total_phases": 1,
+                 "phases": [{"id": 1, "title": "P1", "criteria": "c1", "produces_hypotheses": False}]}
     with patch("modules.tools.memory._ensure_memory_client") as mc, patch("modules.tools.memory._user_id") as mui:
         mock_client = MagicMock()
         mc.return_value = mock_client
@@ -42,8 +42,8 @@ def test_store_plan_with_dict():
 
 
 def test_store_plan_with_json_string():
-    plan_dict = {"objective": "Test", "current_phase": 1, "total_phases": 1,
-                 "phases": [{"id": 1, "title": "P1", "status": "active", "criteria": "c1", "produces_hypotheses": False}]}
+    plan_dict = {"objective": "Test", "total_phases": 1,
+                 "phases": [{"id": 1, "title": "P1", "criteria": "c1", "produces_hypotheses": False}]}
     plan_json = json.dumps(plan_dict)
     with patch("modules.tools.memory._ensure_memory_client") as mc, patch("modules.tools.memory._user_id") as mui:
         mock_client = MagicMock()
@@ -82,16 +82,15 @@ def test_store_plan_invalid_input():
 def test_store_plan_phase_change_validation_refusal():
     prev_plan_data = {
         "objective": "Test",
-        "current_phase": 1,
         "total_phases": 2,
         "phases": [
-            {"id": 1, "title": "P1", "status": "active", "criteria": "c1", "produces_hypotheses": False},
-            {"id": 2, "title": "P2", "status": "pending", "criteria": "c2", "produces_hypotheses": False}
+            {"id": 1, "title": "P1", "criteria": "c1", "produces_hypotheses": False},
+            {"id": 2, "title": "P2", "criteria": "c2", "produces_hypotheses": False}
         ]
     }
     prev_plan = OperationPlan.from_obj(prev_plan_data)
-    new_plan_data = prev_plan_data.copy()
-    new_plan_data["current_phase"] = 2
+    new_plan_data = json.loads(json.dumps(prev_plan_data))
+    new_plan_data["phases"][0]["terminal_status"] = "done"
     new_plan = OperationPlan.from_obj(new_plan_data)
     mock_tool_context = MagicMock(spec=ToolContext)
     mock_agent = MagicMock()
@@ -115,16 +114,15 @@ def test_store_plan_phase_change_validation_refusal():
 def test_store_plan_phase_change_allowed_no_tasks():
     prev_plan_data = {
         "objective": "Test",
-        "current_phase": 1,
         "total_phases": 2,
         "phases": [
-            {"id": 1, "title": "P1", "status": "active", "criteria": "c1", "produces_hypotheses": False},
-            {"id": 2, "title": "P2", "status": "pending", "criteria": "c2", "produces_hypotheses": False}
+            {"id": 1, "title": "P1", "criteria": "c1", "produces_hypotheses": False},
+            {"id": 2, "title": "P2", "criteria": "c2", "produces_hypotheses": False}
         ]
     }
     prev_plan = OperationPlan.from_obj(prev_plan_data)
-    new_plan_data = prev_plan_data.copy()
-    new_plan_data["current_phase"] = 2
+    new_plan_data = json.loads(json.dumps(prev_plan_data))
+    new_plan_data["phases"][0]["terminal_status"] = "done"
     new_plan = OperationPlan.from_obj(new_plan_data)
     mock_tool_context = MagicMock(spec=ToolContext)
     mock_agent = MagicMock()
@@ -138,22 +136,21 @@ def test_store_plan_phase_change_allowed_no_tasks():
         mock_client.store_plan.return_value = {"status": "success", "plan": new_plan.to_toon()}
         result = store_plan(memory, new_plan, tool_context=mock_tool_context)
         assert "plan_overview[1]" in result
-        assert "Test,2,2" in result
+        assert "Test,2" in result
 
 
 def test_store_plan_phase_change_refused_with_active_task_at_high_budget_progress():
     prev_plan_data = {
         "objective": "Test",
-        "current_phase": 1,
         "total_phases": 2,
         "phases": [
-            {"id": 1, "title": "P1", "status": "active", "criteria": "c1", "produces_hypotheses": False},
-            {"id": 2, "title": "P2", "status": "pending", "criteria": "c2", "produces_hypotheses": False}
+            {"id": 1, "title": "P1", "criteria": "c1", "produces_hypotheses": False},
+            {"id": 2, "title": "P2", "criteria": "c2", "produces_hypotheses": False}
         ]
     }
     prev_plan = OperationPlan.from_obj(prev_plan_data)
-    new_plan_data = prev_plan_data.copy()
-    new_plan_data["current_phase"] = 2
+    new_plan_data = json.loads(json.dumps(prev_plan_data))
+    new_plan_data["phases"][0]["terminal_status"] = "done"
     new_plan = OperationPlan.from_obj(new_plan_data)
     mock_tool_context = MagicMock(spec=ToolContext)
     mock_agent = MagicMock()
@@ -178,9 +175,8 @@ def test_store_plan_assessment_complete_reminder():
     """Test store_plan adds a reminder when all phases are done but assessment wasn't marked complete."""
     plan_data = {
         "objective": "Test",
-        "current_phase": 1,
         "total_phases": 1,
-        "phases": [{"id": 1, "title": "P1", "status": "done", "criteria": "c1", "produces_hypotheses": False}],
+        "phases": [{"id": 1, "title": "P1", "terminal_status": "done", "criteria": "c1", "produces_hypotheses": False}],
         "assessment_complete": False
     }
     plan_obj = OperationPlan.from_obj(plan_data)
@@ -192,7 +188,7 @@ def test_store_plan_assessment_complete_reminder():
 
         # Simulate what QdrantMemoryClient.store_plan does.
         def side_effect(plan, user_id=None, operation_id=None):
-            if all(p.status == "done" for p in plan.phases) and not plan.assessment_complete:
+            if all(p.terminal_status == "done" for p in plan.phases) and not plan.assessment_complete:
                 # Need to use object.__setattr__ because OperationPlan is frozen=True
                 object.__setattr__(plan, "assessment_complete", True)
                 return {

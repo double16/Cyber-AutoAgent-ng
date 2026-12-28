@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 PLUGIN_ROOT = Path(__file__).parents[1] / "src" / "modules" / "operation_plugins"
-MODULES = ("code_security", "context_navigator", "ctf", "threat_emulation", "web", "web_recon")
+MODULES = ("code_security", "context_navigator", "threat_emulation", "web", "web_recon")
 PROMPT_SECTIONS = (
     "<operation_intent>",
     "<access_and_scope>",
@@ -60,7 +60,7 @@ def test_code_security_access_is_repository_only_and_static():
     assert "Do not access network targets" in prompt
 
 
-@pytest.mark.parametrize("module", ("web", "ctf", "code_security"))
+@pytest.mark.parametrize("module", ("web", "code_security"))
 def test_hypothesis_modules_require_detailed_paths_and_research_context(module):
     prompt = (PLUGIN_ROOT / module / "execution_prompt.md").read_text(encoding="utf-8")
     hypothesis_prompt = (PLUGIN_ROOT / module / "hypothesis_prompt.md").read_text(encoding="utf-8")
@@ -81,7 +81,7 @@ def test_context_navigator_access_is_limited_to_granted_post_access_context():
     assert "Do not read sensitive data content" in prompt
 
 
-@pytest.mark.parametrize("module", ("ctf", "web", "web_recon"))
+@pytest.mark.parametrize("module", ("web", "web_recon"))
 def test_external_modules_explicitly_require_network_only_target_access(module):
     prompt = (PLUGIN_ROOT / module / "execution_prompt.md").read_text(encoding="utf-8")
 
@@ -147,14 +147,13 @@ def test_web_phase_prose_uses_logical_references_without_numbered_dependencies(m
     assert not re.search(r"\bphases?[\s-]+\d", policy, re.IGNORECASE)
 
 
-def test_ctf_access_context_uses_credential_store_without_adding_an_assessment_phase():
-    prompt = (PLUGIN_ROOT / "ctf" / "execution_prompt.md").read_text(encoding="utf-8")
-    policy = (PLUGIN_ROOT / "ctf" / "termination_policy.md").read_text(encoding="utf-8")
+def test_ctf_overlay_access_context_uses_credential_store_without_adding_an_assessment_phase():
+    # CTF is now an overlay over the active module, which keeps access-context
+    # ownership; the overlay must not add an assessment phase of its own.
+    from modules.modes.ctf.prompts import load_ctf_overlay_prompt
 
-    assert "phase-one access-context workstream" in prompt
-    assert "checked-out, target-scoped credential-store identities" in prompt
-    assert "credential-ID-backed comparisons" in prompt
-    assert "access-context task must preserve unauthenticated behavior" in policy
+    policy = load_ctf_overlay_prompt("termination_policy")
+    assert "flag-confirmation phase" in policy
     assert "Authentication Coverage" not in policy
 
 
@@ -407,12 +406,17 @@ def test_evaluator_synthesis_recovery_is_closure_only_without_bookkeeping():
 
 
 def test_ctf_policy_requires_artifact_backed_flag_without_worker_termination():
-    prompt = (PLUGIN_ROOT / "ctf" / "execution_prompt.md").read_text(encoding="utf-8")
-    policy = (PLUGIN_ROOT / "ctf" / "termination_policy.md").read_text(encoding="utf-8")
+    from modules.modes.ctf.config import FlagConfig
+    from modules.modes.ctf.prompts import load_ctf_execution_prompt, load_ctf_overlay_prompt
 
-    assert "call `discover_flag_candidates` with that artifact" in prompt
-    assert "do not\n  claim or perform task, phase, or operation termination" in prompt
-    assert "Do not\ndeclare the overall operation successful" in policy
+    prompt = load_ctf_execution_prompt(FlagConfig(ctf_mode=True, flag_format=r"ZZ-\d+", flag_length=6))
+    policy = load_ctf_overlay_prompt("termination_policy")
+
+    assert "call `discover_flag_candidates` with that artifact" in " ".join(prompt.split())
+    assert "do not claim or perform task, phase, or operation termination" in " ".join(prompt.split())
+    assert "Confidence below 80%" in prompt
+    assert "objective_dependent" in policy
+    assert "flag_format" in prompt or "ZZ-" in prompt
     assert "Coverage Closure" not in policy
     assert "coverage tasks" not in prompt
 

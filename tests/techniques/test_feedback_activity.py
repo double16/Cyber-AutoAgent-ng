@@ -77,7 +77,7 @@ def test_continuation_uses_each_tasks_own_phase():
     runtime = NS(technique_service=service, operation_id="op")
     task = NS(task_uid="task", phase=1, kind="standard", acceptance=NS(criteria=[]),
               evidence=[], objective="Title cannot select activity", status="done", status_reason="Recorded plan")
-    plan = NS(current_phase=2, phases=[
+    plan = NS(phases=[
         NS(id=1, technique_contexts=["hypothesis_generation"], produces_hypotheses=True),
         NS(id=2, technique_contexts=["execution"], produces_hypotheses=False),
     ])

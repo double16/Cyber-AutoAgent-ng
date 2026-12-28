@@ -60,7 +60,7 @@ durable evidence for that task rather than deciding that a finding is verified.
 
 ### Task planning contracts
 
-The `web`, `web_recon`, and `ctf` modules optionally declare phase-task contracts under
+The `web` and `web_recon` modules optionally declare phase-task contracts under
 `planning.phase_task_contracts`. These contracts require multiple distinct phase-1 workstreams and, for selected
 modules, one synthesis task. They are validated during task creation and persist planning metadata without requiring
 a database migration. Synthesis contracts must declare `synthesis_execution: controller`; this uses `methods: []` and
@@ -137,12 +137,11 @@ mechanism directly.
 |---------------------|------------------------------------------------|
 | `web`               | Web application and network security           |
 | `web_recon`         | Web reconnaissance, extending `web`            |
-| `ctf`               | CTF challenge solving, extending `web`         |
 | `threat_emulation`  | Threat emulation and ATT&CK-oriented workflows | 
 | `context_navigator` | Post-access environment discovery              |
 | `code_security`     | Static code security analysis                  |
 
-Only the three modules listed in the task-planning documentation currently opt into declarative fan-out contracts.
+Only the two modules listed in the task-planning documentation currently opt into declarative fan-out contracts. CTF flag guidance is layered as an operation mode, not a module.
 `code_security`, `context_navigator`, and `threat_emulation` continue to use generic task planning.
 
 The repository does not encode a production/experimental status field in module manifests. Treat module maturity as a

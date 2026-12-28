@@ -688,7 +688,10 @@ The unified structure organizes all artifacts under operation-specific directori
 
 **Optional Arguments**:
 - `--provider`: Model provider - `bedrock`, `ollama`, `litellm`, or `gemini`, default: bedrock
-- `--module`: Security module, default: `web`; bundled modules also include `web_recon`, `ctf`, `threat_emulation`, `context_navigator`, and `code_security`
+- `--module`: Security module, default: `web`; bundled modules also include `web_recon`, `threat_emulation`, `context_navigator`, and `code_security`
+- `--ctf`: Enable CTF mode (flag capture) orthogonally to `--module`, also settable with `CYBER_CTF`. In CTF mode the default work selection is `impact` unless `--work-selection` or `CYBER_WORK_SELECTION` is set
+- `--flag-format`: Python regular expression a flag must fully match (CTF mode)
+- `--flag-length`: Exact flag length in characters (CTF mode)
 - `--max-duration`: Optional duration budget in minutes
 - `--max-tokens`: Optional total token budget
 - `--max-cost`: Optional total cost budget
@@ -701,7 +704,8 @@ The unified structure organizes all artifacts under operation-specific directori
 - `--keep-memory`: Keep memory data after operation completes (default: true)
 - `--output-dir`: Custom output directory (default: ./outputs)
 - `--mcp-enabled`: Enable MCP tools
-- `--mcp-conns`: Provide JSON of MCP server, the same `mcp.connections` block present in the configuration file 
+- `--mcp-conns`: Provide JSON of MCP server, the same `mcp.connections` block present in the configuration file
+- `--work-selection`: Next-task direction - `auto`, `coverage`, or `impact` (default: `auto`); overrides `CYBER_WORK_SELECTION`
 - `--bug-bounty-header NAME=VALUE`: Add an HTTP marker header for authorized bug bounty traffic (repeatable)
 
 ### Bug Bounty Traffic Markers
@@ -809,6 +813,10 @@ See `.env.example` for complete configuration options and usage examples.
 | Variable                       | Default | Description                                                                                                                   |
 |--------------------------------|---------|-------------------------------------------------------------------------------------------------------------------------------|
 | `CYBER_INCOMPLETE_HEALTH_CAP`  | `0.99`  | Shared score ceiling for incomplete coverage and hard budget-limit termination. Natural health penalties are applied first.   |
+| `CYBER_WORK_SELECTION`         | `auto`  | Next-task direction: `coverage` (ascending phases), `impact` (descending), or `auto` (coverage until remaining budget drops below 30%, then impact). Overrides by `--work-selection`; CTF mode defaults to `impact` when neither is set. |
+| `CYBER_CTF`                    | `false` | Enable CTF mode, also settable with `--ctf`. Orthogonal to `--module`. |
+| `CYBER_FLAG_FORMAT`            | _(unset)_ | Regular expression a flag must fully match in CTF mode, also settable with `--flag-format`. |
+| `CYBER_FLAG_LENGTH`            | _(unset)_ | Exact flag length in characters in CTF mode, also settable with `--flag-length`. |
 
 ## Development & Testing
 
@@ -870,7 +878,7 @@ cyber-autoagent/
 │       │   └── utils.py       # UI utilities and analysis
 │       ├── interfaces/
 │       │   └── react/         # React terminal interface
-│       └── operation_plugins/ # Security modules (web, ctf)
+│       └── operation_plugins/ # Security modules (web, web_recon, …)
 ├── docs/                      # Documentation
 │   ├── architecture.md       # Agent architecture and tools
 │   ├── memory.md             # Qdrant memory system

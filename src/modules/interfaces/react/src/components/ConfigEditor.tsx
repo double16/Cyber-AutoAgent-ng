@@ -52,7 +52,7 @@ const MCP_TRANSPORT_OPTIONS = [
 const MCP_PLUGIN_OPTIONS = [
   { label: '*', value: '*' },
   { label: 'web', value: 'web' },
-  { label: 'ctf', value: 'ctf' },
+  { label: 'web_recon', value: 'web_recon' },
   { label: 'code_security', value: 'code_security' },
   { label: 'context_navigator', value: 'context_navigator' },
   { label: 'threat_emulation', value: 'threat_emulation' },

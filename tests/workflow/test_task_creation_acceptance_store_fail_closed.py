@@ -91,8 +91,8 @@ def test_expand_authentication_comparisons_propagates_acceptance_store_failure(m
 
 def test_authentication_role_catalog_returns_roles_when_acceptance_results_available(monkeypatch):
     plan = OperationPlan(
-        objective="assess", current_phase=1, total_phases=1,
-        phases=[PlanPhase(id=1, title="Inventory", status="active")],
+        objective="assess", total_phases=1,
+        phases=[PlanPhase(id=1, title="Inventory",)],
         targets=[OperationTarget("target-1", "https://target.test", "network")],
     )
     producer = _inventory_producer()
@@ -114,10 +114,10 @@ def test_authentication_role_catalog_returns_roles_when_acceptance_results_avail
 
 def _batches_plan():
     return OperationPlan(
-        objective="assess", current_phase=2, total_phases=2,
+        objective="assess", total_phases=2,
         phases=[
-            PlanPhase(id=1, title="Inventory", status="done"),
-            PlanPhase(id=2, title="Assess", status="active"),
+            PlanPhase(id=1, title="Inventory", terminal_status="done"),
+            PlanPhase(id=2, title="Assess",),
         ],
     )
 

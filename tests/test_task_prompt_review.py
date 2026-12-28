@@ -280,7 +280,7 @@ def test_live_evaluator_distinguishes_capability_from_weakness(
 
 def test_hypothesis_roles_consider_unauthenticated_scenarios_without_forcing_duplicates(semantic_hypothesis_case):
     controller, prompt, _valid = semantic_hypothesis_case
-    phase = memory.PlanPhase(id=1, title="Hypotheses", status="active", produces_hypotheses=True)
+    phase = memory.PlanPhase(id=1, title="Hypotheses", produces_hypotheses=True)
     producer_guidance = " ".join(controller._hypothesis_phase_guidance(phase).split())
     review_guidance = " ".join(prompt.split())
     assert "Consider unauthenticated attack paths alongside applicable authenticated" in producer_guidance
@@ -293,13 +293,14 @@ def test_hypothesis_roles_consider_unauthenticated_scenarios_without_forcing_dup
     assert "reasoned no_testable_hypotheses disposition is successful coverage" in review_guidance
 
 
-@pytest.mark.parametrize("module", ["web", "ctf", "web_recon"])
-def test_method_discovery_policy_survives_prompt_assembly_and_fitting(review_case, module):
+@pytest.mark.parametrize("module,ctf_mode", [("web", False), ("web", True), ("web_recon", False)])
+def test_method_discovery_policy_survives_prompt_assembly_and_fitting(review_case, module, ctf_mode):
     from modules.agents.prompt_context import fit_task_prompt
     from modules.prompts.factory import ModulePromptLoader
 
     controller, plan, task, _subject = review_case
     controller.runtime.config.module = module
+    controller.ctf_mode = ctf_mode
     loader = ModulePromptLoader()
     execution = loader.load_module_execution_prompt(module)
     termination = loader.load_module_termination_policy(module)
@@ -339,10 +340,10 @@ def test_method_discovery_policy_survives_prompt_assembly_and_fitting(review_cas
             assert "GET requests\n  only" in execution
         else:
             assert "attempt bounded POST discovery" in fitted
-            if module == "web":
-                assert "not declared application usages" in fitted
+            if ctf_mode:
+                assert "even without a form or API declaration" in " ".join(fitted.split())
             else:
-                assert "even without a form or API declaration" in fitted
+                assert "not declared application usages" in fitted
             assert "response alone does not establish a vulnerability" in fitted
             assert "bounded POST" in execution
             assert "GET results alone do not establish POST coverage" in termination

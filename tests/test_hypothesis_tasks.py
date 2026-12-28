@@ -81,11 +81,11 @@ def test_controller_compiles_and_deduplicates_with_sqlite_without_creator(
     from modules.tools import memory
     from tests.test_multi_agent_workflow import _runtime
 
-    plan = memory.OperationPlan(objective="Assess", current_phase=phase_id, total_phases=phase_id, phases=[
-        memory.PlanPhase(id=1, title="Candidates", status="done", produces_hypotheses=True,
+    plan = memory.OperationPlan(objective="Assess", total_phases=phase_id, phases=[
+        memory.PlanPhase(id=1, title="Candidates", terminal_status="done", produces_hypotheses=True,
                          source_manifest_refs=("artifact:inventory.json",)),
-        *[memory.PlanPhase(id=index, title="Other work", status="done") for index in range(2, phase_id)],
-        memory.PlanPhase(id=phase_id, title="Investigate", status="active", task_creation_mode="hypothesis_dependent"),
+        *[memory.PlanPhase(id=index, title="Other work", terminal_status="done") for index in range(2, phase_id)],
+        memory.PlanPhase(id=phase_id, title="Investigate", task_creation_mode="hypothesis_dependent"),
     ], targets=[memory.OperationTarget(target_id="target-1", value=value, type="network")])
     store = memory.SQLiteApplicationStore(str(tmp_path / "workflow.db"), "target")
     client = SimpleNamespace(

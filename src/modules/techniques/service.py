@@ -862,6 +862,42 @@ class TechniqueService:
             raise ValueError("Unknown inactive technique selected")
         return decision.selected_id is not None
 
+    def _synchronize_technique_root(self, name: str, root: Any, namespace: str) -> dict[str, int]:
+        """Publish every technique under ``root`` for one namespace; return sync counts."""
+
+        counts = {"added": 0, "updated": 0, "unchanged": 0, "retired": 0}
+        technique_root = root / "techniques"
+        expected = {}
+        for path in sorted(technique_root.rglob("*.md")):
+            if not path.resolve().is_relative_to(technique_root.resolve()):
+                raise ValueError("Technique document escapes its module directory")
+            document = TechniqueDocument(path.read_bytes().decode("utf-8"))
+            lineage = f"{namespace}:{name}:{path.relative_to(root).as_posix()}"
+            from modules.techniques.documents import revision_id
+
+            prior = self.repository.get(revision_id(lineage, document.sha256))
+            category = (
+                "unchanged"
+                if prior
+                else (
+                    "updated" if any(row["lineage"] == lineage for row in self.repository.revisions()) else "added"
+                )
+            )
+            revision = self.store.publish(document, lineage, f"{namespace}:{name}")
+            expected[revision] = document.metadata.active
+            counts[category] += 1
+        counts["retired"] += self.repository.synchronize_module(f"{namespace}:{name}", expected)
+        self.store.reconcile()
+        return counts
+
+    def synchronize_ctf_overlay(self) -> None:
+        """Publish CTF-mode overlay techniques alongside the active module's techniques."""
+
+        from modules.modes.ctf.prompts import OVERLAY_ROOT
+
+        self._synchronize_technique_root("ctf-overlay", OVERLAY_ROOT, "module")
+        self.events.emit("technique_sync_complete", module="ctf-overlay", **self.store.embedding_status())
+
     def synchronize_module(self, loader: Any, module: str) -> None:
         from modules.techniques.policy import resolve_policy
         from modules.techniques.source_preferences import resolve_sources
@@ -881,28 +917,9 @@ class TechniqueService:
             root = loader._find_module_dir(name)
             if root is None:
                 continue
-            technique_root = root / "techniques"
-            expected = {}
-            for path in sorted(technique_root.rglob("*.md")):
-                if not path.resolve().is_relative_to(technique_root.resolve()):
-                    raise ValueError("Technique document escapes its module directory")
-                document = TechniqueDocument(path.read_bytes().decode("utf-8"))
-                lineage = f"module:{name}:{path.relative_to(root).as_posix()}"
-                from modules.techniques.documents import revision_id
-
-                prior = self.repository.get(revision_id(lineage, document.sha256))
-                category = (
-                    "unchanged"
-                    if prior
-                    else (
-                        "updated" if any(row["lineage"] == lineage for row in self.repository.revisions()) else "added"
-                    )
-                )
-                revision = self.store.publish(document, lineage, f"module:{name}")
-                expected[revision] = document.metadata.active
-                counts[category] += 1
-            counts["retired"] += self.repository.synchronize_module(f"module:{name}", expected)
-            self.store.reconcile()
+            root_counts = self._synchronize_technique_root(name, root, "module")
+            for key in counts:
+                counts[key] += root_counts[key]
         self.events.emit("technique_sync_complete", module=module, **counts, **self.store.embedding_status())
 
     def tool(self, operation: str = "", task: str = "", context: MethodologyContext | None = None):

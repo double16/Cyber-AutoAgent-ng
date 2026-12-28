@@ -154,7 +154,7 @@ def test_capture_hook_appends_new_recommendations_and_skips_guidance(scripted_se
 def test_adapter_discovery_and_unavailable_capture(scripted_service, tmp_path, monkeypatch):
     from modules.prompts.factory import get_module_loader
 
-    adapters = signal_adapters(get_module_loader(), "ctf")
+    adapters = signal_adapters(get_module_loader(), "web")
     assert adapters[0].detect(token()) == ["http.jwt"]
     assert (
         signal_adapters(

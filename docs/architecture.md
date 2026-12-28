@@ -14,9 +14,9 @@ The core design philosophy centers on deterministic Python ownership of workflow
 Long-lived autonomous conversations tend to accumulate stale assumptions, lose context, and mutate plan/task state inconsistently. Cyber-AutoAgent keeps the durable operation loop in Python:
 
 - plans, phases, and task statuses are stored in SQLite
-- Python chooses the active phase and task
+- Python chooses the next task globally across non-terminal phases
 - Python applies task and phase evaluator decisions
-- Python controls budget-aware phase progression
+- Python controls phase progression under the global budget limit only
 - agents handle reasoning, prompt tailoring, task execution, task creation, and evaluation
 
 ### Focused Agent Roles
@@ -32,7 +32,8 @@ The controller creates agents for specific jobs:
 - **task_prompt_critic**: approves a proposed task execution prompt or returns actionable revision feedback
 - **task_executor**: executes one active task objective and retains its conversation across critic-guided passes
 - **task_evaluator**: reviews semantically complete acceptance ledgers and returns `done`, `partial_failure`, or `blocked`
-- **phase_evaluator**: returns phase status: `continue`, `done`, `partial_failure`, or `blocked`
+- **phase_evaluator**: runs as a fresh priority -1 task per drained phase and returns phase status: `continue`,
+  `done`, `partial_failure`, or `blocked`
 
 Task-creation repair distinguishes schema validity from controller approval. Proposal-local rejection
 diagnostics identify an index or affected index list: those proposals remain editable while unaffected proposals retain their
@@ -52,6 +53,36 @@ Executors submit an atomic evidence-backed result for every criterion and, for c
 per manifest item. Python resolves typed artifact, memory, observation, and finding evidence before semantic
 evaluation. This preserves broad, cohesive work under one retained executor without allowing moving completion
 targets.
+
+### Global Task Selection and Phase-Evaluator Tasks
+
+There is no current or active phase: phases carry only a `terminal_status` (`done`, `partial_failure`, `blocked`,
+or `not_applicable`) once evaluated, and display state is derived from tasks. Each loop iteration selects the next
+work globally — the single active task, then the globally best pending task, then the earliest input-ready
+creator-eligible phase, then a drainable phase, then the first open phase. Pending tasks are ordered by the
+effective work-selection direction (`--work-selection` / `CYBER_WORK_SELECTION`: `coverage` ascending phase,
+`impact` descending, or `auto` — coverage until remaining budget drops strictly below 30%, then impact; CTF mode
+defaults to `impact` when neither is set), with credential-replacement tasks first, then validation-kind tasks,
+then higher task priority first, synthesis tasks last, and oldest first within the same phase. There are no per-phase budget caps; only the
+global budget limit terminates the operation.
+
+When a phase drains (no live non-evaluator tasks and creation for its fingerprint is recorded or exhausted),
+Python creates a fresh `phase_evaluator` task (kind `phase_evaluator`, priority -1, so it is selected last) and
+runs it through the normal task path. The evaluator's terminal verdict marks the phase; a `continue` verdict
+reopens creation for a changed fingerprint. Task creation is triggered only for input-ready, non-exhausted
+phases with no current non-evaluator tasks, and a persisted creation ledger prevents repeated empty creations
+from looping.
+
+### CTF Mode
+
+CTF mode is an operation mode (`--ctf` / `CYBER_CTF`), orthogonal to `--module`. It layers flag-capture
+execution, termination, and report guidance over the active module's prompts and adds the
+`discover_flag_candidates` tool, which is registered only in CTF mode. Structured `--flag-format` (regular
+expression, full match) and `--flag-length` constraints (also `CYBER_FLAG_FORMAT` / `CYBER_FLAG_LENGTH`) are
+persisted on the operation and enforced by objective validation; flag values are redacted from reports and logs.
+In CTF mode, hypothesis-generation guidance also appends the CTF hypothesis overlay after the module's
+hypothesis guidance. A final `objective_dependent` flag-confirmation phase defers until objective candidates exist or every prior
+phase is terminal.
 
 ### Replacement and Supersession
 
@@ -435,10 +466,10 @@ flowchart LR
     B --> T[Dependent testing]
     R --> G[Explicit gap if repair fails]
 ```
-The hypothesis phase persists its verified source inventory manifest in plan metadata before its execution cap check.
+The hypothesis phase persists its verified source inventory manifest in plan metadata.
 On older plans, the controller reconstructs that binding from valid task assignments or a completed inventory
 producer. This lets the dependent phase measure missing coverage even when the hypothesis phase has no task records.
-If a hypothesis phase reaches its cap before covering every group, the controller records the uncovered groups,
+If a hypothesis phase ends before covering every group, the controller records the uncovered groups,
 continues testing covered groups, and reports the remaining coverage as an incomplete assessment. With no completed
 hypotheses, the dependent phase closes as a partial failure without creating generic testing tasks. If no verified
 source manifest is available, it records a prerequisite gap and also closes as a partial failure.
@@ -662,8 +693,8 @@ result but does not invalidate the immutable acceptance ledger or add an undecla
 
 There is also no prompt optimizer tool, prompt rebuild hook, or stalled-loop conversation rebuild fallback. Prompt
 adaptation is workflow-native: prompt-builder agents receive current plan state, active phase/task context, compact task
-history, memory summaries, and selected optional tool candidates. Python enforces proportional phase budget caps before
-task work and handles separate advisory checkpoints before pending task activation.
+history, memory summaries, and selected optional tool candidates. Python enforces only the global budget limit
+before task work; there are no per-phase budget caps or advisory budget checkpoints.
 
 ### Security Tool Access
 
@@ -748,7 +779,7 @@ sequenceDiagram
             end
         end
 
-        opt Phase checkpoint or soft budget reached
+        opt Phase drained
             Controller->>PhaseEval: Evaluate phase evidence and remaining work
             PhaseEval-->>Controller: Continue, close, or partial_failure
             Controller->>State: Advance or close phase
@@ -954,7 +985,7 @@ Evaluation triggers automatically after operation completion when `ENABLE_AUTO_E
 
 1. **Python-Owned Orchestration**: Durable workflow state is managed by code, not by prompt instructions.
 2. **Focused Role Agents**: Each agent receives a short, defined objective and restricted tools.
-3. **Soft Budget Distribution**: Phase progress is evaluated against proportional budget targets.
+3. **Global Budget Only**: Phase progression is based on phase evidence and durable task state; only the global budget limit terminates the operation, and in `auto` work-selection mode remaining budget below 30% switches selection from coverage to impact.
 4. **Evidence-Focused Memory**: Findings, observations, and proof references are stored in Qdrant for retrieval and reporting.
 5. **Swarm Intelligence as a Capability**: Workers may deploy specialized sub-agents when useful, without giving up controller state authority.
 6. **Tool Agnostic Execution**: Shell can access installed tools, while optional MCP/module tools are selected per task.

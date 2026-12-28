@@ -196,7 +196,7 @@ _MEMORY_CLIENT: Optional["QdrantMemoryClient"] = None
 _DATABASE_STORE: Optional["ApplicationStore"] = None
 _MEMORY_EVENT_EMITTER: Callable[[dict[str, Any]], None] | None = None
 
-PlanStatus = Literal["active", "pending", "done", "partial_failure", "blocked", "not_applicable"]
+TerminalPlanStatus = Literal["done", "partial_failure", "blocked", "not_applicable"]
 TaskStatus = Literal["active", "pending", "done", "partial_failure", "blocked", "superseded", "replanned"]
 TargetType = Literal["network", "network_range", "filesystem"]
 TargetScope = Literal["all", "subset"]
@@ -357,7 +357,7 @@ def _normalize_task_status(value: Any) -> Any:
     }, field_name="task_status")
 
 
-def _normalize_plan_status(value: Any) -> Any:
+def _normalize_terminal_plan_status(value: Any) -> Any:
     return _normalize_semantic_enum(value, aliases={
         "complete": "done",
         "completed": "done",
@@ -366,12 +366,10 @@ def _normalize_plan_status(value: Any) -> Any:
         "failed_partial": "partial_failure",
         "failed": "blocked",
         "stalled": "blocked",
-        "in_progress": "active",
-        "queued": "pending",
         "not_applicable": "not_applicable",
         "n_a": "not_applicable",
         "skipped": "not_applicable",
-    }, field_name="phase_status")
+    }, field_name="phase_terminal_status")
 
 
 NormalizedAcceptanceResultStatus = Annotated[AcceptanceResultStatus, BeforeValidator(_normalize_acceptance_status_alias)]
@@ -388,7 +386,7 @@ NormalizedEvidenceStrategy = Annotated[
     BeforeValidator(_normalize_evidence_strategy),
 ]
 NormalizedTaskStatus = Annotated[TaskStatus, BeforeValidator(_normalize_task_status)]
-NormalizedPlanStatus = Annotated[PlanStatus, BeforeValidator(_normalize_plan_status)]
+NormalizedTerminalPlanStatus = Annotated[TerminalPlanStatus, BeforeValidator(_normalize_terminal_plan_status)]
 NonEmptyArtifactRefs = conlist(str, min_length=1)
 TERMINAL_PLAN_STATUSES = ("done", "partial_failure", "blocked", "not_applicable")
 TERMINAL_ACCEPTANCE_STATUSES = (
@@ -1035,12 +1033,23 @@ def _normalize_auth_context(value: Any) -> dict[str, Any]:
     return context
 
 
+DEFAULT_TASK_PRIORITY = 100
+EVALUATOR_TASK_KIND = "phase_evaluator"
+EVALUATOR_PRIORITY = -1
+
+
 @dataclass(frozen=True)
 class Task:
     """A single unit of work tied to an execution-prompt phase.
 
     Stored as a memory item with metadata.category == "task".
     Updates are written as new memories sharing the same task_uid.
+
+    ``priority`` is an integer where higher runs sooner; it augments, and
+    never replaces, the structural ordering derived from recovery_context,
+    kind, and planning role. Non-evaluator priorities must be >= 0.
+    Evaluator tasks (kind == EVALUATOR_TASK_KIND) use the reserved
+    EVALUATOR_PRIORITY, below every non-evaluator priority.
     """
 
     task_uid: str
@@ -1061,8 +1070,18 @@ class Task:
     supersedes_criteria: list[str] = field(default_factory=list)
     recovery_context: dict[str, Any] = field(default_factory=dict)
     auth_context: dict[str, Any] = field(default_factory=dict)
+    priority: int = DEFAULT_TASK_PRIORITY
 
     def __post_init__(self) -> None:
+        if isinstance(self.priority, bool) or not isinstance(self.priority, int):
+            raise ValueError("priority must be an integer")
+        if self.kind == EVALUATOR_TASK_KIND:
+            if self.priority != EVALUATOR_PRIORITY:
+                raise ValueError(
+                    f"evaluator tasks must use the reserved priority {EVALUATOR_PRIORITY}"
+                )
+        elif self.priority < 0:
+            raise ValueError("priority must be >= 0 for non-evaluator tasks")
         if not isinstance(self.task_uid, str) or not self.task_uid.strip():
             raise ValueError("task_uid must be a non-empty string")
         if not isinstance(self.title, str) or not self.title.strip():
@@ -1118,6 +1137,7 @@ class Task:
             auth_context=dict(obj.get("auth_context") or {}),
             target_scope=str(obj.get("target_scope", "all") or "all"),
             target_ids=_normalize_target_ids(obj.get("target_ids", [])),
+            priority=obj.get("priority", DEFAULT_TASK_PRIORITY),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -1140,6 +1160,7 @@ class Task:
             "auth_context": self.auth_context,
             "target_scope": self.target_scope,
             "target_ids": self.target_ids,
+            "priority": self.priority,
         })
 
     @staticmethod
@@ -1150,7 +1171,7 @@ class Task:
     def csv_format() -> str:
         return (
             "title,objective,acceptance_mode,acceptance_criteria,evidence,phase,status,status_reason,kind,"
-            "reference_id,replacement_of,supersedes_criteria,target_scope,target_ids"
+            "reference_id,replacement_of,supersedes_criteria,target_scope,target_ids,priority"
         )
 
     def to_toon(self, include_format=True) -> str:
@@ -1174,7 +1195,7 @@ class Task:
         lines.append(
             f"  {title},{objective},{acceptance_mode},{acceptance_criteria},{evidence},{self.phase},{status},"
             f"{status_reason},{kind},"
-            f"{reference_id},{replacement_of},{supersedes_criteria},{self.target_scope},{target_ids}"
+            f"{reference_id},{replacement_of},{supersedes_criteria},{self.target_scope},{target_ids},{self.priority}"
         )
         return "\n".join(lines).strip()
 
@@ -1188,7 +1209,7 @@ class Task:
 class PlanPhase:
     id: int
     title: str
-    status: PlanStatus
+    terminal_status: TerminalPlanStatus | None = None
     criteria: str = ""
     produces_hypotheses: bool = False
     requires_finding_candidates: bool = False
@@ -1198,6 +1219,7 @@ class PlanPhase:
         "hypothesis_dependent",
         "finding_dependent",
         "finding_validation",
+        "objective_dependent",
     ] = "standard"
     dynamic_kind: str = ""
     provided_workstreams: tuple[str, ...] = ()
@@ -1209,12 +1231,13 @@ class PlanPhase:
             raise ValueError("phase.id must be a positive int")
         if not isinstance(self.title, str) or not self.title.strip():
             raise ValueError("phase.title must be a non-empty string")
-        normalized_status = _normalize_plan_status(self.status)
-        if normalized_status not in ("active", "pending", "done", "partial_failure", "blocked", "not_applicable"):
-            raise ValueError(
-                "phase.status must be one of: active|pending|done|partial_failure|blocked|not_applicable"
-            )
-        object.__setattr__(self, "status", normalized_status)
+        if self.terminal_status is not None:
+            normalized_status = _normalize_terminal_plan_status(self.terminal_status)
+            if normalized_status not in ("done", "partial_failure", "blocked", "not_applicable"):
+                raise ValueError(
+                    "phase.terminal_status must be one of: done|partial_failure|blocked|not_applicable, or None"
+                )
+            object.__setattr__(self, "terminal_status", normalized_status)
         if self.criteria is None:
             object.__setattr__(self, "criteria", "")  # type: ignore[misc]
         if not isinstance(self.criteria, str):
@@ -1229,6 +1252,7 @@ class PlanPhase:
             "hypothesis_dependent",
             "finding_dependent",
             "finding_validation",
+            "objective_dependent",
         }
         if self.task_creation_mode not in valid_modes:
             raise ValueError(f"phase.task_creation_mode must be one of: {', '.join(sorted(valid_modes))}")
@@ -1268,7 +1292,9 @@ class PlanPhase:
         return PlanPhase(
             id=int(obj.get("id")),
             title=str(obj.get("title", "")),
-            status=str(obj.get("status", "pending")),  # validated in __post_init__
+            terminal_status=(
+                str(obj["terminal_status"]) if obj.get("terminal_status") is not None else None
+            ),  # validated in __post_init__
             criteria=str(obj.get("criteria", "")) if obj.get("criteria") is not None else "",
             produces_hypotheses=obj["produces_hypotheses"],
             requires_finding_candidates=obj.get("requires_finding_candidates", False),
@@ -1288,11 +1314,11 @@ class PlanPhase:
 
     @staticmethod
     def csv_format() -> str:
-        return "id,title,status,criteria,produces_hypotheses,requires_finding_candidates,task_creation_mode,dynamic_kind,provided_workstreams"
+        return "id,title,terminal_status,criteria,produces_hypotheses,requires_finding_candidates,task_creation_mode,dynamic_kind,provided_workstreams"
 
     def to_toon(self, include_format=True) -> str:
         title = sanitize_toon_value(self.title)
-        status = sanitize_toon_value(self.status)
+        status = sanitize_toon_value(self.terminal_status or "unevaluated")
         criteria = sanitize_toon_value(self.criteria)
         lines = []
         if include_format:
@@ -1309,7 +1335,7 @@ class PlanPhase:
         return filter_none_values({
             "id": self.id,
             "title": self.title,
-            "status": self.status,
+            "terminal_status": self.terminal_status,
             "criteria": self.criteria,
             "produces_hypotheses": self.produces_hypotheses,
             "requires_finding_candidates": self.requires_finding_candidates,
@@ -1324,7 +1350,6 @@ class PlanPhase:
 @dataclass
 class OperationPlan:
     objective: str
-    current_phase: int
     total_phases: int
     phases: list[PlanPhase] = field(default_factory=list)
     constraints: list[str] = field(default_factory=list)
@@ -1336,8 +1361,6 @@ class OperationPlan:
     def __post_init__(self) -> None:
         if not isinstance(self.objective, str) or not self.objective.strip():
             raise ValueError("objective must be a non-empty string")
-        if not isinstance(self.current_phase, int) or self.current_phase <= 0:
-            raise ValueError("current_phase must be a positive int")
         if not isinstance(self.total_phases, int) or self.total_phases <= 0:
             raise ValueError("total_phases must be a positive int")
         if not isinstance(self.phases, list) or not self.phases:
@@ -1374,16 +1397,6 @@ class OperationPlan:
         if self.total_phases != len(self.phases):
             raise ValueError("total_phases must equal len(phases)")
 
-        # current_phase must match an existing phase id
-        phase_ids = {p.id for p in self.phases}
-        if self.current_phase not in phase_ids:
-            raise ValueError("current_phase must match one of the phase ids")
-
-        # at most one active phase
-        active_count = sum(1 for p in self.phases if p.status == "active")
-        if active_count > 1:
-            raise ValueError("only one phase may have status='active'")
-
     @staticmethod
     def from_obj(obj: Any) -> "OperationPlan":
         if isinstance(obj, OperationPlan):
@@ -1399,7 +1412,6 @@ class OperationPlan:
         phases.sort(key=lambda p: p.id)
         return OperationPlan(
             objective=str(obj.get("objective", "")),
-            current_phase=int(obj.get("current_phase", 1)),
             total_phases=len(phases),
             phases=phases,
             constraints=obj.get("constraints", []),
@@ -1412,7 +1424,6 @@ class OperationPlan:
     def to_dict(self) -> dict[str, Any]:
         return filter_none_values({
             "objective": self.objective,
-            "current_phase": self.current_phase,
             "total_phases": self.total_phases,
             "phases": [p.to_dict() for p in self.phases],
             "constraints": self.constraints,
@@ -1424,7 +1435,7 @@ class OperationPlan:
 
     @staticmethod
     def toon_format() -> str:
-        return "plan_overview[1]{objective,current_phase,total_phases}"
+        return "plan_overview[1]{objective,total_phases}"
 
     def constraints_to_toon(self) -> str:
         lines = [f"plan_constraints[{len(self.constraints)}]{{constraint}}:"]
@@ -1436,12 +1447,12 @@ class OperationPlan:
         overview_lines = []
         if include_format:
             overview_lines.append(f"{self.toon_format()}:")
-        overview_lines.append(f" {objective},{self.current_phase},{self.total_phases}")
+        overview_lines.append(f" {objective},{self.total_phases}")
         constraint_lines = self.constraints_to_toon().splitlines()
         target_lines = [f"operation_targets[{len(self.targets)}]{{{OperationTarget.csv_format()}}}:"]
         for target in self.targets:
             target_lines.append(target.to_toon(include_format=False))
-        phase_lines = [f"plan_phases[{len(self.phases)}]{{id,title,status,criteria}}:"]
+        phase_lines = [f"plan_phases[{len(self.phases)}]{{id,title,terminal_status,criteria}}:"]
         for phase in self.phases:
             phase_lines.append(
                 "  "
@@ -1449,7 +1460,7 @@ class OperationPlan:
                     [
                         sanitize_toon_value(phase.id),
                         sanitize_toon_value(phase.title),
-                        sanitize_toon_value(phase.status),
+                        sanitize_toon_value(phase.terminal_status or "unevaluated"),
                         sanitize_toon_value(phase.criteria),
                     ]
                 )
@@ -1570,14 +1581,24 @@ class ApplicationStore(Protocol):
 
     def has_operation(self, operation_id: str) -> bool: ...
 
+    def set_operation_ctf_config(
+        self,
+        operation_id: str,
+        *,
+        ctf_mode: bool,
+        flag_format: str | None,
+        flag_length: int | None,
+    ) -> None: ...
+
+    def get_operation_ctf_config(self, operation_id: str) -> dict[str, Any] | None: ...
+
     def store_plan(self, operation_id: str, plan: OperationPlan) -> None: ...
 
     def patch_plan(
         self,
         operation_id: str,
         *,
-        phase_status_updates: dict[int, str] | None = None,
-        current_phase: int | None = None,
+        terminal_status_updates: dict[int, str | None] | None = None,
         assessment_complete: bool | None = None,
     ) -> OperationPlan: ...
 
@@ -1611,6 +1632,18 @@ class ApplicationStore(Protocol):
         operation_id: str,
         phase_ids: Iterable[int],
     ) -> tuple[OperationPlan, int, tuple[int, ...]]: ...
+
+    def get_phase_creation_attempt(
+        self, operation_id: str, phase_id: int,
+    ) -> tuple[str | None, bool] | None: ...
+
+    def record_phase_creation_attempt(
+        self, operation_id: str, phase_id: int, fingerprint: str, *, exhausted: bool,
+    ) -> None: ...
+
+    def clear_phase_creation_attempts(
+        self, operation_id: str, phase_ids: Iterable[int],
+    ) -> None: ...
 
     def append_operation_model_metrics(
         self, operation_id: str, captured_at: str, rows: list[dict[str, Any]]
@@ -1743,6 +1776,9 @@ class SQLiteApplicationStore:
         "get_tasks",
         "reset_failed_work",
         "reset_phases_for_replan",
+        "get_phase_creation_attempt",
+        "record_phase_creation_attempt",
+        "clear_phase_creation_attempts",
         "store_acceptance_results",
         "get_acceptance_results",
         "has_acceptance_memory_publication",
@@ -2183,6 +2219,42 @@ class SQLiteApplicationStore:
                 (self.logical_target, operation_id),
             ).fetchone()
         return row is not None
+
+    def set_operation_ctf_config(
+        self,
+        operation_id: str,
+        *,
+        ctf_mode: bool,
+        flag_format: str | None,
+        flag_length: int | None,
+    ) -> None:
+        """Persist structured CTF/flag configuration for one operation."""
+
+        with self._lock, closing(self._connect()) as conn, conn:
+            self._require_operation_writable(operation_id)
+            self._register_operation(conn, operation_id)
+            conn.execute(
+                "UPDATE operations SET ctf_mode = ?, flag_format = ?, flag_length = ? "
+                "WHERE logical_target = ? AND operation_id = ?",
+                (1 if ctf_mode else 0, flag_format, flag_length, self.logical_target, operation_id),
+            )
+
+    def get_operation_ctf_config(self, operation_id: str) -> dict[str, Any] | None:
+        """Return persisted CTF/flag configuration, or ``None`` when unset."""
+
+        with self._lock, closing(self._connect()) as conn, conn:
+            row = conn.execute(
+                "SELECT ctf_mode, flag_format, flag_length FROM operations "
+                "WHERE logical_target = ? AND operation_id = ?",
+                (self.logical_target, operation_id),
+            ).fetchone()
+        if not row:
+            return None
+        return {
+            "ctf_mode": bool(row[0]),
+            "flag_format": row[1],
+            "flag_length": row[2],
+        }
 
     def _register_operation(self, conn: sqlite3.Connection, operation_id: str) -> None:
         conn.execute(
@@ -3173,12 +3245,11 @@ class SQLiteApplicationStore:
             self._register_operation(conn, operation_id)
             conn.execute("""
                     INSERT INTO plans (
-                        logical_target, operation_id, objective, current_phase, total_phases,
+                        logical_target, operation_id, objective, total_phases,
                         assessment_complete, plan_data, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(logical_target, operation_id) DO UPDATE SET
                         objective=excluded.objective,
-                        current_phase=excluded.current_phase,
                         total_phases=excluded.total_phases,
                         assessment_complete=excluded.assessment_complete,
                         plan_data=excluded.plan_data,
@@ -3187,7 +3258,6 @@ class SQLiteApplicationStore:
                 self.logical_target,
                 operation_id,
                 plan.objective,
-                plan.current_phase,
                 plan.total_phases,
                 plan.assessment_complete,
                 json.dumps(plan_dict),
@@ -3199,13 +3269,12 @@ class SQLiteApplicationStore:
         self,
         operation_id: str,
         *,
-        phase_status_updates: dict[int, str] | None = None,
-        current_phase: int | None = None,
+        terminal_status_updates: dict[int, str | None] | None = None,
         assessment_complete: bool | None = None,
     ) -> OperationPlan:
-        """Atomically update controller-owned plan progress without replacing plan content."""
+        """Atomically update controller-owned terminal verdicts without replacing plan content."""
 
-        updates = {int(phase_id): str(status) for phase_id, status in (phase_status_updates or {}).items()}
+        updates = {int(phase_id): status for phase_id, status in (terminal_status_updates or {}).items()}
         with self._lock, closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
@@ -3220,23 +3289,21 @@ class SQLiteApplicationStore:
             if unknown_phase_ids:
                 raise ValueError(f"Unknown plan phase IDs: {unknown_phase_ids}")
             phases = [
-                replace(phase, status=updates.get(phase.id, phase.status))
+                replace(phase, terminal_status=updates.get(phase.id, phase.terminal_status))
                 for phase in plan.phases
             ]
             patched = replace(
                 plan,
                 phases=phases,
-                current_phase=current_phase if current_phase is not None else plan.current_phase,
                 assessment_complete=(
                     assessment_complete if assessment_complete is not None else plan.assessment_complete
                 ),
                 updated_at=datetime.now().isoformat(),
             )
             conn.execute(
-                "UPDATE plans SET current_phase = ?, assessment_complete = ?, plan_data = ?, updated_at = ? "
+                "UPDATE plans SET assessment_complete = ?, plan_data = ?, updated_at = ? "
                 "WHERE logical_target = ? AND operation_id = ?",
                 (
-                    patched.current_phase,
                     patched.assessment_complete,
                     json.dumps(patched.to_dict()),
                     patched.updated_at,
@@ -3252,7 +3319,6 @@ class SQLiteApplicationStore:
         value = decode_workflow_json(raw, dict, **identity)
         if (
             not isinstance(value.get("objective"), str)
-            or type(value.get("current_phase")) is not int
             or ("assessment_complete" in value and type(value["assessment_complete"]) is not bool)
             or (
                 "total_phases" in value
@@ -3324,9 +3390,9 @@ class SQLiteApplicationStore:
                         logical_target, task_uid, operation_id, title, objective, acceptance_contract, phase,
                         status, status_reason, evidence,
                         created_at, updated_at, kind, reference_id, replacement_of, supersedes_criteria, recovery_context,
-                        auth_context, target_scope, target_ids
+                        auth_context, target_scope, target_ids, priority
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(logical_target, operation_id, task_uid) DO UPDATE SET
                         title=excluded.title,
                         objective=excluded.objective,
@@ -3343,6 +3409,7 @@ class SQLiteApplicationStore:
                         auth_context=excluded.auth_context,
                         target_scope=excluded.target_scope,
                         target_ids=excluded.target_ids,
+                        priority=excluded.priority,
                         updated_at=excluded.updated_at
                 """, (
                     self.logical_target,
@@ -3365,6 +3432,7 @@ class SQLiteApplicationStore:
                     json.dumps(task.auth_context, sort_keys=True),
                     task.target_scope,
                     json.dumps(task.target_ids),
+                    task.priority,
                 ))
 
     def reset_interrupted_tasks(self, operation_id: str) -> list[dict[str, Any]]:
@@ -3411,7 +3479,7 @@ class SQLiteApplicationStore:
             row = conn.execute(
                 "SELECT title, objective, acceptance_contract, phase, status, status_reason, evidence, "
                 "created_at, kind, reference_id, replacement_of, supersedes_criteria, recovery_context, auth_context, "
-                "target_scope, target_ids FROM tasks "
+                "target_scope, target_ids, priority FROM tasks "
                 "WHERE logical_target = ? AND operation_id = ? AND task_uid = ?",
                 (self.logical_target, operation_id, task_uid),
             ).fetchone()
@@ -3460,6 +3528,10 @@ class SQLiteApplicationStore:
                     auth_context=next_auth_context,
                     target_scope=row[14] or "all",
                     target_ids=self._decode_task_field(row[15], "target_ids", operation_id, task_uid),
+                    # Priority is immutable after creation; preserve the persisted
+                    # value (including the evaluator reservation) instead of
+                    # resetting it to the default on every patch.
+                    priority=row[16] if len(row) > 16 and row[16] is not None else DEFAULT_TASK_PRIORITY,
                 )
             except StoredWorkflowDataError:
                 raise
@@ -3491,7 +3563,7 @@ class SQLiteApplicationStore:
             cursor = conn.execute(
                 "SELECT title, objective, acceptance_contract, phase, status, status_reason, evidence, task_uid, "
                 "created_at, updated_at, kind, reference_id, replacement_of, supersedes_criteria, recovery_context, "
-                "auth_context, target_scope, target_ids "
+                "auth_context, target_scope, target_ids, priority "
                 "FROM tasks WHERE logical_target = ? AND operation_id = ?",
                 (self.logical_target, operation_id),
             )
@@ -3516,6 +3588,7 @@ class SQLiteApplicationStore:
                         auth_context=self._decode_task_field(row[15], "auth_context", operation_id, row[7]),
                         target_scope=row[16] or "all",
                         target_ids=self._decode_task_field(row[17], "target_ids", operation_id, row[7]),
+                        priority=row[18] if len(row) > 18 and row[18] is not None else DEFAULT_TASK_PRIORITY,
                     )
                 except StoredWorkflowDataError:
                     raise
@@ -3604,17 +3677,15 @@ class SQLiteApplicationStore:
             ).fetchone()
             if plan_row is not None and phase_ids:
                 plan = self._decode_plan(plan_row[0], operation_id)
-                first = min(phase_ids)
                 plan = replace(
-                    plan, assessment_complete=False, current_phase=first,
-                    phases=[replace(phase, status="active" if phase.id == first else "pending")
-                            if phase.id in phase_ids or phase.status == "active" else phase
+                    plan, assessment_complete=False,
+                    phases=[replace(phase, terminal_status=None) if phase.id in phase_ids else phase
                             for phase in plan.phases],
                 )
                 conn.execute(
-                    "UPDATE plans SET current_phase = ?, assessment_complete = 0, plan_data = ? "
+                    "UPDATE plans SET assessment_complete = 0, plan_data = ? "
                     "WHERE logical_target = ? AND operation_id = ?",
-                    (first, json.dumps(plan.to_dict()), self.logical_target, operation_id),
+                    (json.dumps(plan.to_dict()), self.logical_target, operation_id),
                 )
 
     def reset_failed_work(self, operation_id: str) -> tuple[OperationPlan, int, int]:
@@ -3640,7 +3711,8 @@ class SQLiteApplicationStore:
                 (self.logical_target, operation_id),
             ).fetchall()
             failed_phase_ids = {
-                int(phase.id) for phase in plan.phases if phase.status in {"partial_failure", "blocked"}
+                int(phase.id) for phase in plan.phases
+                if phase.terminal_status in {"partial_failure", "blocked"}
             }
             affected_phase_ids = failed_phase_ids | {int(task[1]) for task in failed_tasks}
             if not affected_phase_ids:
@@ -3657,33 +3729,32 @@ class SQLiteApplicationStore:
                     ("pending", reset_reason, now, self.logical_target, operation_id, task_uid),
                 )
 
-            current_phase = min(affected_phase_ids)
-            phases = []
-            for phase in plan.phases:
-                status = phase.status
-                if phase.id == current_phase:
-                    status = "active"
-                elif phase.id in affected_phase_ids or status == "active":
-                    status = "pending"
-                phases.append(replace(phase, status=status))
+            phases = [
+                replace(phase, terminal_status=None) if phase.id in affected_phase_ids else phase
+                for phase in plan.phases
+            ]
             updated_plan = replace(
                 plan,
-                current_phase=current_phase,
                 phases=phases,
                 assessment_complete=False,
                 updated_at=now,
             )
             conn.execute(
-                "UPDATE plans SET current_phase = ?, assessment_complete = ?, plan_data = ?, updated_at = ? "
+                "UPDATE plans SET assessment_complete = ?, plan_data = ?, updated_at = ? "
                 "WHERE logical_target = ? AND operation_id = ?",
                 (
-                    updated_plan.current_phase,
                     updated_plan.assessment_complete,
                     json.dumps(updated_plan.to_dict()),
                     now,
                     self.logical_target,
                     operation_id,
                 ),
+            )
+            placeholders = ", ".join("?" for _ in affected_phase_ids)
+            conn.execute(
+                f"DELETE FROM phase_creation_ledger WHERE logical_target = ? AND operation_id = ? "
+                f"AND phase_id IN ({placeholders})",
+                (self.logical_target, operation_id, *sorted(affected_phase_ids)),
             )
         return updated_plan, len(failed_tasks), len(affected_phase_ids)
 
@@ -3759,27 +3830,20 @@ class SQLiteApplicationStore:
                     ),
                 )
 
-            active_phase_id = requested_phase_ids[0]
-            phases = []
-            for phase in plan.phases:
-                status = phase.status
-                if phase.id == active_phase_id:
-                    status = "active"
-                elif phase.id in requested_phase_ids or status == "active":
-                    status = "pending"
-                phases.append(replace(phase, status=status))
+            phases = [
+                replace(phase, terminal_status=None) if phase.id in requested_phase_ids else phase
+                for phase in plan.phases
+            ]
             updated_plan = replace(
                 plan,
-                current_phase=active_phase_id,
                 phases=phases,
                 assessment_complete=False,
                 updated_at=now,
             )
             conn.execute(
-                "UPDATE plans SET current_phase = ?, assessment_complete = ?, plan_data = ?, updated_at = ? "
+                "UPDATE plans SET assessment_complete = ?, plan_data = ?, updated_at = ? "
                 "WHERE logical_target = ? AND operation_id = ?",
                 (
-                    updated_plan.current_phase,
                     updated_plan.assessment_complete,
                     json.dumps(updated_plan.to_dict()),
                     now,
@@ -3787,7 +3851,67 @@ class SQLiteApplicationStore:
                     operation_id,
                 ),
             )
+            conn.execute(
+                "DELETE FROM phase_creation_ledger WHERE logical_target = ? AND operation_id = ? "
+                "AND phase_id IN (" + ", ".join("?" for _ in requested_phase_ids) + ")",
+                (self.logical_target, operation_id, *requested_phase_ids),
+            )
         return updated_plan, len(task_rows), requested_phase_ids
+
+    def get_phase_creation_attempt(
+        self, operation_id: str, phase_id: int,
+    ) -> tuple[str | None, bool] | None:
+        """Return ``(last_attempted_fingerprint, exhausted)`` for one phase, or None."""
+
+        with self._lock, closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT last_attempted_fingerprint, exhausted FROM phase_creation_ledger "
+                "WHERE logical_target = ? AND operation_id = ? AND phase_id = ?",
+                (self.logical_target, operation_id, int(phase_id)),
+            ).fetchone()
+        if row is None:
+            return None
+        return row[0], bool(row[1])
+
+    def record_phase_creation_attempt(
+        self, operation_id: str, phase_id: int, fingerprint: str, *, exhausted: bool,
+    ) -> None:
+        """Upsert the last attempted creation fingerprint for one phase."""
+
+        now = datetime.now().isoformat()
+        with self._lock, closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._register_operation(conn, operation_id)
+            conn.execute(
+                """
+                INSERT INTO phase_creation_ledger (
+                    logical_target, operation_id, phase_id,
+                    last_attempted_fingerprint, exhausted, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(logical_target, operation_id, phase_id) DO UPDATE SET
+                    last_attempted_fingerprint = excluded.last_attempted_fingerprint,
+                    exhausted = excluded.exhausted,
+                    updated_at = excluded.updated_at
+                """,
+                (self.logical_target, operation_id, int(phase_id), fingerprint, int(bool(exhausted)), now),
+            )
+
+    def clear_phase_creation_attempts(
+        self, operation_id: str, phase_ids: Iterable[int],
+    ) -> None:
+        """Delete creation-ledger entries for the affected phases."""
+
+        phase_id_list = sorted({int(phase_id) for phase_id in phase_ids})
+        if not phase_id_list:
+            return
+        placeholders = ", ".join("?" for _ in phase_id_list)
+        with self._lock, closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                f"DELETE FROM phase_creation_ledger WHERE logical_target = ? AND operation_id = ? "
+                f"AND phase_id IN ({placeholders})",
+                (self.logical_target, operation_id, *phase_id_list),
+            )
 
     def store_acceptance_results(
         self,
@@ -5413,6 +5537,13 @@ def _active_finding_source_task(store: Any, operation_id: str) -> Task | None:
     return active[0] if len(active) == 1 else None
 
 
+def _invoking_task(store: Any, operation_id: str) -> Task | None:
+    """Return the sole active task invoking a tool, regardless of task kind."""
+
+    active = [task for task in store.get_tasks(operation_id) if task.status == "active"]
+    return active[0] if len(active) == 1 else None
+
+
 def _validation_auth_metadata(source_task: Task | None) -> tuple[dict[str, Any], dict[str, Any]]:
     """Freeze authenticated source-task identity and target scope for a validation replay."""
 
@@ -5881,8 +6012,7 @@ def store_finding(
     )
     _store_memory_entry(content, "finding_candidate", candidate)
 
-    current_phase = _get_plan_current_phase()
-    verification_phase = _finding_validation_task_phase(active_plan, current_phase)
+    verification_phase = _finding_validation_task_phase(active_plan, _anchor_phase_id(active_plan, source_task))
     target_ids = bound_target_ids or _target_ids_for_literal(candidate["target"])
     target_scope: TargetScope = "subset" if target_ids else "all"
     validation_auth_context = candidate["auth_context"]
@@ -6751,37 +6881,44 @@ def _objective_candidate_fingerprint(objective_type: str, candidate_value: str) 
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
 
-def _objective_constraints(objective_type: str) -> dict[str, Any]:
-    """Extract deterministic constraints for supported objective types from the operation plan."""
+def _resolve_flag_config():
+    """Return the operation's persisted flag config, falling back to environment values.
 
-    plan = _get_database_store().get_plan(_operation_id())
-    objective = plan.objective if plan else ""
-    constraints: dict[str, Any] = {}
-    if objective_type == "flag":
-        length_match = re.search(r"\blength\s+(?:is\s+)?(\d+)\b", objective, flags=re.IGNORECASE)
-        if length_match:
-            constraints["exact_length"] = int(length_match.group(1))
-        format_match = re.search(
-            r"\bflag\s+format\s+(?:is|:)\s*[:=]?\s*([^\s,;]+)",
-            objective,
-            flags=re.IGNORECASE,
-        )
-        if format_match:
-            constraints["format_template"] = format_match.group(1).rstrip(".")
-    return constraints
+    Persisted structured configuration is authoritative. The environment fallback covers
+    processes that set ``CYBER_CTF`` / ``CYBER_FLAG_*`` before the operation row exists
+    and unit-test fakes that do not implement the persisted-config accessor.
+    """
+
+    from modules.modes.ctf.config import flag_config_from_mapping
+
+    try:
+        getter = getattr(_get_database_store(), "get_operation_ctf_config", None)
+        persisted = getter(_operation_id()) if callable(getter) else None
+    except Exception:
+        persisted = None
+    if isinstance(persisted, dict):
+        return flag_config_from_mapping(persisted)
+    from modules.modes.ctf.config import flag_config_from_env
+
+    return flag_config_from_env()
+
+
+def _objective_constraints(objective_type: str) -> dict[str, Any]:
+    """Return structured flag constraints from persisted operation configuration.
+
+    Constraints come only from ``--flag-format`` / ``--flag-length`` persisted on the
+    operation; objective prose is never parsed for flag format or length.
+    """
+
+    if objective_type != "flag":
+        return {}
+    return _resolve_flag_config().to_constraints()
 
 
 def _objective_constraint_failures(candidate_value: str, constraints: dict[str, Any]) -> list[str]:
-    failures = []
-    exact_length = constraints.get("exact_length")
-    if isinstance(exact_length, int) and len(candidate_value) != exact_length:
-        failures.append(f"candidate length {len(candidate_value)} does not equal required length {exact_length}")
-    template = str(constraints.get("format_template") or "").strip()
-    if template:
-        pattern = re.escape(template).replace(r"\.\.\.", ".+")
-        if re.fullmatch(pattern, candidate_value) is None:
-            failures.append(f"candidate does not match required format {template}")
-    return failures
+    from modules.modes.ctf.config import flag_constraint_failures
+
+    return flag_constraint_failures(candidate_value, constraints)
 
 
 def _objective_evidence_contains_candidate(candidate_value: str, evidence_artifacts: list[str]) -> bool:
@@ -6867,6 +7004,10 @@ def store_objective_candidate(
     candidate_uid = str(uuid.uuid4())
     task_uid = str(uuid.uuid4())
     source_task = _active_finding_source_task(store, op_id)
+    # The validation task belongs to the source task's phase; when there is no
+    # non-validation source task, fall back to the phase of the sole active
+    # (invoking) task, then to the earliest non-terminal plan phase.
+    invoking_task = source_task if source_task is not None else _invoking_task(store, op_id)
     validation_auth_context, validation_auth_binding = _validation_auth_metadata(source_task)
     candidate = {
         "candidate_uid": candidate_uid,
@@ -6879,10 +7020,13 @@ def store_objective_candidate(
         "constraints": constraints,
         "validation_status": "pending",
         "auth_context": validation_auth_context,
-        "source_task_uid": source_task.task_uid if source_task is not None else "",
+        "source_task_uid": invoking_task.task_uid if invoking_task is not None else "",
     }
     _store_memory_entry(candidate["summary"], "objective_candidate", candidate)
-    current_phase = _get_plan_current_phase()
+    try:
+        _objective_plan = _get_active_plan()
+    except ValueError:
+        _objective_plan = None
     task = Task(
         task_uid=task_uid,
         title=f"Validate {normalized_type} objective candidate",
@@ -6907,7 +7051,7 @@ def store_objective_candidate(
             ],
         ),
         evidence=artifacts,
-        phase=current_phase,
+        phase=_anchor_phase_id(_objective_plan, invoking_task),
         status="pending",
         kind="objective_validation",
         reference_id=candidate_uid,
@@ -7716,29 +7860,54 @@ def _get_active_plan() -> OperationPlan:
     return plan
 
 
-def _get_plan_current_phase() -> int:
-    return int(_get_active_plan().current_phase)
+def _earliest_non_terminal_phase_id(plan: OperationPlan | None) -> int | None:
+    """Return the lowest-id phase without a terminal verdict, or None."""
+
+    phases = getattr(plan, "phases", None) if plan else None
+    if not phases:
+        return None
+    open_phases = [phase for phase in sorted(phases, key=lambda item: item.id)
+                   if phase.terminal_status is None]
+    return open_phases[0].id if open_phases else None
 
 
-def _finding_validation_task_phase(plan: OperationPlan | None, current_phase: int) -> int:
-    """Choose the planned owner for a controller-created finding-validation task."""
+def _anchor_phase_id(plan: OperationPlan | None, source_task: Task | None = None) -> int:
+    """Resolve the owning phase for a controller-created validation task."""
+
+    if source_task is not None:
+        return int(source_task.phase)
+    resolved = _earliest_non_terminal_phase_id(plan)
+    if resolved is not None:
+        return resolved
+    phases = getattr(plan, "phases", None) or []
+    return min((int(phase.id) for phase in phases), default=1)
+
+
+def _finding_validation_task_phase(plan: OperationPlan | None, anchor_phase_id: int) -> int:
+    """Choose the planned owner for a controller-created finding-validation task.
+
+    The anchor is the source task's phase. When the anchor is at or after a
+    finding-validation phase, validation stays in the anchor phase; otherwise
+    it moves to the next finding-validation phase before the next
+    finding-dependent phase.
+    """
 
     if plan is None:
-        return current_phase
+        return anchor_phase_id
     ordered_phases = sorted(plan.phases, key=lambda phase: phase.id)
     current_index = next(
-        (index for index, phase in enumerate(ordered_phases) if phase.id == current_phase),
+        (index for index, phase in enumerate(ordered_phases) if phase.id == anchor_phase_id),
         None,
     )
     if current_index is None:
-        return current_phase
+        return anchor_phase_id
     validation_indices = [
         index
         for index, phase in enumerate(ordered_phases)
         if phase.task_creation_mode == "finding_validation"
     ]
     if current_index in validation_indices or any(index < current_index for index in validation_indices):
-        return current_phase
+        return anchor_phase_id
 
     next_finding_dependent_index = next(
         (
@@ -7758,7 +7927,7 @@ def _finding_validation_task_phase(plan: OperationPlan | None, current_phase: in
         ),
         None,
     )
-    return ordered_phases[future_validation_index].id if future_validation_index is not None else current_phase
+    return ordered_phases[future_validation_index].id if future_validation_index is not None else anchor_phase_id
 
 
 def _target_ids_for_literal(target_value: str) -> list[str]:
@@ -9092,6 +9261,7 @@ def _proposal_acceptance_contract(
     *,
     proposal_index: int | None = None,
     phase_task_contract: Any | None = None,
+    phase_id: int | None = None,
 ) -> AcceptanceContract:
     """Compile a small task proposal into the full immutable acceptance contract."""
 
@@ -9132,7 +9302,7 @@ def _proposal_acceptance_contract(
         selected_target_ids = proposal.target_ids or [target.target_id for target in plan.targets]
         source_refs = [
             *(f"target:{target_id}" for target_id in selected_target_ids),
-            f"plan:phase-{plan.current_phase}",
+            f"plan:phase-{phase_id if phase_id is not None else _earliest_non_terminal_phase_id(plan) or plan.phases[0].id}",
         ]
         basis = AcceptanceBasis(
             kind="procedure",
@@ -9661,8 +9831,12 @@ def _create_tasks_from_proposals(
     task_transformer: Callable[[list[Task], list[Task]], list[Task]] | None = None,
     reject_duplicate_proposals: bool = False,
     task_sink: Callable[[list[Task]], None] | None = None,
+    phase_id: int | None = None,
 ) -> str:
-    """Create pending tasks for the active phase from concise task proposals.
+    """Create pending tasks for a phase from concise task proposals.
+
+    The owning phase is explicit; when omitted it falls back to the earliest
+    non-terminal phase so direct tool callers still get deterministic placement.
 
     Procedure example:
     {"tasks": [{"title": "Build surface inventory", "objective": "Map the assigned target",
@@ -9714,7 +9888,10 @@ def _create_tasks_from_proposals(
     user_id = _user_id()
     op_id = _operation_id()
     plan = _get_active_plan()
-    current_phase = plan.current_phase
+    target_phase = (
+        phase_id if phase_id is not None
+        else (_earliest_non_terminal_phase_id(plan) or sorted(plan.phases, key=lambda item: item.id)[0].id)
+    )
     if expected_snapshot_ref is not None:
         existing = _get_database_store().get_tasks(op_id)
         proposals = [_resolve_proposal_snapshot_refs(proposal, existing) for proposal in proposals]
@@ -9817,7 +9994,7 @@ def _create_tasks_from_proposals(
                         parent.recovery_context.get("authentication_requirement", {}),
                     ),
                 })
-            if parent.phase != current_phase:
+            if parent.phase != target_phase:
                 raise TaskProposalValidationError(
                     "replacement task must remain in the parent task's phase",
                     proposal_index=proposal_index,
@@ -9886,6 +10063,7 @@ def _create_tasks_from_proposals(
                 plan,
                 proposal_index=proposal_index,
                 phase_task_contract=phase_task_contract,
+                phase_id=target_phase,
             ),
             [*existing_tasks, *staged_tasks],
         )
@@ -9917,7 +10095,7 @@ def _create_tasks_from_proposals(
                     task.recovery_context.get("authentication_requirement", {}),
                 ) == proposal.authentication_requirement],
                 snapshot_hash,
-                current_phase,
+                target_phase,
                 coverage_family,
                 manifest=manifest,
             )
@@ -10045,7 +10223,7 @@ def _create_tasks_from_proposals(
                             description="Resolve the explicit gaps in the exhausted frozen inventory",
                             source_refs=[
                                 *(f"target:{target_id}" for target_id in refinement_target_ids),
-                                f"plan:phase-{current_phase}",
+                                f"plan:phase-{target_phase}",
                             ],
                             procedure=DiscoveryProcedure(
                                 methods=["crawl", "targeted_discovery"],
@@ -10151,7 +10329,7 @@ def _create_tasks_from_proposals(
                 group_acceptance,
                 group_target_scope,
                 group_target_ids,
-                current_phase,
+                target_phase,
                 coverage_family,
             )
             if not matrix_expansion and any(
@@ -10207,7 +10385,7 @@ def _create_tasks_from_proposals(
                 objective=group_objective,
                 acceptance=group_acceptance,
                 evidence=finding_refs,
-                phase=current_phase,
+                phase=target_phase,
                 status="pending",
                 target_scope=group_target_scope,
                 target_ids=group_target_ids,
@@ -10304,6 +10482,7 @@ def build_create_tasks_submitter(
     task_sink: Callable[[list[Task]], None] | None = None,
     repair_guard: TaskProposalRepairGuard | None = None,
     invocation_observer: Callable[[dict[str, Any], Any, Exception | None], None] | None = None,
+    phase_id: int | None = None,
 ) -> Callable[[TaskProposalList], str]:
     """Build a controller-owned submitter that permits exactly one successful mutation."""
 
@@ -10337,6 +10516,7 @@ def build_create_tasks_submitter(
                 task_transformer=task_transformer,
                 reject_duplicate_proposals=reject_duplicate_proposals,
                 task_sink=task_sink,
+                phase_id=phase_id,
             )
         except Exception as error:
             if invocation_observer is not None:
@@ -10372,10 +10552,12 @@ def build_create_tasks_tool(
     reject_duplicate_proposals: bool = False,
     repair_guard: TaskProposalRepairGuard | None = None,
     invocation_observer: Callable[[dict[str, Any], Any, Exception | None], None] | None = None,
+    phase_id: int | None = None,
 ) -> Any:
     """Build the agent-callable task-creation tool over the controller submitter."""
 
     submit_tasks = build_create_tasks_submitter(
+        phase_id=phase_id,
         prompt_token_limit=prompt_token_limit,
         coverage_item_ids=coverage_item_ids,
         hypothesis_source_task_uids_by_item_id=hypothesis_source_task_uids_by_item_id,
@@ -11917,7 +12099,7 @@ class QdrantMemoryClient:
         # Only successful phase and task states may complete an assessment.  Terminal failures are
         # retained for reporting, but must not be converted into a completed operation.
         tasks = _get_database_store().get_tasks(op_id)
-        all_done = all(p.status in {"done", "not_applicable"} for p in plan.phases)
+        all_done = all(p.terminal_status in {"done", "not_applicable"} for p in plan.phases)
         all_tasks_done = all(task.status in {"done", "superseded", "replanned"} for task in tasks)
         actionable_tasks = [task for task in tasks if task.status in {"active", "pending"}]
         add_completion_reminder = False
@@ -11959,12 +12141,11 @@ class QdrantMemoryClient:
     def patch_plan(
         self,
         *,
-        phase_status_updates: dict[int, str] | None = None,
-        current_phase: int | None = None,
+        terminal_status_updates: dict[int, str | None] | None = None,
         assessment_complete: bool | None = None,
         operation_id: str | None = None,
     ) -> OperationPlan:
-        """Patch controller-owned plan progress while retaining immutable plan content."""
+        """Patch controller-owned terminal verdicts while retaining immutable plan content."""
 
         op_id = _operation_id(operation_id)
         store = _get_database_store()
@@ -11972,18 +12153,17 @@ class QdrantMemoryClient:
         if callable(patch_plan):
             return patch_plan(
                 op_id,
-                phase_status_updates=phase_status_updates,
-                current_phase=current_phase,
+                terminal_status_updates=terminal_status_updates,
                 assessment_complete=assessment_complete,
             )
         current = store.get_plan(op_id)
         if current is None:
             raise ValueError(f"Unknown operation plan: {op_id}")
-        updates = {int(phase_id): str(status) for phase_id, status in (phase_status_updates or {}).items()}
+        updates = {int(phase_id): status for phase_id, status in (terminal_status_updates or {}).items()}
         patched = replace(
             current,
-            phases=[replace(phase, status=updates.get(phase.id, phase.status)) for phase in current.phases],
-            current_phase=current_phase if current_phase is not None else current.current_phase,
+            phases=[replace(phase, terminal_status=updates.get(phase.id, phase.terminal_status))
+                    for phase in current.phases],
             assessment_complete=(
                 assessment_complete if assessment_complete is not None else current.assessment_complete
             ),
@@ -12257,6 +12437,11 @@ class QdrantMemoryClient:
         """Return finding records for an explicit or current operation."""
 
         return _get_database_store().list_findings(_operation_id(operation_id))
+
+    def list_objective_candidates(self, operation_id: str | None = None) -> list[dict[str, Any]]:
+        """Return objective candidates for an explicit or current operation."""
+
+        return _get_database_store().list_objective_candidates(_operation_id(operation_id))
 
     def rebind_finding_verification_task(
         self,

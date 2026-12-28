@@ -126,7 +126,7 @@ def test_cli_build_and_bootstrap_reuse_storage_without_fake_target(store, monkey
         Path("src/modules/operation_plugins/web/techniques").glob("*.md")))
     monkeypatch.setattr(memory, "get_application_database_path", lambda: str(tmp_path / "operation.db"))
     client = SimpleNamespace(qdrant=store.qdrant, embeddings=store.embeddings, config={"embedding_dimensions": 3})
-    config = SimpleNamespace(provider="ollama", model_id="model", module="ctf", target="https://assigned.invalid")
+    config = SimpleNamespace(provider="ollama", model_id="model", module="web", target="https://assigned.invalid")
     operation_service = operation_techniques(client, config, Mock(), synchronize=synchronize)
     for role in ("technique_reviewer", "technique_feedback_reviewer"):
         attributes = operation_service.runner._trace_attributes(role)
@@ -145,7 +145,7 @@ def test_cli_build_and_bootstrap_reuse_storage_without_fake_target(store, monkey
     assert operation_service.store.qdrant is store.qdrant
     assert len(operation_service.repository.revisions()) == sum(
         len(list((Path("src/modules/operation_plugins") / module / "techniques").glob("*.md")))
-        for module in ("web", "ctf")
+        for module in ("web",)
     )
 
 

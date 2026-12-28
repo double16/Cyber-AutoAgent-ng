@@ -1,3 +1,5 @@
+CTF MODE OVERLAY — finding executive report guidance, layered after the active module's prompt.
+
 <finding_organization>
 **Organize by Capture Milestone**:
 - **Objective Context**: Explain the canonical objective evidence without declaring CAPTURED/NOT CAPTURED or exposing

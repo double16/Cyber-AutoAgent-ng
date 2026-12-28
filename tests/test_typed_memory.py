@@ -31,7 +31,6 @@ def test_plan_phase_normalizes_finding_dependency_to_creation_mode():
     phase = mod.PlanPhase.from_obj({
         "id": 1,
         "title": "Candidate follow-up",
-        "status": "pending",
         "produces_hypotheses": False,
         "requires_finding_candidates": True,
     })
@@ -44,7 +43,6 @@ def test_plan_phase_round_trips_structured_provided_workstreams():
     phase = mod.PlanPhase.from_obj({
         "id": 1,
         "title": "Inventory",
-        "status": "pending",
         "produces_hypotheses": False,
         "provided_workstreams": ["inventory_synthesis", "auth_workflow"],
     })
@@ -58,27 +56,52 @@ def test_plan_phase_rejects_non_list_provided_workstreams():
         mod.PlanPhase.from_obj({
             "id": 1,
             "title": "Inventory",
-            "status": "pending",
             "produces_hypotheses": False,
             "provided_workstreams": "inventory_synthesis",
         })
 
 
+@pytest.mark.parametrize("legacy_status", ["active", "pending", "done", "partial_failure", "blocked"])
+def test_plan_phase_from_obj_drops_legacy_status_key(legacy_status):
+    phase = mod.PlanPhase.from_obj({
+        "id": 1,
+        "title": "Legacy",
+        "status": legacy_status,
+        "produces_hypotheses": False,
+    })
+
+    assert phase.terminal_status is None
+    assert "status" not in phase.to_dict()
+
+
+def test_operation_plan_from_obj_drops_legacy_phase_status_keys():
+    plan = mod.OperationPlan.from_obj({
+        "objective": "Legacy",
+        "phases": [
+            {"id": 1, "title": "Recon", "status": "active", "produces_hypotheses": False},
+            {"id": 2, "title": "Validate", "status": "done", "produces_hypotheses": False},
+        ],
+    })
+
+    assert [phase.terminal_status for phase in plan.phases] == [None, None]
+    assert "status" not in plan.to_dict()["phases"][0]
+    assert "status" not in plan.to_dict()["phases"][1]
+
+
 def test_plan_phase_rejects_missing_hypothesis_metadata():
     with pytest.raises(ValueError, match="produces_hypotheses is required"):
-        mod.PlanPhase.from_obj({"id": 1, "title": "Discovery", "status": "pending"})
+        mod.PlanPhase.from_obj({"id": 1, "title": "Discovery"})
 
 
 def test_plan_phase_rejects_unknown_task_creation_mode():
     with pytest.raises(ValueError, match="task_creation_mode must be one of"):
-        mod.PlanPhase(id=1, title="Invalid", status="pending", task_creation_mode="invented")
+        mod.PlanPhase(id=1, title="Invalid", task_creation_mode="invented")
 
 
 def test_plan_phase_accepts_hypothesis_dependent_task_creation_mode():
     phase = mod.PlanPhase(
         id=1,
         title="Comprehensive testing",
-        status="pending",
         task_creation_mode="hypothesis_dependent",
     )
 
@@ -101,12 +124,11 @@ def test_finding_validation_task_phase_uses_planned_validation_owner(
     current_phase, phase_modes, expected_phase
 ):
     phases = [
-        mod.PlanPhase(id=index, title=f"Phase {index}", status="pending", task_creation_mode=mode)
+        mod.PlanPhase(id=index, title=f"Phase {index}", task_creation_mode=mode)
         for index, mode in enumerate(phase_modes, start=1)
     ]
     plan = mod.OperationPlan(
         objective="Assess",
-        current_phase=current_phase,
         total_phases=len(phases),
         phases=phases,
     )
@@ -119,9 +141,8 @@ def test_finding_validation_task_phase_keeps_current_phase_without_matching_plan
 
     plan = mod.OperationPlan(
         objective="Assess",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Finding validation", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Finding validation",)],
     )
 
     assert mod._finding_validation_task_phase(plan, 99) == 99
@@ -427,16 +448,14 @@ def test_store_finding_routes_task_to_future_validation_phase(memory_client, ope
     plan_store.get_tasks.return_value = [source_task]
     plan = mod.OperationPlan(
         objective="Assess",
-        current_phase=3,
         total_phases=4,
         phases=[
-            mod.PlanPhase(id=1, title="Discovery", status="done"),
-            mod.PlanPhase(id=2, title="Testing", status="done"),
-            mod.PlanPhase(id=3, title="Candidate discovery", status="active"),
+            mod.PlanPhase(id=1, title="Discovery", terminal_status="done"),
+            mod.PlanPhase(id=2, title="Testing", terminal_status="done"),
+            mod.PlanPhase(id=3, title="Candidate discovery",),
             mod.PlanPhase(
                 id=4,
                 title="Finding validation",
-                status="pending",
                 task_creation_mode="finding_validation",
             ),
         ],
@@ -445,7 +464,6 @@ def test_store_finding_routes_task_to_future_validation_phase(memory_client, ope
     with (
         patch("src.modules.tools.memory._get_database_store", return_value=plan_store),
         patch("src.modules.tools.memory._get_active_plan", return_value=plan),
-        patch("src.modules.tools.memory._get_plan_current_phase", return_value=3),
         patch("src.modules.tools.memory._operation_output_root", return_value=str(tmp_path)),
         patch("src.modules.tools.memory._store_memory_entry") as store_entry,
     ):
@@ -534,7 +552,6 @@ def test_store_finding_persists_internal_task_bound_evidence_receipts(memory_cli
     plan_store.get_finding_by_fingerprint.return_value = None
     with (
         patch("src.modules.tools.memory._get_database_store", return_value=plan_store),
-        patch("src.modules.tools.memory._get_plan_current_phase", return_value=1),
         patch("src.modules.tools.memory._operation_output_root", return_value=str(tmp_path)),
         patch("src.modules.tools.memory._store_memory_entry"),
     ):
@@ -657,9 +674,8 @@ def test_store_finding_canonicalizes_service_boundary_and_retains_route_query(
     artifact.write_text("<pre>Hello <script>alert(1)</script></pre>", encoding="utf-8")
     plan = mod.OperationPlan(
         objective="Assess DVWA",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Validation", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Validation",)],
         targets=[
             mod.OperationTarget(
                 target_id="target-1",
@@ -715,9 +731,8 @@ def test_store_finding_rejects_ambiguous_multi_service_target(memory_client, ope
     artifact.write_text("response", encoding="utf-8")
     plan = mod.OperationPlan(
         objective="Assess services",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Assessment", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Assessment",)],
         targets=[
             mod.OperationTarget(target_id="target-1", type="network", value="http://one.test:8080"),
             mod.OperationTarget(target_id="target-2", type="network", value="http://two.test:8080"),
@@ -766,9 +781,8 @@ def test_finding_target_resolver_handles_network_range_and_filesystem_locations(
     source_file.write_text("print('safe')", encoding="utf-8")
     plan = mod.OperationPlan(
         objective="Assess assigned targets",
-        current_phase=1,
         total_phases=1,
-        phases=[mod.PlanPhase(id=1, title="Assessment", status="active")],
+        phases=[mod.PlanPhase(id=1, title="Assessment",)],
         targets=[
             mod.OperationTarget(target_id="network-1", type="network_range", value="10.20.0.0/24"),
             mod.OperationTarget(target_id="service-1", type="network", value="10.30.0.4:22"),
@@ -940,7 +954,6 @@ def test_store_finding_leaves_taxonomy_annotation_to_the_workflow(memory_client,
     plan_store.get_tasks.return_value = []
     with (
         patch("src.modules.tools.memory._get_database_store", return_value=plan_store),
-        patch("src.modules.tools.memory._get_plan_current_phase", return_value=1),
         patch("src.modules.tools.memory._operation_output_root", return_value=str(tmp_path)),
     ):
         store_finding(
@@ -1002,7 +1015,6 @@ def test_store_finding_verification_task_keeps_payload_urls_out_of_objective(
     plan_store.get_tasks.return_value = []
     with (
         patch("src.modules.tools.memory._get_database_store", return_value=plan_store),
-        patch("src.modules.tools.memory._get_plan_current_phase", return_value=1),
         patch("src.modules.tools.memory._operation_output_root", return_value=str(tmp_path)),
         patch("src.modules.tools.memory._store_memory_entry"),
     ):
@@ -1936,12 +1948,11 @@ def test_store_objective_candidate_creates_separate_validation_task(memory_clien
     artifact.write_text("FLAG{abc}", encoding="utf-8")
     plan_store = MagicMock()
     plan_store.get_objective_candidate_by_fingerprint.return_value = None
-    plan_store.get_plan.return_value = SimpleNamespace(
-        objective="Find the flag. Flag format is: FLAG{...} and has length 9."
-    )
+    plan_store.get_operation_ctf_config.return_value = {
+        "ctf_mode": True, "flag_format": r"FLAG\{[a-z]+\}", "flag_length": 9,
+    }
     with (
         patch("src.modules.tools.memory._get_database_store", return_value=plan_store),
-        patch("src.modules.tools.memory._get_plan_current_phase", return_value=5),
         patch("src.modules.tools.memory._operation_output_root", return_value=str(tmp_path)),
         patch("src.modules.tools.memory._store_memory_entry") as store_entry,
     ):
@@ -1957,9 +1968,9 @@ def test_store_objective_candidate_creates_separate_validation_task(memory_clien
     candidate = plan_store.store_objective_candidate.call_args.args[3]
     assert result["candidate_ref"].startswith("objective_candidate:")
     assert task.kind == "objective_validation"
-    assert task.phase == 5
+    assert task.phase == 1
     assert candidate["validation_type"] == "objective"
-    assert candidate["constraints"] == {"exact_length": 9, "format_template": "FLAG{...}"}
+    assert candidate["constraints"] == {"flag_format": r"FLAG\{[a-z]+\}", "exact_length": 9}
     assert store_entry.call_args.args[1] == "objective_candidate"
 
 
@@ -1987,13 +1998,12 @@ def test_store_objective_candidate_inherits_authenticated_source_task(memory_cli
     )
     plan_store = MagicMock()
     plan_store.get_objective_candidate_by_fingerprint.return_value = None
-    plan_store.get_plan.return_value = SimpleNamespace(
-        objective="Find the flag. Flag format is: FLAG{...} and has length 9."
-    )
+    plan_store.get_operation_ctf_config.return_value = {
+        "ctf_mode": True, "flag_format": r"FLAG\{[a-z]+\}", "flag_length": 9,
+    }
     plan_store.get_tasks.return_value = [source_task]
     with (
         patch("src.modules.tools.memory._get_database_store", return_value=plan_store),
-        patch("src.modules.tools.memory._get_plan_current_phase", return_value=5),
         patch("src.modules.tools.memory._operation_output_root", return_value=str(tmp_path)),
     ):
         store_objective_candidate(
@@ -2006,6 +2016,44 @@ def test_store_objective_candidate_inherits_authenticated_source_task(memory_cli
     assert task.target_scope == "subset"
     assert task.target_ids == ["app"]
     assert task.recovery_context["validation_auth_context"]["credential_ids"] == ["credential-1"]
+
+
+def test_store_objective_candidate_uses_invoking_task_phase_without_source_task(
+    memory_client, operation_ids, tmp_path: Path,
+):
+    artifact = tmp_path / "flag.txt"
+    artifact.write_text("ZZ-1", encoding="utf-8")
+    invoking = Task(
+        task_uid="invoker",
+        title="Validate something",
+        objective="Validate something",
+        acceptance=AcceptanceContract(
+            mode="outcome",
+            basis=AcceptanceBasis(kind="snapshot", description="Source", source_refs=["artifact:source"]),
+            criteria=[AcceptanceCriterion(
+                id="invoker",
+                description="Invoke",
+                evidence_requirements=[EvidenceRequirement(kind="artifact")],
+            )],
+        ),
+        phase=4,
+        status="active",
+        kind="objective_validation",
+        reference_id="other",
+    )
+    plan_store = MagicMock()
+    plan_store.get_objective_candidate_by_fingerprint.return_value = None
+    plan_store.get_operation_ctf_config.return_value = {"ctf_mode": True, "flag_format": None, "flag_length": None}
+    plan_store.get_tasks.return_value = [invoking]
+    with (
+        patch("src.modules.tools.memory._get_database_store", return_value=plan_store),
+        patch("src.modules.tools.memory._operation_output_root", return_value=str(tmp_path)),
+        patch("src.modules.tools.memory._get_active_plan", return_value=None),
+        patch("src.modules.tools.memory._store_memory_entry"),
+    ):
+        store_objective_candidate("flag", "ZZ-1", "Retrieved", ["Read"], [str(artifact)])
+
+    assert memory_client.store_task.call_args.kwargs["task"].phase == 4
 
 
 def test_store_objective_candidate_validates_inputs_and_is_idempotent(
@@ -2048,9 +2096,9 @@ def test_store_objective_candidate_rejects_unproven_or_constraint_violating_valu
     artifact.write_text("server response: FLAG{abc}", encoding="utf-8")
     plan_store = MagicMock()
     plan_store.get_objective_candidate_by_fingerprint.return_value = None
-    plan_store.get_plan.return_value = SimpleNamespace(
-        objective="Find the flag. Flag format is: FLAG{...} and has length 9."
-    )
+    plan_store.get_operation_ctf_config.return_value = {
+        "ctf_mode": True, "flag_format": r"FLAG\{[a-z]+\}", "flag_length": 9,
+    }
     with (
         patch("src.modules.tools.memory._get_database_store", return_value=plan_store),
         patch("src.modules.tools.memory._operation_output_root", return_value=str(tmp_path)),
@@ -2068,7 +2116,7 @@ def test_store_objective_candidate_rejects_unproven_or_constraint_violating_valu
 
 def test_objective_constraint_helpers_cover_optional_constraints(operation_ids):
     plan_store = MagicMock()
-    plan_store.get_plan.return_value = SimpleNamespace(objective="Capture a flag without a prescribed shape")
+    plan_store.get_operation_ctf_config.return_value = None
     with patch("src.modules.tools.memory._get_database_store", return_value=plan_store):
         assert mod._objective_constraints("flag") == {}
         assert mod._objective_constraints("custom") == {}
@@ -2076,6 +2124,9 @@ def test_objective_constraint_helpers_cover_optional_constraints(operation_ids):
     assert mod._objective_constraint_failures("anything", {}) == []
     assert mod._objective_constraint_failures("FLAG{x}", {"exact_length": 70}) == [
         "candidate length 7 does not equal required length 70"
+    ]
+    assert mod._objective_constraint_failures("flag{abc}", {"flag_format": r"FLAG\{[a-z]+\}"}) == [
+        "candidate does not match required flag_format"
     ]
 
 
@@ -2116,7 +2167,7 @@ def test_objective_validation_rejects_format_mismatch_without_changing_finding(
             "candidate_uid": "c1",
             "objective_type": "flag",
             "candidate_value": "flag{abc}",
-            "constraints": {"exact_length": 9, "format_template": "FLAG{...}"},
+            "constraints": {"exact_length": 9, "flag_format": r"FLAG\{[a-z]+\}"},
         },
     }
     plan_store.get_tasks.return_value = [task]
@@ -2142,7 +2193,7 @@ def test_objective_validation_rejects_format_mismatch_without_changing_finding(
     assert result["outcome"] == "rejected"
     validation = plan_store.store_objective_validation.call_args.args[2]
     assert validation["validation_type"] == "objective"
-    assert validation["constraint_failures"] == ["candidate does not match required format FLAG{...}"]
+    assert validation["constraint_failures"] == ["candidate does not match required flag_format"]
     assert stored_results[0].status == "assessed_negative"
     plan_store.store_finding_validation.assert_not_called()
 
@@ -2183,7 +2234,7 @@ def test_objective_validation_requires_eighty_percent_confidence(
             "candidate_uid": "c1",
             "objective_type": "flag",
             "candidate_value": "FLAG{abc}",
-            "constraints": {"exact_length": 9, "format_template": "FLAG{...}"},
+            "constraints": {"exact_length": 9, "flag_format": r"FLAG\{[a-z]+\}"},
         },
     }
     plan_store.get_tasks.return_value = [task]
@@ -2233,7 +2284,7 @@ def test_objective_validation_rejects_candidate_absent_from_evidence(
             "candidate_uid": "c1",
             "objective_type": "flag",
             "candidate_value": "FLAG{abc}",
-            "constraints": {"exact_length": 9, "format_template": "FLAG{...}"},
+            "constraints": {"exact_length": 9, "flag_format": r"FLAG\{[a-z]+\}"},
         },
     }
     plan_store.get_tasks.return_value = [task]
@@ -2280,7 +2331,7 @@ def test_objective_validation_accepts_valid_candidate(memory_client, operation_i
             "candidate_uid": "c1",
             "objective_type": "flag",
             "candidate_value": "FLAG{abc}",
-            "constraints": {"exact_length": 9, "format_template": "FLAG{...}"},
+            "constraints": {"exact_length": 9, "flag_format": r"FLAG\{[a-z]+\}"},
         },
     }
     plan_store.get_tasks.return_value = [task]

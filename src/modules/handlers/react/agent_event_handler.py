@@ -2948,6 +2948,22 @@ class AgentEventHandler(PrintingCallbackHandler):
         except Exception:
             return 0
 
+    def get_budget_progress_fraction(self) -> float:
+        """Return untruncated budget utilization as a fraction in [0, 1].
+
+        Threshold decisions (such as the work-selection auto switch) must
+        use this float rather than ``get_budget_progress``: truncation
+        would report 70.9% consumed as 70, hiding that only 29.1% remains.
+        """
+
+        try:
+            totals = self._budgeted_usage_totals()
+            total_tokens = int(totals["input_tokens"]) + int(totals["output_tokens"])
+            cost = float(totals.get("cost", self._compute_total_cost_from_usage()))
+            return max(0.0, self._calculate_budget_progress(total_tokens=total_tokens, cost=cost)[0])
+        except Exception:
+            return 0.0
+
     def _calculate_budget_progress(self, total_tokens: int, cost: float) -> tuple[float, int]:
         elapsed_s = self._operation_elapsed_seconds()
         max_duration = self._budget_max_duration()

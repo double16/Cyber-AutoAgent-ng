@@ -5,19 +5,19 @@ describe('TOON plan preview helper', () => {
     const mod: any = await import('../../../src/utils/toolFormatters.js');
     const { getToonPlanPreview } = mod;
 
-    const content = `plan_overview[1]{objective,current_phase,total_phases}:
-  Harden payments portal,2,3
+    const content = `plan_overview[1]{objective,total_phases}:
+  Harden payments portal,3
 plan_constraints[2]{constraint}:
   Use non-destructive checks
   Keep requests within the authorized target
-plan_phases[3]{id,title,status,criteria}:
+plan_phases[3]{id,title,terminal_status,criteria}:
   1,Recon,done,map services
-  2,Testing,active,validate IDOR
-  3,Exploit,pending,extract flag`;
+  2,Testing,unevaluated,validate IDOR
+  3,Exploit,unevaluated,extract flag`;
 
     const preview = getToonPlanPreview(content);
     expect(preview).toContain('Harden payments portal');
-    expect(preview).toContain('Phase 2/3');
+    expect(preview).toContain('3 phases');
     expect(preview).toContain('Testing');
   });
 

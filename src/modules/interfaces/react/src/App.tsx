@@ -48,22 +48,30 @@ interface AppProps {
   provider?: string;
   model?: string;
   region?: string;
+  workSelection?: string;
+  ctf?: boolean;
+  flagFormat?: string;
+  flagLength?: number;
 }
 
 /**
  * AppContent - Main Application Logic
  */
-const AppContent: React.FC<AppProps> = ({ 
-  module, 
-  target, 
-  objective, 
-  autoRun, 
+const AppContent: React.FC<AppProps> = ({
+  module,
+  target,
+  objective,
+  autoRun,
   maxDuration,
   maxTokens,
   maxCost,
-  provider, 
-  model, 
-  region 
+  provider,
+  model,
+  region,
+  workSelection,
+  ctf,
+  flagFormat,
+  flagLength
 }) => {
   const { stdout } = useStdout();
   const { exit } = useApp();
@@ -440,6 +448,10 @@ const AppContent: React.FC<AppProps> = ({
     provider,
     model,
     region,
+    workSelection,
+    ctf,
+    flagFormat,
+    flagLength,
     appState,
     actions,
     applicationConfig,

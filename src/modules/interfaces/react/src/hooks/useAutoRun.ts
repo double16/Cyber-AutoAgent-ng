@@ -18,6 +18,10 @@ interface UseAutoRunParams {
   provider?: string;
   model?: string;
   region?: string;
+  workSelection?: string;
+  ctf?: boolean;
+  flagFormat?: string;
+  flagLength?: number;
   appState: any;
   actions: any;
   applicationConfig: any;
@@ -36,6 +40,10 @@ export function useAutoRun({
   provider,
   model,
   region,
+  workSelection,
+  ctf,
+  flagFormat,
+  flagLength,
   appState,
   actions,
   applicationConfig,
@@ -67,6 +75,18 @@ export function useAutoRun({
       if (region && region !== applicationConfig.awsRegion) {
         configUpdates.awsRegion = region;
       }
+      if (workSelection && workSelection !== applicationConfig.workSelection) {
+        configUpdates.workSelection = workSelection as 'auto' | 'coverage' | 'impact';
+      }
+      if (ctf !== undefined && ctf !== applicationConfig.ctfMode) {
+        configUpdates.ctfMode = ctf;
+      }
+      if (flagFormat && flagFormat !== applicationConfig.flagFormat) {
+        configUpdates.flagFormat = flagFormat;
+      }
+      if (flagLength && flagLength !== applicationConfig.flagLength) {
+        configUpdates.flagLength = flagLength;
+      }
       // Note: Persisting config updates would require a context method; omitted intentionally.
 
       // Set assessment parameters (module first to ensure correct plugin prompts/tools)
@@ -97,6 +117,10 @@ export function useAutoRun({
     provider,
     model,
     region,
+    workSelection,
+    ctf,
+    flagFormat,
+    flagLength,
     appState.isConfigLoaded,
     actions,
     operationManager,

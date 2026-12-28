@@ -128,9 +128,9 @@ def test_appendix_prompt_defines_unified_reportable_tools():
 
 
 def test_high_risk_module_overrides_do_not_reclaim_canonical_report_data():
-    ctf_prompt = (OPERATION_PLUGIN_DIR / "ctf" / "report_agent_finding_executive_prompt.md").read_text(
-        encoding="utf-8"
-    )
+    from modules.modes.ctf.prompts import load_ctf_overlay_prompt
+
+    ctf_prompt = load_ctf_overlay_prompt("report_agent_finding_executive")
     recon_prompt = (OPERATION_PLUGIN_DIR / "web_recon" / "report_agent_executive_system_prompt.md").read_text(
         encoding="utf-8"
     )

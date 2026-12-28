@@ -58,13 +58,11 @@ def test_create_tasks_filesystem(tmp_path, monkeypatch):
     try:
         plan = {
             "objective": "Test task creation",
-            "current_phase": 1,
             "total_phases": 1,
             "phases": [
                 {
                     "id": 1,
                     "title": "Phase 1",
-                    "status": "active",
                     "criteria": "Create tasks",
                 }
             ],
@@ -135,13 +133,11 @@ def test_create_tasks_filesystem_defaults_nonexistent_phase_to_active(tmp_path, 
     try:
         plan = {
             "objective": "Test task creation",
-            "current_phase": 1,
             "total_phases": 1,
             "phases": [
                 {
                     "id": 1,
                     "title": "Phase 1",
-                    "status": "active",
                     "criteria": "Create tasks",
                 }
             ],
@@ -190,19 +186,16 @@ def test_create_tasks_filesystem_assigns_proposals_to_active_phase(tmp_path, mon
     try:
         plan = {
             "objective": "Test task creation",
-            "current_phase": 1,
             "total_phases": 2,
             "phases": [
                 {
                     "id": 1,
                     "title": "Phase 1",
-                    "status": "active",
                     "criteria": "Create tasks",
                 },
                 {
                     "id": 2,
                     "title": "Phase 2",
-                    "status": "pending",
                     "criteria": "Resolve tasks",
                 }
             ],
@@ -257,13 +250,11 @@ def test_create_tasks_duplicates(tmp_path, monkeypatch):
     try:
         plan = {
             "objective": "Test task creation",
-            "current_phase": 1,
             "total_phases": 1,
             "phases": [
                 {
                     "id": 1,
                     "title": "Phase 1",
-                    "status": "active",
                     "criteria": "Create tasks",
                 }
             ],
@@ -390,13 +381,11 @@ def test_store_plan_persistence(tmp_path, monkeypatch):
     try:
         plan = {
             "objective": "Initial Objective",
-            "current_phase": 1,
             "total_phases": 1,
             "phases": [
                 {
                     "id": 1,
                     "title": "Phase 1",
-                    "status": "active",
                     "criteria": "Criteria 1",
                 }
             ],
@@ -445,9 +434,8 @@ def test_create_tasks_does_not_deduplicate_by_fuzzy_similarity(tmp_path, monkeyp
         # Need a plan first
         plan = {
             "objective": "Test fuzzy",
-            "current_phase": 1,
             "total_phases": 1,
-            "phases": [{"id": 1, "title": "P1", "status": "active", "criteria": "C1", "produces_hypotheses": False}],
+            "phases": [{"id": 1, "title": "P1", "criteria": "C1", "produces_hypotheses": False}],
             "assessment_complete": False,
         }
         memory_tasks.store_plan(memory, plan)
@@ -506,19 +494,16 @@ def test_memory_task_lifecycle(tmp_path, monkeypatch):
     try:
         plan = {
             "objective": "Test task creation",
-            "current_phase": 1,
             "total_phases": 2,
             "phases": [
                 {
                     "id": 1,
                     "title": "Phase 1",
-                    "status": "active",
                     "criteria": "Create tasks",
                 },
                 {
                     "id": 2,
                     "title": "Phase 2",
-                    "status": "pending",
                     "criteria": "Resolve tasks",
                 }
             ],
@@ -580,9 +565,9 @@ def test_memory_task_lifecycle(tmp_path, monkeypatch):
         assert 'status="none"' in active_none
         assert len(_list_tasks()) == 3
 
-        plan["current_phase"] = 2
-        plan["phases"][0]["status"] = "done"
-        plan["phases"][1]["status"] = "active"
+        # Record the first phase's terminal verdict; the second phase stays
+        # unevaluated and is addressed explicitly by phase id below.
+        plan["phases"][0]["terminal_status"] = "done"
         memory_tasks.store_plan(memory, plan)
 
         active_raw3 = _activate_next_task_message(memory, 2)
@@ -611,9 +596,8 @@ def test_create_tasks_sensitive_urls(tmp_path, monkeypatch):
     try:
         plan = {
             "objective": "Test sensitive URLs",
-            "current_phase": 1,
             "total_phases": 1,
-            "phases": [{"id": 1, "title": "P1", "status": "active", "criteria": "C1", "produces_hypotheses": False}],
+            "phases": [{"id": 1, "title": "P1", "criteria": "C1", "produces_hypotheses": False}],
             "assessment_complete": False,
         }
         memory_tasks.store_plan(memory, plan)
@@ -657,9 +641,8 @@ def test_create_tasks_parameterized_urls(tmp_path, monkeypatch):
     try:
         plan = {
             "objective": "Test parameterized URLs",
-            "current_phase": 1,
             "total_phases": 1,
-            "phases": [{"id": 1, "title": "P1", "status": "active", "criteria": "C1", "produces_hypotheses": False}],
+            "phases": [{"id": 1, "title": "P1", "criteria": "C1", "produces_hypotheses": False}],
             "assessment_complete": False,
         }
         memory_tasks.store_plan(memory, plan)
@@ -703,9 +686,8 @@ def test_create_tasks_parameterized_url_paths(tmp_path, monkeypatch):
     try:
         plan = {
             "objective": "Test parameterized URL paths",
-            "current_phase": 1,
             "total_phases": 1,
-            "phases": [{"id": 1, "title": "P1", "status": "active", "criteria": "C1", "produces_hypotheses": False}],
+            "phases": [{"id": 1, "title": "P1", "criteria": "C1", "produces_hypotheses": False}],
             "assessment_complete": False,
         }
         memory_tasks.store_plan(memory, plan)
@@ -749,9 +731,8 @@ def test_create_tasks_parameterized_urls_batched(tmp_path, monkeypatch):
     try:
         plan = {
             "objective": "Test parameterized URLs",
-            "current_phase": 1,
             "total_phases": 1,
-            "phases": [{"id": 1, "title": "P1", "status": "active", "criteria": "C1", "produces_hypotheses": False}],
+            "phases": [{"id": 1, "title": "P1", "criteria": "C1", "produces_hypotheses": False}],
             "assessment_complete": False,
         }
         memory_tasks.store_plan(memory, plan)
@@ -792,9 +773,8 @@ def test_create_tasks_sensitive_paths(tmp_path, monkeypatch):
     try:
         plan = {
             "objective": "Test sensitive paths",
-            "current_phase": 1,
             "total_phases": 1,
-            "phases": [{"id": 1, "title": "P1", "status": "active", "criteria": "C1", "produces_hypotheses": False}],
+            "phases": [{"id": 1, "title": "P1", "criteria": "C1", "produces_hypotheses": False}],
             "assessment_complete": False,
         }
         memory_tasks.store_plan(memory, plan)

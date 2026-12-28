@@ -75,6 +75,7 @@ from modules.agents.cyber_autoagent import (
 from modules.agents.multi_agent_workflow import (
     MultiAgentWorkflowController,
     WorkflowInvariantError,
+    normalize_work_selection,
 )
 from modules.agents.run_policy import AgentRunPolicy
 from modules.agents.workflow_executor import workflow_executor_session as production_executor_session
@@ -118,6 +119,13 @@ from modules.handlers.utils import (
     print_status,
     sanitize_target_name,
     update_latest_output_pointer,
+)
+from modules.modes.ctf.config import (
+    parse_flag_format_env,
+    parse_flag_length_env,
+    resolve_ctf_mode,
+    validate_flag_format,
+    validate_flag_length,
 )
 from modules.tools import browser, channel_close_all
 from modules.tools.credentials import (
@@ -586,16 +594,15 @@ def reset_continuation_failed_work(
         get_application_database_path({"output_dir": output_dir}),
         logical_target=logical_target,
     )
-    plan, task_count, phase_count = store.reset_failed_work(operation_id)
+    _plan, task_count, phase_count = store.reset_failed_work(operation_id)
     if not task_count and not phase_count:
         logger.info("No failed work to reset for continuation %s", operation_id)
         return 0, 0
     logger.info(
-        "Reset failed work for continuation %s: tasks=%s phases=%s current_phase=%s",
+        "Reset failed work for continuation %s: tasks=%s phases=%s",
         operation_id,
         task_count,
         phase_count,
-        plan.current_phase,
     )
     return task_count, phase_count
 
@@ -650,13 +657,12 @@ def reset_continuation_phases(
     if plan is None:
         raise ValueError(f"Unknown operation plan: {operation_id}")
     phase_ids = parse_continuation_phase_selector(phase_selector, [phase.id for phase in plan.phases])
-    reset_plan, task_count, selected_phase_ids = store.reset_phases_for_replan(operation_id, phase_ids)
+    _reset_plan, task_count, selected_phase_ids = store.reset_phases_for_replan(operation_id, phase_ids)
     logger.info(
-        "Reset phases for continuation %s: phases=%s tasks=%s current_phase=%s",
+        "Reset phases for continuation %s: phases=%s tasks=%s",
         operation_id,
         list(selected_phase_ids),
         task_count,
-        reset_plan.current_phase,
     )
     return task_count, selected_phase_ids
 
@@ -1601,7 +1607,7 @@ def _workflow_coverage_summary(plan: Any) -> list[dict[str, Any]]:
             {
                 "phase_id": phase.id,
                 "title": phase.title,
-                "status": phase.status,
+                "terminal_status": phase.terminal_status or "unevaluated",
                 "task_count": len(tasks),
                 "task_status_counts": dict(sorted(counts.items())),
                 "archived_replanned_task_count": archived_replanned_task_count,
@@ -1780,7 +1786,26 @@ def main():
         "--module",
         type=str,
         default="web",
-        help="Security operational plugins to use (e.g., web, ctf, etc.)",
+        help="Security operational plugin to use (e.g., web, web_recon, code_security)",
+    )
+    parser.add_argument(
+        "--ctf",
+        action="store_true",
+        help="Enable CTF mode (flag capture objective; orthogonal to --module)",
+    )
+    parser.add_argument(
+        "--flag-format",
+        dest="flag_format",
+        type=str,
+        default=None,
+        help="Python regular expression a flag must fully match in CTF mode",
+    )
+    parser.add_argument(
+        "--flag-length",
+        dest="flag_length",
+        type=int,
+        default=None,
+        help="Exact flag length in characters in CTF mode",
     )
     parser.add_argument(
         "--objective",
@@ -1941,6 +1966,18 @@ def main():
         action="store_true",
         help="Monitor the heap for usage and trigger dumps when threshold exceeded",
     )
+    parser.add_argument(
+        "--work-selection",
+        dest="work_selection",
+        type=str,
+        choices=["auto", "coverage", "impact"],
+        default=None,
+        help=(
+            "Next-task selection direction: 'auto' uses coverage until remaining budget "
+            "drops below 30 percent, then impact (default); 'coverage' works phases in ascending "
+            "order and 'impact' in descending order. Overrides CYBER_WORK_SELECTION"
+        ),
+    )
 
     args = parser.parse_args()
     if (args.reset_failed or args.reset_phases) and not args.cont:
@@ -1963,6 +2000,42 @@ def main():
         parser.error("--continue cannot be used with --evaluate")
     if args.memory_mode not in {"shared", "operation"}:
         parser.error("CYBER_MEMORY_MODE must be one of: shared, operation")
+    if args.work_selection is not None:
+        os.environ["CYBER_WORK_SELECTION"] = args.work_selection
+    elif os.environ.get("CYBER_WORK_SELECTION", "").strip():
+        try:
+            normalize_work_selection(
+                os.environ["CYBER_WORK_SELECTION"], source="CYBER_WORK_SELECTION",
+            )
+        except ValueError as error:
+            parser.error(str(error))
+    if str(args.module or "").strip().lower() == "ctf":
+        parser.error("--module ctf is no longer available; use --ctf with a module such as --module web")
+    try:
+        resolved_flag_format = validate_flag_format(args.flag_format)
+        resolved_flag_length = validate_flag_length(args.flag_length)
+        env_flag_format = parse_flag_format_env(os.environ.get("CYBER_FLAG_FORMAT"))
+        env_flag_length = parse_flag_length_env(os.environ.get("CYBER_FLAG_LENGTH"))
+    except ValueError as error:
+        parser.error(str(error))
+    if args.flag_format is None and env_flag_format is not None:
+        resolved_flag_format = env_flag_format
+    if args.flag_length is None and env_flag_length is not None:
+        resolved_flag_length = env_flag_length
+    # Empty/whitespace env values (e.g. Docker Compose `${VAR:-}` forwarding
+    # when unset) count as unset. resolved_flag_format/resolved_flag_length
+    # already fold in only non-empty CYBER_FLAG_* values, so they cover the
+    # flag variables; CYBER_CTF needs the non-empty check here.
+    ctf_explicit = (
+        bool(args.ctf)
+        or bool(os.environ.get("CYBER_CTF", "").strip())
+        or resolved_flag_format is not None
+        or resolved_flag_length is not None
+    )
+    args.ctf_mode = bool(args.ctf) or resolve_ctf_mode(None)
+    args.flag_format = resolved_flag_format
+    args.flag_length = resolved_flag_length
+    args._ctf_explicit = ctf_explicit
 
     if args.heap_monitor or os.getenv("CYBER_HEAP_MONITOR", "").lower() == "true":
         # side effect is the heap monitor starts when imported
@@ -2176,6 +2249,56 @@ def main():
     )
     logger = setup_logging(log_file=log_file, verbose=verbose_mode)
     configure_proxy_ca_certificates(logger=logger)
+
+    if getattr(args, "_ctf_explicit", False):
+        try:
+            ctf_store = create_application_store(
+                get_application_database_path({"output_dir": server_config.output.base_dir}),
+                logical_target=args.target,
+            )
+            if args.cont or args.report or args.evaluate:
+                # Continuation: fields the caller did not supply (no CLI
+                # flag and no CYBER_FLAG_* env value) inherit the persisted
+                # configuration instead of erasing it with None.
+                persisted = ctf_store.get_operation_ctf_config(operation_id)
+                if isinstance(persisted, dict):
+                    # args.flag_format/args.flag_length are already None when
+                    # neither a CLI flag nor a non-empty env value supplied
+                    # them; the non-empty env checks keep present-but-empty
+                    # (Docker Compose `${VAR:-}`) values from blocking inheritance.
+                    if args.flag_format is None and not os.environ.get("CYBER_FLAG_FORMAT", "").strip():
+                        args.flag_format = persisted.get("flag_format")
+                    if args.flag_length is None and not os.environ.get("CYBER_FLAG_LENGTH", "").strip():
+                        args.flag_length = persisted.get("flag_length")
+                    if (
+                        not args.ctf
+                        and not os.environ.get("CYBER_CTF", "").strip()
+                        and persisted.get("ctf_mode")
+                    ):
+                        args.ctf_mode = True
+            ctf_store.set_operation_ctf_config(
+                operation_id,
+                ctf_mode=bool(args.ctf_mode),
+                flag_format=args.flag_format,
+                flag_length=args.flag_length,
+            )
+        except Exception as error:
+            logger.warning("Unable to persist CTF configuration for operation %s: %s", operation_id, error)
+    elif args.cont or args.report or args.evaluate:
+        # Continuation: inherit persisted CTF mode so tools/prompts stay consistent.
+        try:
+            ctf_store = create_application_store(
+                get_application_database_path({"output_dir": server_config.output.base_dir}),
+                logical_target=args.target,
+            )
+            persisted = ctf_store.get_operation_ctf_config(operation_id)
+            if isinstance(persisted, dict) and persisted.get("ctf_mode"):
+                args.ctf_mode = True
+                args.flag_format = persisted.get("flag_format")
+                args.flag_length = persisted.get("flag_length")
+        except Exception:
+            pass
+
 
     continuation_requested = bool(args.cont) and not bool(args.report)
     if continuation_requested:
@@ -2473,6 +2596,9 @@ def main():
                 else "execution"
             ),
             module=args.module,
+            ctf_mode=bool(getattr(args, "ctf_mode", False)),
+            flag_format=getattr(args, "flag_format", None),
+            flag_length=getattr(args, "flag_length", None),
             bug_bounty_headers=bug_bounty_headers,
             mcp_connections=mcp_connections,
         )
@@ -2584,6 +2710,10 @@ def main():
                 work_runner=workflow_work_runner,
                 executor_session_factory=workflow_executor_session,
                 operation_targets=operation_targets,
+                work_selection=args.work_selection,
+                ctf_mode=bool(getattr(args, "ctf_mode", False)),
+                flag_format=getattr(args, "flag_format", None),
+                flag_length=getattr(args, "flag_length", None),
             )
 
             try:

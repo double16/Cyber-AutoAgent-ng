@@ -819,7 +819,7 @@ def test_canonical_report_data_owns_counts_and_json_separates_narrative():
             "metadata": {"artifacts": ["artifact:artifacts/proof.txt"]},
         }],
         "completion_status": {"assessment_complete": False},
-        "phase_coverage": [{"phase_id": 1, "status": "done", "task_status_counts": {}}],
+        "phase_coverage": [{"phase_id": 1, "terminal_status": "done", "task_status_counts": {}}],
     }
     canonical = _canonical_report_data(sections)
     report = _canonical_report_json(sections, {"executive": "one critical finding"}, [])
@@ -852,7 +852,7 @@ def test_compact_next_steps_source_excludes_raw_history_and_tools_used():
         objective="Assess the target",
         completion_status={"assessment_complete": False},
         sections={
-            "phase_coverage": [{"phase_id": 1, "title": "Mapping", "status": "done", "raw": "omit"}],
+            "phase_coverage": [{"phase_id": 1, "title": "Mapping", "terminal_status": "done", "raw": "omit"}],
             "task_status_counts": {"done": 1},
             "total_task_count": 2,
             "completed_task_count": 1,
@@ -867,7 +867,7 @@ def test_compact_next_steps_source_excludes_raw_history_and_tools_used():
         validation_candidates=[],
     )
 
-    assert source["phase_coverage"] == [{"phase_id": 1, "title": "Mapping", "status": "done"}]
+    assert source["phase_coverage"] == [{"phase_id": 1, "title": "Mapping", "terminal_status": "done"}]
     assert "execution_history" not in source
     assert "tools_used" not in source
     assert source["tool_failure_counts"] == {"shell:error": 2}
@@ -914,7 +914,7 @@ def test_deterministic_renderers_keep_facts_out_of_llm_narrative():
     assert "Unverified \\[claim\\]" in executive
     assert "\\<script\\>alert(1)\\</script\\>" in executive
     plan = _format_operation_plan(
-        {"phases": [{"id": 1, "title": "Mapping", "status": "done", "criteria": "Inventory routes"}]}
+        {"phases": [{"id": 1, "title": "Mapping", "terminal_status": "done", "criteria": "Inventory routes"}]}
     )
     assert "| 1 | done | **Mapping:** Inventory routes |" in plan
 
@@ -2408,8 +2408,8 @@ def test_next_steps_fallback_derives_guidance_from_incomplete_workflow():
     source = {
         "completion_status": {"assessment_complete": False},
         "phase_coverage": [
-            {"phase_id": 1, "title": "Discovery", "status": "partial_failure", "task_status_counts": {"partial_failure": 1}},
-            {"phase_id": 3, "title": "Impact", "status": "blocked", "task_status_counts": {"partial_failure": 2}},
+            {"phase_id": 1, "title": "Discovery", "terminal_status": "partial_failure", "task_status_counts": {"partial_failure": 1}},
+            {"phase_id": 3, "title": "Impact", "terminal_status": "blocked", "task_status_counts": {"partial_failure": 2}},
         ],
         "task_status_counts": {"done": 2, "partial_failure": 3},
         "validation_candidates": [{"id": "candidate-1"}],
@@ -2439,7 +2439,7 @@ def test_incomplete_next_steps_use_continuation_duration_budget_by_default():
         configured,
         {
             "completion_status": {"assessment_complete": False},
-            "phase_coverage": [{"phase_id": 1, "status": "partial_failure"}],
+            "phase_coverage": [{"phase_id": 1, "terminal_status": "partial_failure"}],
         },
     )
 
@@ -2488,6 +2488,71 @@ def test_next_steps_fallback_allows_empty_non_budget_lists_for_completed_workflo
     assert fallback["completion_criteria"] == []
 
 
+@pytest.mark.parametrize("terminal_status", ["done", "not_applicable"])
+def test_next_steps_fallback_treats_complete_terminal_statuses_as_complete(terminal_status):
+    fallback = _next_steps_fallback(
+        {"duration": 60},
+        {
+            "completion_status": {"assessment_complete": True},
+            "phase_coverage": [
+                {"phase_id": 1, "title": "Recon", "terminal_status": terminal_status}
+            ],
+        },
+        "invalid JSON",
+    )
+
+    assert fallback["coverage_gaps"] == []
+    assert fallback["recommended_next_steps"] == []
+    assert fallback["completion_criteria"] == []
+
+
+@pytest.mark.parametrize("terminal_status", ["unevaluated", None])
+def test_next_steps_fallback_flags_unevaluated_phase_as_incomplete(terminal_status):
+    fallback = _next_steps_fallback(
+        {"duration": 60},
+        {
+            "completion_status": {"assessment_complete": True},
+            "phase_coverage": [
+                {"phase_id": 1, "title": "Recon", "terminal_status": terminal_status}
+            ],
+        },
+        "invalid JSON",
+    )
+    markdown = _format_next_steps_appendix(fallback)
+
+    assert fallback["coverage_gaps"] == ["Phase 1 (Recon) is unevaluated."]
+    assert fallback["recommended_next_steps"]
+    assert "Phase 1" in markdown
+
+
+def test_next_steps_budget_scope_uses_terminal_status_for_phase_completeness():
+    configured = {"duration": 60}
+    complete_data = _next_steps_data(configured)
+    complete_normalized = _apply_next_steps_budget_scope(
+        complete_data,
+        configured,
+        {
+            "completion_status": {"assessment_complete": True},
+            "phase_coverage": [
+                {"phase_id": 1, "terminal_status": "done"},
+                {"phase_id": 2, "terminal_status": "not_applicable"},
+            ],
+        },
+    )
+    assert complete_normalized is complete_data
+
+    incomplete_data = _next_steps_data(configured)
+    incomplete_normalized = _apply_next_steps_budget_scope(
+        incomplete_data,
+        configured,
+        {
+            "completion_status": {"assessment_complete": True},
+            "phase_coverage": [{"phase_id": 1, "terminal_status": "unevaluated"}],
+        },
+    )
+    assert "additional continuation budget" in incomplete_normalized["budget_recommendations"][0]["rationale"]
+
+
 def test_next_steps_final_rejection_keeps_latest_actor_data():
     configured = {"duration": 60}
     first = _next_steps_data(configured)
@@ -2519,7 +2584,7 @@ def test_next_steps_refinement_uses_deterministic_fallback_without_critic():
     critic = MagicMock()
     source = {
         "completion_status": {"assessment_complete": False},
-        "phase_coverage": [{"phase_id": 2, "title": "Validation", "status": "blocked"}],
+        "phase_coverage": [{"phase_id": 2, "title": "Validation", "terminal_status": "blocked"}],
     }
 
     data, critique = _run_next_steps_refinement(
@@ -2599,7 +2664,7 @@ def test_next_steps_critic_failure_uses_deterministic_fallback_and_trips_circuit
     breaker = _ReportModelCircuitBreaker()
     source = {
         "completion_status": {"assessment_complete": False},
-        "phase_coverage": [{"phase_id": 2, "title": "Validation", "status": "blocked"}],
+        "phase_coverage": [{"phase_id": 2, "title": "Validation", "terminal_status": "blocked"}],
     }
     data, critique = _run_next_steps_refinement(
         MagicMock(return_value=_agent_result(json.dumps(_next_steps_data({"duration": 60})))),
@@ -2696,9 +2761,8 @@ def test_report_rechecks_nested_json_claim_shape(tmp_path, monkeypatch, artifact
 def test_format_target_coverage_counts_scoped_tasks_and_report_items():
     plan = OperationPlan(
         objective="Assess targets",
-        current_phase=1,
         total_phases=1,
-        phases=[PlanPhase(id=1, title="Recon", status="active")],
+        phases=[PlanPhase(id=1, title="Recon",)],
         targets=[
             OperationTarget(target_id="target-1", value="http://one.test", type="network"),
             OperationTarget(target_id="target-2", value="http://two.test", type="network"),
@@ -2746,9 +2810,8 @@ def test_format_target_coverage_reconstructs_targets_from_task_ids():
 def test_format_target_coverage_counts_child_endpoint_under_registered_target():
     plan = OperationPlan(
         objective="Assess target",
-        current_phase=1,
         total_phases=1,
-        phases=[PlanPhase(id=1, title="Recon", status="done")],
+        phases=[PlanPhase(id=1, title="Recon", terminal_status="done")],
         targets=[OperationTarget(target_id="target-1", value="http://target.test", type="network")],
     )
     tasks = [
@@ -2786,8 +2849,8 @@ def test_report_consistency_reconciles_derived_counts_and_incomplete_coverage():
         "total_task_count": 7,
         "completed_task_count": 4,
         "phase_coverage": [
-            {"phase_id": 1, "status": "done", "task_status_counts": {"done": 1}},
-            {"phase_id": 2, "status": "partial_failure", "task_status_counts": {"pending": 1}},
+            {"phase_id": 1, "terminal_status": "done", "task_status_counts": {"done": 1}},
+            {"phase_id": 2, "terminal_status": "partial_failure", "task_status_counts": {"pending": 1}},
         ],
         "evidence_integrity_errors": [{"reference": "artifact:missing.txt"}],
     }
@@ -2817,13 +2880,60 @@ def test_report_consistency_accepts_matching_canonical_state():
         "task_status_counts": {"done": 1},
         "total_task_count": 1,
         "completed_task_count": 1,
-        "phase_coverage": [{"phase_id": 1, "status": "done", "task_status_counts": {"done": 1}}],
+        "phase_coverage": [{"phase_id": 1, "terminal_status": "done", "task_status_counts": {"done": 1}}],
         "evidence_integrity_errors": [],
     }
     completion = {"assessment_complete": True, "workflow_complete": True}
 
     assert _validate_report_consistency(sections, completion) == []
     assert _format_report_consistency_warnings([]) == ""
+
+
+@pytest.mark.parametrize("terminal_status", ["done", "not_applicable"])
+def test_report_consistency_accepts_complete_terminal_phase_statuses(terminal_status):
+    sections = {
+        "raw_evidence": [{"category": "finding"}],
+        "verified_findings_total": 1,
+        "finding_count": 1,
+        "validation_failure_count": 0,
+        "finding_validation_failure_count": 0,
+        "task_status_counts": {"done": 1},
+        "total_task_count": 1,
+        "completed_task_count": 1,
+        "phase_coverage": [
+            {"phase_id": 1, "terminal_status": terminal_status, "task_status_counts": {"done": 1}}
+        ],
+        "evidence_integrity_errors": [],
+    }
+    completion = {"assessment_complete": True, "workflow_complete": True}
+
+    assert _validate_report_consistency(sections, completion) == []
+    assert completion["assessment_complete"] is True
+
+
+@pytest.mark.parametrize("terminal_status", ["unevaluated", None])
+def test_report_consistency_flags_unevaluated_phase_as_incomplete(terminal_status):
+    sections = {
+        "raw_evidence": [{"category": "finding"}],
+        "verified_findings_total": 1,
+        "finding_count": 1,
+        "validation_failure_count": 0,
+        "finding_validation_failure_count": 0,
+        "task_status_counts": {"done": 1},
+        "total_task_count": 1,
+        "completed_task_count": 1,
+        "phase_coverage": [
+            {"phase_id": 1, "terminal_status": terminal_status, "task_status_counts": {"done": 1}}
+        ],
+        "evidence_integrity_errors": [],
+    }
+    completion = {"assessment_complete": True, "workflow_complete": True}
+
+    errors = _validate_report_consistency(sections, completion)
+
+    assert "Assessment was marked complete while one or more phases were incomplete." in errors
+    assert completion["assessment_complete"] is False
+    assert completion["incomplete_phase_ids"] == [1]
 
 
 def test_report_consistency_reports_omitted_shared_memory_artifacts_as_one_warning():
@@ -2895,7 +3005,7 @@ def test_report_consistency_counts_superseded_tasks_as_recovered_completion():
         "completed_task_count": 1,
         "phase_coverage": [{
             "phase_id": 1,
-            "status": "done",
+            "terminal_status": "done",
             "task_status_counts": {"done": 1, "superseded": 1},
         }],
         "evidence_integrity_errors": [],
@@ -3490,7 +3600,7 @@ def test_deterministic_fallback_report_renders_canonical_sections_without_narrat
             "task_status_counts": {"done": 1, "partial_failure": 1},
             "total_task_count": 2,
             "completed_task_count": 1,
-            "phase_coverage": [{"phase_id": 1, "status": "partial_failure", "task_status_counts": {"done": 1, "partial_failure": 1}}],
+            "phase_coverage": [{"phase_id": 1, "terminal_status": "partial_failure", "task_status_counts": {"done": 1, "partial_failure": 1}}],
             "target_coverage": "| Target | Coverage |\n|---|---|\n| example.test | partial |",
             "execution_history": "## EXECUTION HISTORY\n\nRecorded task history.",
             "summary_table": "| Severity | Count |\n|---|---:|\n| HIGH | 1 |",
@@ -3535,6 +3645,41 @@ def test_deterministic_fallback_report_renders_canonical_sections_without_narrat
     assert payload["canonical"]["attack_surface"] == {}
 
 
+def test_deterministic_fallback_report_appends_redacted_ctf_flag_status(tmp_path, monkeypatch):
+    mock_config = MagicMock()
+    mock_config.get_provider.return_value = "ollama"
+    mock_config.get_llm_config.return_value.model_id = "test-model"
+    monkeypatch.setattr(report_generator_module, "get_config_manager", lambda: mock_config)
+    monkeypatch.setattr(report_generator_module, "get_output_path", lambda **_kwargs: str(tmp_path))
+    monkeypatch.setattr(report_generator_module, "list_persisted_operation_model_metrics", lambda _operation_id: [])
+    monkeypatch.setattr(report_generator_module, "build_report_sections", lambda **_kwargs: {
+        "operation_id": "OP_CTF_FALLBACK", "target": "https://example.test", "objective": "Capture the flag",
+        "module": "web", "raw_evidence": [], "severity_counts": {}, "verified_findings_total": 0,
+        "task_status_counts": {"done": 1}, "total_task_count": 1, "completed_task_count": 1,
+        "target_coverage": "No target coverage data was recorded.", "execution_history": "## EXECUTION HISTORY\n\n",
+        "summary_table": "", "latest_run": {"configured_budget": {"duration": 60}}, "reportable_tools_used": [],
+    })
+    store = MagicMock()
+    store.list_objective_candidates.return_value = [{
+        "candidate_uid": "cand-1", "resolution": "confirmed",
+        "validation_data": {"outcome": "confirmed", "confidence": 95},
+        "candidate_data": {"candidate_value": "ZZ-SECRET"},
+    }]
+    monkeypatch.setattr("modules.tools.memory._get_database_store", lambda: store)
+
+    result = generate_deterministic_fallback_report(
+        target="https://example.test", objective="Capture the flag", operation_id="OP_CTF_FALLBACK",
+        config_params={"completion_status": {"assessment_complete": True}, "ctf_mode": True},
+        error=RuntimeError("report agent unavailable"),
+    )
+
+    markdown = (tmp_path / "security_assessment_report.md").read_text()
+    assert result["status"] == "fallback"
+    assert "## Flag Capture Status" in markdown
+    assert "cand-1" in markdown and "confirmed" in markdown
+    assert "ZZ-SECRET" not in markdown
+
+
 def test_report_artifact_writers_redact_text_and_secret_bearing_json_fields(tmp_path):
     markdown_path = tmp_path / "report.md"
     json_path = tmp_path / "report.json"
@@ -3569,7 +3714,7 @@ def test_fallback_report_uses_controller_snapshot_when_store_sections_fail(tmp_p
         operation_id="OP_SNAPSHOT",
         config_params={
             "operation_state_snapshot": {
-                "plan": {"phases": [{"id": 1, "title": "Recon", "status": "done"}]},
+                "plan": {"phases": [{"id": 1, "title": "Recon", "terminal_status": "done"}]},
                 "tasks": [{"phase": 1, "title": "Recon", "status": "done", "target_ids": ["target-1"]}],
                 "findings": [],
             },
@@ -3608,7 +3753,7 @@ def test_fallback_report_uses_snapshot_for_error_envelope_return(tmp_path, monke
         operation_id="OP_ENVELOPE",
         config_params={
             "operation_state_snapshot": {
-                "plan": {"phases": [{"id": 1, "title": "Recon", "status": "done"}]},
+                "plan": {"phases": [{"id": 1, "title": "Recon", "terminal_status": "done"}]},
                 "tasks": [{"phase": 1, "title": "Recon", "status": "done", "target_ids": ["target-1"]}],
                 "findings": [],
             },
@@ -3725,7 +3870,7 @@ def test_fallback_report_writes_marked_report_when_store_reads_fail(mock_client_
 
 def test_fallback_report_excludes_replanned_tasks_from_current_counts():
     sections = report_generator_module._fallback_sections_from_operation_snapshot({
-        "plan": {"phases": [{"id": 1, "title": "Recon", "status": "done"}]},
+        "plan": {"phases": [{"id": 1, "title": "Recon", "terminal_status": "done"}]},
         "tasks": [
             {"phase": 1, "title": "Current", "status": "done"},
             {"phase": 1, "title": "Archived", "status": "replanned"},
@@ -4056,6 +4201,35 @@ def test_report_prompt_helpers_handle_malformed_optional_data():
         "cost": None,
     }
     assert next_steps["tool_failure_counts"] == {}
+
+
+@pytest.mark.parametrize(
+    ("phase", "expected_status"),
+    [
+        ({"id": 1, "title": "Recon", "terminal_status": "done", "criteria": "Map endpoints"}, "done"),
+        (
+            {"id": 2, "title": "Validation", "terminal_status": "not_applicable", "criteria": "No candidates"},
+            "not_applicable",
+        ),
+        ({"id": 3, "title": "Impact", "terminal_status": "unevaluated", "criteria": "Assess impact"}, "unevaluated"),
+        ({"id": 4, "title": "Reporting", "terminal_status": None, "criteria": "Write report"}, "unevaluated"),
+        ({"id": 5, "title": "Cleanup", "criteria": "Clean up"}, "unevaluated"),
+    ],
+)
+def test_format_operation_plan_renders_terminal_status(phase, expected_status):
+    plan = report_generator_module._format_operation_plan({"phases": [phase]})
+
+    assert f"| {phase['id']} | {_markdown_table_cell(expected_status)} | **{phase['title']}:** {phase['criteria']} |" in plan
+    assert "Not recorded" not in plan
+
+
+def test_fallback_sections_render_unevaluated_snapshot_phase():
+    sections = report_generator_module._fallback_sections_from_operation_snapshot({
+        "plan": {"phases": [{"id": 1, "title": "Recon"}]},
+        "tasks": [],
+    })
+
+    assert sections["target_coverage"] == "- Phase 1: Recon — unevaluated"
 
 
 def test_report_table_and_budget_helpers_cover_fallbacks():

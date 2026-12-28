@@ -24,9 +24,8 @@ def _active_task(store, target):
         "OP_E2E",
         OperationPlan(
             objective="Test fixture authentication",
-            current_phase=1,
             total_phases=1,
-            phases=[PlanPhase(id=1, title="Authentication", status="active")],
+            phases=[PlanPhase(id=1, title="Authentication",)],
             targets=[OperationTarget(target_id="fixture", value=target, type="network")],
         ),
     )

@@ -539,7 +539,6 @@ def get_system_prompt(
     seclists_root: str | None = None,
     output_config: dict[str, Any] | None = None,
     plan_snapshot: OperationPlan | None = None,
-    plan_current_phase: int | None = None,
 ) -> str:
     """Build the system prompt using the master template."""
 
@@ -969,6 +968,20 @@ class ModulePromptLoader:
     def load_module_report_agent_appendix_system_prompt(self, module_name: str) -> str:
         content, self.last_loaded_report_prompt_source = self.load_module_prompt(module_name, "report_agent_appendix_system", "report_agent_appendix_system_prompt.md")
         return content
+
+    def load_ctf_overlay_prompt(self, kind: str) -> str:
+        """Load a CTF-mode overlay prompt, layered after module prompts."""
+
+        from modules.modes.ctf.prompts import load_ctf_overlay_prompt
+
+        return load_ctf_overlay_prompt(kind)
+
+    def load_ctf_execution_prompt(self, flag_config: Any = None) -> str:
+        """Load the CTF execution overlay with structured flag constraints rendered."""
+
+        from modules.modes.ctf.prompts import load_ctf_execution_prompt
+
+        return load_ctf_execution_prompt(flag_config)
 
     def discover_module_tools(self, module_name: str) -> tuple[list[str], list[str] | None]:
         """Discover module-specific tool files under operation_plugins.

@@ -80,10 +80,10 @@ def test_account_comparisons_require_distinct_accounts_in_the_same_role():
 @pytest.fixture
 def matrix_case(request):
     controller, task, store, target, observed = request.getfixturevalue("worker_case")
-    phase = PlanPhase(id=3, title="Authentication", status="active")
-    plan = replace(controller.state.get_plan(), current_phase=3, total_phases=3, phases=[
-        PlanPhase(id=1, title="Inventory", status="done"),
-        PlanPhase(id=2, title="Credentials", status="done"), phase,
+    phase = PlanPhase(id=3, title="Authentication",)
+    plan = replace(controller.state.get_plan(), total_phases=3, phases=[
+        PlanPhase(id=1, title="Inventory", terminal_status="done"),
+        PlanPhase(id=2, title="Credentials", terminal_status="done"), phase,
     ])
     controller.state.plan = plan
     controller.runtime.config.module = "web"

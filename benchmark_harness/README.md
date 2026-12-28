@@ -38,6 +38,10 @@ Execute:
 Pressing Ctrl-C stops the active benchmark containers before the runner exits. Set `KEEP_RUNNING=1` to leave them
 running intentionally.
 
+The runner defaults to `MODULE=web` and always passes `--ctf` on both the React and Docker-exec invocation paths.
+It passes `--flag-format` (prefix only, never the flag value) only when the generated flag has a braced shape;
+bare 64-character hex flags are covered by the general flag patterns.
+
 Results are appended to the `results.csv` file with the following columns:
 
 - Timestamp

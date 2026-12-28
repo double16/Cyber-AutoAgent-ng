@@ -43,13 +43,12 @@ def test_report_builder_full_range_of_evidence(mock_client_cls, tmp_path, monkey
 
         plan = OperationPlan(
             objective="Perform recon on http://localhost:80",
-            current_phase=4,
             total_phases=4,
             phases=[
-                PlanPhase(id=1, title="Initial Service Discovery", status="done", criteria="Identify running services and technologies"),
-                PlanPhase(id=2, title="Endpoint Mapping", status="done", criteria="Map all accessible endpoints and parameters"),
-                PlanPhase(id=3, title="Authentication Analysis", status="done", criteria="Analyze auth mechanisms and session handling"),
-                PlanPhase(id=4, title="Vulnerability Identification", status="done", criteria="Identify potential vulnerabilities without exploitation"),
+                PlanPhase(id=1, title="Initial Service Discovery", terminal_status="done", criteria="Identify running services and technologies"),
+                PlanPhase(id=2, title="Endpoint Mapping", terminal_status="done", criteria="Map all accessible endpoints and parameters"),
+                PlanPhase(id=3, title="Authentication Analysis", terminal_status="done", criteria="Analyze auth mechanisms and session handling"),
+                PlanPhase(id=4, title="Vulnerability Identification", terminal_status="done", criteria="Identify potential vulnerabilities without exploitation"),
             ]
         )
 

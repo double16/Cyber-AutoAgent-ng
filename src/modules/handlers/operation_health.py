@@ -22,17 +22,12 @@ TASK_QUALITY = {
 
 PHASE_QUALITY = {
     "done": 1.0,
-    "active": 0.85,
-    "pending": 0.65,
     "partial_failure": 0.20,
     "blocked": 0.10,
 }
 
 UNKNOWN_QUALITY = 0.10
-EMPTY_ACTIVE_PHASE_TASK_QUALITY = 0.65
-CURRENT_PHASE_WEIGHT = 1.25
-COMPLETED_PHASE_WEIGHT = 1.0
-FUTURE_PHASE_WEIGHT = 0.25
+EMPTY_PHASE_TASK_QUALITY = 0.65
 PREDICTION_PENALTY_WEIGHT = 0.20
 COVERAGE_FEASIBILITY_MAX_PENALTY = 0.50
 DEFAULT_INCOMPLETE_HEALTH_CAP = 0.99
@@ -68,29 +63,17 @@ def _task_weight(task: Task) -> int:
     return max(1, len(task.acceptance.basis.item_ids))
 
 
-def _task_quality(tasks: Sequence[Task], *, neutral_unfinished: bool = False) -> float:
+def _task_quality(tasks: Sequence[Task]) -> float:
     weighted_score = 0.0
     total_weight = 0
     for task in tasks:
         weight = _task_weight(task)
-        status = str(task.status)
-        quality = 1.0 if neutral_unfinished and status in {"active", "pending"} else TASK_QUALITY.get(
-            status,
-            UNKNOWN_QUALITY,
-        )
+        quality = TASK_QUALITY.get(str(task.status), UNKNOWN_QUALITY)
         weighted_score += quality * weight
         total_weight += weight
     if total_weight <= 0:
-        return EMPTY_ACTIVE_PHASE_TASK_QUALITY
+        return EMPTY_PHASE_TASK_QUALITY
     return weighted_score / total_weight
-
-
-def _phase_weight(phase: PlanPhase, current_phase: int) -> float:
-    if phase.id == current_phase:
-        return CURRENT_PHASE_WEIGHT
-    if phase.status == "pending":
-        return FUTURE_PHASE_WEIGHT
-    return COMPLETED_PHASE_WEIGHT
 
 
 def _normalize_prediction(
@@ -123,31 +106,29 @@ def _phase_health(
     phase: PlanPhase,
     tasks: Sequence[Task],
     *,
-    current_phase: int,
     prediction: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
-    future_phase = phase.status == "pending" and phase.id != current_phase
-    inconsistent = phase.status == "done" and (
+    # Open phases (no terminal verdict) score from task quality only; the
+    # sequencing half of phase status no longer exists to weight by.
+    inconsistent = phase.terminal_status == "done" and (
         not tasks or any(task.status not in {"done", "superseded"} for task in tasks)
     )
-
-    if future_phase:
-        task_score = 1.0
-        phase_score = 1.0
+    task_score = _task_quality(tasks)
+    if phase.terminal_status is None:
+        phase_score = task_score
     else:
-        task_score = _task_quality(tasks, neutral_unfinished=phase.id == current_phase)
-        phase_status_score = PHASE_QUALITY.get(str(phase.status), UNKNOWN_QUALITY)
+        phase_status_score = PHASE_QUALITY.get(str(phase.terminal_status), UNKNOWN_QUALITY)
         phase_score = (0.75 * task_score) + (0.25 * phase_status_score)
 
     normalized_prediction = _normalize_prediction(prediction, len(tasks))
-    if normalized_prediction is not None and not future_phase:
+    if normalized_prediction is not None:
         coverage = float(normalized_prediction["coverage"])
         phase_score *= (1.0 - PREDICTION_PENALTY_WEIGHT) + (PREDICTION_PENALTY_WEIGHT * coverage)
 
     phase_score = max(0.0, min(1.0, phase_score))
     return {
         "phase_id": phase.id,
-        "status": phase.status,
+        "terminal_status": phase.terminal_status or "unevaluated",
         "score": round(phase_score, 4),
         "task_score": round(task_score, 4),
         "task_count": len(tasks),
@@ -191,17 +172,12 @@ def _coverage_feasibility(
     applicable_phases = [
         phase
         for phase in sorted(plan.phases, key=lambda item: item.id)
-        if phase.status != "not_applicable"
+        if phase.terminal_status != "not_applicable"
     ]
-    current_index = next(
-        (index for index, phase in enumerate(applicable_phases) if int(phase.id) == int(plan.current_phase)),
-        None,
-    )
-    if current_index is None:
+    if not applicable_phases:
         return unavailable
-    phase_confidence = 0.0
-    if len(applicable_phases) > 1:
-        phase_confidence = current_index / (len(applicable_phases) - 1)
+    terminal_count = sum(1 for phase in applicable_phases if phase.terminal_status is not None)
+    phase_confidence = (terminal_count / len(applicable_phases)) if len(applicable_phases) > 1 else 0.0
 
     completed_work = 0
     remaining_work = 0
@@ -271,22 +247,19 @@ def compute_operation_health(
     total_weight = 0.0
     selected_prediction = None
     for phase in sorted(plan.phases, key=lambda item: item.id):
-        if phase.status == "not_applicable":
+        if phase.terminal_status == "not_applicable":
             continue
         phase_tasks = tasks_by_phase.get(phase.id, [])
         row = _phase_health(
             phase,
             phase_tasks,
-            current_phase=plan.current_phase,
             prediction=predictions.get(phase.id),
         )
         phase_rows.append(row)
-        weight = _phase_weight(phase, plan.current_phase)
-        weighted_score += float(row["score"]) * weight
-        total_weight += weight
-        if row["prediction"] is not None and (
-            selected_prediction is None or phase.id == plan.current_phase
-        ):
+        # All applicable phases weigh equally; no current/future weighting.
+        weighted_score += float(row["score"])
+        total_weight += 1.0
+        if selected_prediction is None and row["prediction"] is not None:
             selected_prediction = row["prediction"]
 
     if total_weight <= 0:
@@ -298,11 +271,10 @@ def compute_operation_health(
 
     score = max(0.0, min(1.0, weighted_score / total_weight))
     budget_data = budget or {}
-    current_row = next((row for row in phase_rows if row["phase_id"] == plan.current_phase), None)
     coverage_feasibility = _coverage_feasibility(
         plan,
         tasks,
-        prediction=current_row.get("prediction") if current_row else None,
+        prediction=selected_prediction,
         progress_percent=budget_data.get("progress_percent"),
         assessment_active=bool(budget_data.get("assessment_active", True)),
     )
@@ -317,22 +289,21 @@ def compute_operation_health(
     incomplete_phase_ids = sorted(
         {int(task.phase) for task in unresolved_tasks}
         | {int(task.phase) for task in tasks if str(task.status) in {"partial_failure", "blocked"}}
-        | {int(phase.id) for phase in plan.phases if phase.status in {"partial_failure", "blocked"}}
+        | {int(phase.id) for phase in plan.phases
+           if phase.terminal_status in {"partial_failure", "blocked"}}
     )
     phase_inconsistent = any(bool(row["phase_inconsistent"]) for row in phase_rows)
     completion_feasible = not incomplete_phase_ids and not phase_inconsistent
+    # Pending work in any phase is normal until the phase drains; the cap
+    # applies only to failed tasks/phases and phase inconsistency.
     cap_incomplete_phase_ids = {
-        int(task.phase)
-        for task in unresolved_tasks
-        if int(task.phase) != int(plan.current_phase)
-    } | {
         int(task.phase)
         for task in tasks
         if str(task.status) in {"partial_failure", "blocked"}
     } | {
         int(phase.id)
         for phase in plan.phases
-        if phase.status in {"partial_failure", "blocked"}
+        if phase.terminal_status in {"partial_failure", "blocked"}
     }
     health_cap_reason = None
     if cap_incomplete_phase_ids or phase_inconsistent:
@@ -347,7 +318,6 @@ def compute_operation_health(
         "band": health_band(score),
         "optimal_score": 1.0,
         "delta_from_optimal": round(score - 1.0, 4),
-        "current_phase": current_row,
         "phase_count": len(plan.phases),
         "applicable_phase_count": len(phase_rows),
         "task_status_counts": dict(sorted(task_counts.items())),

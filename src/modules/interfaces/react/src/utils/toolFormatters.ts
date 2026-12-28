@@ -144,9 +144,8 @@ export const formatGenericToolInput = (toolInput: any): string => {
 // Tool-specific formatters
 export interface ToonPlanPreview {
   objective: string;
-  currentPhase?: number;
   totalPhases?: number;
-  activePhaseTitle?: string;
+  unevaluatedPhaseTitles?: string[];
 }
 
 const parseToonPlanLines = (content: string): string[] => {
@@ -189,36 +188,29 @@ export function getToonPlanPreview(content: unknown): string | null {
 
   const lines = parseToonPlanLines(text);
   const overview = extractOverviewValues(lines, 'plan_overview');
-  if (!overview || overview.length < 3) return null;
-  const [objectiveRaw, currentPhaseRaw, totalPhasesRaw] = overview;
+  if (!overview || overview.length < 2) return null;
+  const [objectiveRaw, totalPhasesRaw] = overview;
 
   const preview: ToonPlanPreview = {
     objective: objectiveRaw || 'Operation plan'
   };
-  const currentPhase = parseInt(currentPhaseRaw, 10);
-  if (!Number.isNaN(currentPhase)) preview.currentPhase = currentPhase;
   const totalPhases = parseInt(totalPhasesRaw, 10);
   if (!Number.isNaN(totalPhases)) preview.totalPhases = totalPhases;
 
   const phases = extractPhaseRows(lines);
-  const activePhase = phases.find(parts => parts[2]?.toLowerCase() === 'active');
-  if (activePhase) {
-    preview.activePhaseTitle = activePhase[1] || undefined;
-    if (!preview.currentPhase) {
-      const inferredPhase = parseInt(activePhase[0], 10);
-      if (!Number.isNaN(inferredPhase)) preview.currentPhase = inferredPhase;
-    }
+  const unevaluated = phases.filter(parts => parts[2]?.toLowerCase() === 'unevaluated');
+  if (unevaluated.length > 0) {
+    preview.unevaluatedPhaseTitles = unevaluated.map(parts => parts[1]).filter(Boolean);
   }
 
   const descriptorParts: string[] = [];
-  if (preview.currentPhase && preview.totalPhases) {
-    descriptorParts.push(`Phase ${preview.currentPhase}/${preview.totalPhases}`);
+  if (preview.totalPhases) {
+    descriptorParts.push(`${preview.totalPhases} phase${preview.totalPhases === 1 ? '' : 's'}`);
   }
-  if (preview.activePhaseTitle) {
-    descriptorParts.push(preview.activePhaseTitle);
+  if (preview.unevaluatedPhaseTitles?.length) {
+    descriptorParts.push(preview.unevaluatedPhaseTitles[0]);
   }
-
-  const descriptor = descriptorParts.length > 0 ? ` (${descriptorParts.join(' – ')})` : '';
+  const descriptor = descriptorParts.length > 0 ? ` (${descriptorParts.join(' \u2013 ')})` : '';
   return `${preview.objective}${descriptor}`;
 }
 

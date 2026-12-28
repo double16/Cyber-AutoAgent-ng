@@ -19,9 +19,8 @@ def workflow(tmp_path):
     store = SQLiteApplicationStore(str(database), "target")
     plan = OperationPlan(
         objective="Check scope",
-        current_phase=1,
         total_phases=1,
-        phases=[PlanPhase(id=1, title="Inspect", status="active")],
+        phases=[PlanPhase(id=1, title="Inspect",)],
     )
     task = Task(
         task_uid="task", title="Task", objective="Check scope", phase=1, status="pending", acceptance=make_acceptance()

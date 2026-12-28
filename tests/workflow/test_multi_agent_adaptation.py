@@ -48,8 +48,8 @@ def test_multi_agent_adaptation_e2e_scenario():
         if role == "task_evaluator":
             return '{"evaluation": "pass", "reasoning": "done"}'
         return (
-            '{"objective":"Assess target","constraints":[],"current_phase":1,'
-            '"phases":[{"id":1,"title":"Recon","status":"pending","criteria":"Map target","produces_hypotheses":false}]}'
+            '{"objective":"Assess target","constraints":[],'
+            '"phases":[{"id":1,"title":"Recon","criteria":"Map target","produces_hypotheses":false}]}'
         )
 
     workflow.text_runner = text_runner

@@ -19,6 +19,27 @@ from modules.tools.memory import (
 )
 
 
+def _flag_path_contract():
+    """Fixture mirroring the former ctf phase-1 fan-out contract."""
+
+    return contracts._parse_contract(
+        "fixture",
+        {
+            "phase_id": 1,
+            "mode": "fanout_with_synthesis",
+            "min_mapping_tasks": 3,
+            "mapping_workstreams": [
+                "challenge_hints", "endpoint_capabilities", "access_context", "flag_path",
+            ],
+            "synthesis_workstream": "challenge_surface_synthesis",
+            "synthesis_output_kind": "artifact",
+            "synthesis_execution": "executor",
+            "allow_direct_single_step": True,
+            "direct_single_step_workstreams": ["flag_path"],
+        },
+    )
+
+
 def _proposal(workstream, role="mapping", depends=(), reason=None, output_kind="artifact"):
     return SimpleNamespace(
         workstream=workstream,
@@ -46,10 +67,9 @@ def test_partial_synthesis_is_module_local_and_strictly_validated():
 def test_enabled_web_modules_declare_credential_coverage_phase_contracts():
     assert load_phase_task_contract("web", 1) is not None
     assert load_phase_task_contract("web_recon", 1) is not None
-    assert load_phase_task_contract("ctf", 1) is not None
     assert load_phase_task_contract("web", 3) is not None
     assert load_phase_task_contract("web_recon", 2) is not None
-    assert load_phase_task_contract("ctf", 2) is None
+    assert load_phase_task_contract("ctf", 1) is None  # CTF is a mode, not a module
     assert load_phase_task_contract("code_security", 1) is None
     assert load_phase_task_contract("context_navigator", 1) is None
     assert load_phase_task_contract("threat_emulation", 1) is None
@@ -83,7 +103,6 @@ def test_web_workstreams_declare_source_acquisition(module, phase_id, workstream
     contract = load_phase_task_contract(module, phase_id)
     for workstream in workstreams:
         assert contract.required_methods_by_workstream[workstream] == ("request", "analyze")
-    assert "request" not in load_phase_task_contract("ctf", 1).required_methods_by_workstream
 
 
 def test_planning_contract_loaders_ignore_empty_and_unknown_modules():
@@ -237,9 +256,8 @@ def test_controller_owned_synthesis_proposal_requires_no_runtime_method():
         proposal,
         OperationPlan(
             objective="Assess",
-            current_phase=1,
             total_phases=1,
-            phases=[PlanPhase(id=1, title="Mapping", status="active")],
+            phases=[PlanPhase(id=1, title="Mapping",)],
         ),
         phase_task_contract=load_phase_task_contract("web", 1),
     )
@@ -268,9 +286,8 @@ def test_controller_owned_synthesis_rejects_invented_runtime_method():
             proposal,
             OperationPlan(
                 objective="Assess",
-                current_phase=1,
                 total_phases=1,
-                phases=[PlanPhase(id=1, title="Mapping", status="active")],
+                phases=[PlanPhase(id=1, title="Mapping",)],
             ),
             phase_task_contract=load_phase_task_contract("web", 1),
         )
@@ -293,9 +310,8 @@ def test_non_inventory_synthesis_requires_an_explicit_executor_model():
             proposal,
             OperationPlan(
                 objective="Assess",
-                current_phase=1,
                 total_phases=1,
-                phases=[PlanPhase(id=1, title="Exploit chain analysis", status="active")],
+                phases=[PlanPhase(id=1, title="Exploit chain analysis",)],
             ),
         )
 
@@ -318,12 +334,11 @@ def test_executor_owned_synthesis_retains_its_declared_execution_method():
         proposal,
         OperationPlan(
             objective="Assess",
-            current_phase=1,
             total_phases=1,
-            phases=[PlanPhase(id=1, title="Challenge surface", status="active")],
+            phases=[PlanPhase(id=1, title="Challenge surface",)],
             targets=[OperationTarget(target_id="target-1", type="network", value="ctf.test")],
         ),
-        phase_task_contract=load_phase_task_contract("ctf", 1),
+        phase_task_contract=_flag_path_contract(),
     )
 
     assert acceptance.basis.procedure.methods == ("analyze",)
@@ -349,11 +364,10 @@ def test_executor_owned_synthesis_requires_a_runtime_method():
             proposal,
             OperationPlan(
                 objective="Assess",
-                current_phase=1,
                 total_phases=1,
-                phases=[PlanPhase(id=1, title="Challenge surface", status="active")],
+                phases=[PlanPhase(id=1, title="Challenge surface",)],
             ),
-            phase_task_contract=load_phase_task_contract("ctf", 1),
+            phase_task_contract=_flag_path_contract(),
         )
 
 
@@ -511,32 +525,32 @@ def test_contract_loader_rejects_normalization_collisions():
         )
 
 
-def test_ctf_contract_accepts_documented_direct_single_step_exception():
+def test_flag_path_contract_accepts_documented_direct_single_step_exception():
     validate_phase_task_proposals(
-        load_phase_task_contract("ctf", 1),
+        _flag_path_contract(),
         [_proposal("flag_path", role="direct_single_step", reason="The root response contains the required flag.")],
     )
 
 
-def test_ctf_contract_rejects_undocumented_direct_single_step_exception():
+def test_flag_path_contract_rejects_undocumented_direct_single_step_exception():
     with pytest.raises(ValueError, match="requires inapplicability_reason"):
         validate_phase_task_proposals(
-            load_phase_task_contract("ctf", 1),
+            _flag_path_contract(),
             [_proposal("flag_path", role="direct_single_step")],
         )
 
 
-def test_ctf_contract_rejects_direct_single_step_for_unsupported_workstream():
+def test_flag_path_contract_rejects_direct_single_step_for_unsupported_workstream():
     with pytest.raises(ValueError, match="unsupported workstream"):
         validate_phase_task_proposals(
-            load_phase_task_contract("ctf", 1),
+            _flag_path_contract(),
             [_proposal("challenge_hints", role="direct_single_step", reason="Direct flag")],
         )
 
 
-def test_ctf_contract_accepts_mapping_and_artifact_synthesis():
+def test_flag_path_contract_accepts_mapping_and_artifact_synthesis():
     validate_phase_task_proposals(
-        load_phase_task_contract("ctf", 1),
+        _flag_path_contract(),
         [
             _proposal("challenge_hints"),
             _proposal("endpoint_capabilities"),
@@ -669,7 +683,7 @@ def test_required_methods_are_module_local_and_deduplicated():
     }
     recon = load_phase_task_contract("web_recon", 1)
     assert set(recon.required_methods_by_workstream) == set(recon.mapping_workstreams)
-    assert load_phase_task_contract("ctf", 1).required_methods_by_workstream == {}
+    assert _flag_path_contract().required_methods_by_workstream == {}
 
 
 @pytest.mark.parametrize("target,method", [
@@ -687,8 +701,8 @@ def test_source_acquisition_methods_freeze_with_execution_requirements(target, m
         title="Analyze source", objective="Extract source metadata", methods=["analyze"],
         criteria=[{"description": "Extract metadata"}], workstream="source_analysis", target_ids=["target-1"],
     )
-    plan = OperationPlan(objective="Assess", current_phase=1, total_phases=1,
-                         phases=[PlanPhase(id=1, title="Mapping", status="active")],
+    plan = OperationPlan(objective="Assess", total_phases=1,
+                         phases=[PlanPhase(id=1, title="Mapping",)],
                          targets=[OperationTarget("target-1", target, "filesystem" if target.startswith("/") else "network")])
     acceptance = _proposal_acceptance_contract(proposal, plan, phase_task_contract=contract)
     assert set(acceptance.basis.procedure.methods) == {method, "analyze"}

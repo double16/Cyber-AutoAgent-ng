@@ -5,6 +5,8 @@ from contextlib import closing
 import pytest
 
 from modules.tools.memory import (
+    EVALUATOR_PRIORITY,
+    EVALUATOR_TASK_KIND,
     AcceptanceResult,
     CoverageResult,
     OperationPlan,
@@ -39,7 +41,6 @@ def test_plan_phase_finding_candidate_dependency_round_trips():
         {
             "id": 2,
             "title": "Candidate correlation",
-            "status": "pending",
             "criteria": "Analyze persisted candidates",
             "produces_hypotheses": False,
             "requires_finding_candidates": True,
@@ -49,11 +50,11 @@ def test_plan_phase_finding_candidate_dependency_round_trips():
     assert phase.requires_finding_candidates is True
     assert PlanPhase.from_obj(phase.to_dict()).requires_finding_candidates is True
     assert PlanPhase.from_obj({
-        "id": 1, "title": "Recon", "status": "pending", "produces_hypotheses": False
+        "id": 1, "title": "Recon", "produces_hypotheses": False
     }).requires_finding_candidates is False
     with pytest.raises(ValueError, match="requires_finding_candidates"):
         PlanPhase.from_obj({
-            "id": 1, "title": "Recon", "status": "pending", "produces_hypotheses": False,
+            "id": 1, "title": "Recon", "produces_hypotheses": False,
             "requires_finding_candidates": "yes",
         })
 
@@ -141,6 +142,45 @@ def test_sqlite_task_patch_preserves_execution_receipts_while_adding_artifacts(t
     assert reloaded.recovery_context == patched.recovery_context
 
 
+def test_sqlite_task_priority_round_trips_for_evaluator_and_non_default_tasks(tmp_path):
+    store = SQLiteApplicationStore(str(tmp_path / "test.db"), "target")
+    evaluator = Task(
+        task_uid="evaluator-1",
+        title="Evaluate phase",
+        objective="Controller phase evaluation",
+        acceptance=make_acceptance("phase-evaluation"),
+        phase=1,
+        status="pending",
+        kind=EVALUATOR_TASK_KIND,
+        priority=EVALUATOR_PRIORITY,
+    )
+    urgent = Task(
+        task_uid="urgent-1",
+        title="Urgent",
+        objective="Run urgent work",
+        acceptance=make_acceptance("urgent-1"),
+        phase=1,
+        status="pending",
+        priority=42,
+    )
+    store.store_task("op-1", evaluator)
+    store.store_task("op-1", urgent)
+
+    reloaded = {task.task_uid: task for task in store.get_tasks("op-1")}
+    assert reloaded["evaluator-1"].kind == EVALUATOR_TASK_KIND
+    assert reloaded["evaluator-1"].priority == EVALUATOR_PRIORITY
+    assert reloaded["urgent-1"].priority == 42
+
+    # Re-storing a reloaded task must not reset its priority, and patching
+    # must return (and retain) the persisted priority.
+    store.store_task("op-1", reloaded["evaluator-1"])
+    patched = store.patch_task("op-1", "evaluator-1", status="done", status_reason="evaluated")
+    assert patched.priority == EVALUATOR_PRIORITY
+    assert patched.kind == EVALUATOR_TASK_KIND
+    assert {task.task_uid: task for task in store.get_tasks("op-1")}["evaluator-1"].priority == EVALUATOR_PRIORITY
+    assert {task.task_uid: task for task in store.get_tasks("op-1")}["urgent-1"].priority == 42
+
+
 def test_sqlite_task_patch_rejects_unknown_task(tmp_path):
     store = SQLiteApplicationStore(str(tmp_path / "test.db"), "target")
 
@@ -176,11 +216,10 @@ def test_sqlite_plan_patch_changes_only_requested_phase_progress(tmp_path):
     store = SQLiteApplicationStore(str(tmp_path / "test.db"), "target")
     plan = OperationPlan(
         objective="Assess target",
-        current_phase=1,
         total_phases=2,
         phases=[
-            PlanPhase(id=1, title="Recon", status="active"),
-            PlanPhase(id=2, title="Validate", status="pending"),
+            PlanPhase(id=1, title="Recon",),
+            PlanPhase(id=2, title="Validate",),
         ],
         constraints=["No destructive actions"],
     )
@@ -188,14 +227,12 @@ def test_sqlite_plan_patch_changes_only_requested_phase_progress(tmp_path):
 
     patched = store.patch_plan(
         "op-1",
-        phase_status_updates={1: "done", 2: "active"},
-        current_phase=2,
+        terminal_status_updates={1: "done", 2: None},
         assessment_complete=False,
     )
 
     assert patched.constraints == ["No destructive actions"]
-    assert patched.current_phase == 2
-    assert [phase.status for phase in patched.phases] == ["done", "active"]
+    assert [phase.terminal_status for phase in patched.phases] == ["done", None]
 
 
 def test_sqlite_plan_store_plan_operations(tmp_path):
@@ -204,12 +241,11 @@ def test_sqlite_plan_store_plan_operations(tmp_path):
     operation_id = "test-op"
 
     phases = [
-        PlanPhase(id=1, title="Phase 1", status="active", criteria="Criteria 1"),
-        PlanPhase(id=2, title="Phase 2", status="pending", criteria="Criteria 2")
+        PlanPhase(id=1, title="Phase 1", criteria="Criteria 1"),
+        PlanPhase(id=2, title="Phase 2", criteria="Criteria 2")
     ]
     plan = OperationPlan(
         objective="Test Objective",
-        current_phase=1,
         total_phases=2,
         phases=phases,
         constraints=["Use non-destructive checks", "Store artifact evidence"],
@@ -223,7 +259,7 @@ def test_sqlite_plan_store_plan_operations(tmp_path):
     retrieved_plan = store.get_plan(operation_id)
     assert retrieved_plan is not None
     assert retrieved_plan.objective == plan.objective
-    assert retrieved_plan.current_phase == plan.current_phase
+    assert retrieved_plan.total_phases == plan.total_phases
     assert retrieved_plan.constraints == plan.constraints
     assert len(retrieved_plan.phases) == 2
     assert retrieved_plan.phases[0].title == "Phase 1"
@@ -232,12 +268,11 @@ def test_sqlite_plan_store_plan_operations(tmp_path):
 
     # Update plan
     updated_phases = [
-        PlanPhase(id=1, title="Phase 1", status="done", criteria="Criteria 1"),
-        PlanPhase(id=2, title="Phase 2", status="active", criteria="Criteria 2")
+        PlanPhase(id=1, title="Phase 1", terminal_status="done", criteria="Criteria 1"),
+        PlanPhase(id=2, title="Phase 2", criteria="Criteria 2")
     ]
     updated_plan = OperationPlan(
         objective="Updated Objective",
-        current_phase=2,
         total_phases=2,
         phases=updated_phases,
         assessment_complete=True,
@@ -247,7 +282,7 @@ def test_sqlite_plan_store_plan_operations(tmp_path):
 
     retrieved_updated = store.get_plan(operation_id)
     assert retrieved_updated.objective == "Updated Objective"
-    assert retrieved_updated.current_phase == 2
+    assert [phase.terminal_status for phase in retrieved_updated.phases] == ["done", None]
     assert retrieved_updated.assessment_complete is True
     assert retrieved_updated.created_at == retrieved_plan.created_at
     assert retrieved_updated.updated_at > retrieved_plan.updated_at
@@ -257,9 +292,8 @@ def test_sqlite_plan_store_round_trips_operation_targets(tmp_path):
     store = SQLiteApplicationStore(str(tmp_path / "targets.db"), "target")
     plan = OperationPlan(
         objective="Assess the service",
-        current_phase=1,
         total_phases=1,
-        phases=[PlanPhase(id=1, title="Recon", status="active", criteria="Map the service")],
+        phases=[PlanPhase(id=1, title="Recon", criteria="Map the service")],
         targets=[OperationTarget("target-1", "https://service.example:8443", "network")],
     )
 
@@ -608,18 +642,16 @@ def test_sqlite_application_store_scopes_same_operation_to_exact_logical_target(
         operation_id,
         OperationPlan(
             objective="First target",
-            current_phase=1,
             total_phases=1,
-            phases=[PlanPhase(id=1, title="First", status="pending")],
+            phases=[PlanPhase(id=1, title="First",)],
         ),
     )
     second.store_plan(
         operation_id,
         OperationPlan(
             objective="Second target",
-            current_phase=1,
             total_phases=1,
-            phases=[PlanPhase(id=1, title="Second", status="pending")],
+            phases=[PlanPhase(id=1, title="Second",)],
         ),
     )
 
@@ -747,7 +779,9 @@ def test_invalid_plan_is_present_and_damaged(tmp_path, raw):
 
     store = SQLiteApplicationStore(str(tmp_path / "bad-plan.db"), "target")
     with closing(store._connect()) as connection, connection:
-        connection.execute("INSERT INTO operations VALUES ('target', 'operation', 'now')")
+        connection.execute(
+            "INSERT INTO operations (logical_target, operation_id, created_at) VALUES ('target', 'operation', 'now')"
+        )
         connection.execute("INSERT INTO plans (logical_target, operation_id, plan_data) VALUES (?, ?, ?)",
                            ("target", "operation", raw))
     with pytest.raises(StoredWorkflowDataError, match="field=plan_data"):
@@ -758,7 +792,7 @@ def test_invalid_plan_is_present_and_damaged(tmp_path, raw):
 
 
 @pytest.mark.parametrize("field,value", [
-    ("objective", 123), ("current_phase", "1"), ("current_phase", True),
+    ("objective", 123),
     ("assessment_complete", "false"), ("total_phases", 2), ("total_phases", True), ("phases", {}),
 ])
 def test_stored_plan_rejects_coercions_that_can_change_workflow_control(field, value):
@@ -766,8 +800,8 @@ def test_stored_plan_rejects_coercions_that_can_change_workflow_control(field, v
 
     from modules.storage.workflow_json import StoredWorkflowDataError
 
-    plan = OperationPlan(objective="Check scope", current_phase=1, total_phases=1,
-                         phases=[PlanPhase(id=1, title="Inspect", status="active")]).to_dict()
+    plan = OperationPlan(objective="Check scope", total_phases=1,
+                         phases=[PlanPhase(id=1, title="Inspect",)]).to_dict()
     plan[field] = value
     with pytest.raises(StoredWorkflowDataError, match="field=plan_data"):
         SQLiteApplicationStore._decode_plan(json.dumps(plan), "operation")

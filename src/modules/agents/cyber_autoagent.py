@@ -317,6 +317,22 @@ def create_agent_runtime_resources(
     if config.model_id is None:
         config.model_id = server_config.llm.model_id
 
+    # Resolve CTF mode once: explicit config wins, then CYBER_CTF (the CLI
+    # uses a store_true flag, so there is no explicit-false override).
+    from modules.modes.ctf.config import FlagConfig, resolve_ctf_mode
+
+    _getenv = getattr(config_manager, "getenv", None)
+    config.ctf_mode = bool(getattr(config, "ctf_mode", False)) or resolve_ctf_mode(
+        None, getenv=_getenv if callable(_getenv) else None,
+    )
+    validated_flag = FlagConfig(
+        ctf_mode=config.ctf_mode,
+        flag_format=config.flag_format,
+        flag_length=config.flag_length,
+    )
+    config.flag_format = validated_flag.flag_format
+    config.flag_length = validated_flag.flag_length
+
     # Use provided operation_id or generate new one
     operation_id = f"OP_{datetime.now().strftime('%Y%m%d_%H%M%S')}" if not config.op_id else config.op_id
 
@@ -608,6 +624,12 @@ For all tools that make HTTP requests, include these bug bounty traffic HTTP hea
 
     logger.info(f"Built-in tools available for allow listing by module: {[get_tool_name(tool) for tool in builtin_tools_list]}")
 
+    ctf_tools: list[Any] = []
+    if config.ctf_mode:
+        from modules.modes.ctf.tools.flag_candidates import discover_flag_candidates
+
+        ctf_tools = [discover_flag_candidates]
+
     # Core tools are available to workflow workers unless a role narrows them further.
     # Plan/task mutation remains owned by Python workflow code; create_tasks is included only for roles that need it.
     editor = create_absolute_path_editor(strands_editor)
@@ -622,6 +644,7 @@ For all tools that make HTTP requests, include these bug bounty traffic HTTP hea
         record_finding_validation,
         store_objective_candidate,
         record_objective_validation,
+        *(ctf_tools if config.ctf_mode else []),
         memory_retrieve,
         memory_list,
         create_artifact_reader(prompt_token_limit, max_output_chars=max_result_chars),
@@ -698,6 +721,24 @@ For all tools that make HTTP requests, include these bug bounty traffic HTTP hea
         module_termination_policy = module_loader.load_module_termination_policy(
             config.module
         )
+        if config.ctf_mode:
+            from modules.modes.ctf.config import FlagConfig
+
+            ctf_flag_config = FlagConfig(
+                ctf_mode=True, flag_format=config.flag_format, flag_length=config.flag_length,
+            )
+            overlay_execution = module_loader.load_ctf_execution_prompt(ctf_flag_config)
+            if overlay_execution:
+                module_execution_prompt = (
+                    f"{module_execution_prompt.strip()}\n\n{overlay_execution}" if module_execution_prompt
+                    else overlay_execution
+                )
+            overlay_policy = module_loader.load_ctf_overlay_prompt("termination_policy")
+            if overlay_policy:
+                module_termination_policy = (
+                    f"{module_termination_policy.strip()}\n\n{overlay_policy}" if module_termination_policy
+                    else overlay_policy
+                )
         if module_execution_prompt:
             print_status(
                 f"Loaded module-specific execution prompt for '{config.module}'",
@@ -729,10 +770,8 @@ For all tools that make HTTP requests, include these bug bounty traffic HTTP hea
         )
 
     plan_snapshot = None
-    plan_current_phase = None
     try:
         plan_snapshot = memory_client.get_active_plan(operation_id=operation_id)
-        plan_current_phase = plan_snapshot.current_phase if plan_snapshot else None
     except Exception as e:
         logger.debug("Plan snapshot not available: %s", e)
 
@@ -755,7 +794,6 @@ For all tools that make HTTP requests, include these bug bounty traffic HTTP hea
             "tools_path": paths.get("tools"),
         },
         plan_snapshot=plan_snapshot,
-        plan_current_phase=plan_current_phase,
     )
 
     # If a module-specific execution prompt exists, append it to the system prompt
@@ -849,6 +887,8 @@ For all tools that make HTTP requests, include these bug bounty traffic HTTP hea
     technique_service.events.private_values = technique_service.private_values
     with technique_service.events.scope(operation_id=operation_id):
         technique_service.synchronize_module(prompts.get_module_loader(), config.module)
+        if config.ctf_mode:
+            technique_service.synchronize_ctf_overlay()
 
     sdk_context_manager = (config_manager.getenv("CYBER_SDK_CONTEXT_MANAGER", "false") or "false").strip().lower()
     if sdk_context_manager in {"", "0", "false", "none", "off", "disabled"}:
