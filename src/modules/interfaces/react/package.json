@@ -49,7 +49,7 @@
   },
   "devDependencies": {
     "@babel/core": "^7.29.7",
-    "@babel/preset-env": "^7.29.7",
+    "@babel/preset-env": "^8.1.5",
     "@jest/globals": "^30.5.2",
     "@types/dockerode": "^4.0.2",
     "@types/jest": "^30.0.0",
