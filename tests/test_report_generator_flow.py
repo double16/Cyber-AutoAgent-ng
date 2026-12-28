@@ -3275,6 +3275,68 @@ def test_generate_security_report_success(mock_get_config, mock_build_sections, 
     assert "| Duration (minutes) | 60 | 60 |" in content
     assert "AI-Generated Content Disclaimer" not in (output_dir / "report_methodology.md").read_text()
 
+@patch("modules.handlers.report_generator.ReportGenerator")
+@patch("modules.handlers.report_generator.get_output_path")
+@patch("modules.handlers.report_generator.build_report_sections")
+@patch("modules.handlers.report_generator.get_config_manager")
+def test_generate_security_report_proceeds_when_evidence_unavailable(mock_get_config, mock_build_sections, mock_get_output_path, mock_report_gen, tmp_path):
+    output_dir = tmp_path / "output"
+    output_dir.mkdir()
+    mock_get_output_path.return_value = str(output_dir)
+    mock_config = MagicMock()
+    mock_config.get_provider.return_value = "test_provider"
+    mock_config.get_llm_config.return_value.model_id = "test_model"
+    mock_config.get_swarm_config.return_value.llm.model_id = "test_swarm_model"
+    mock_get_config.return_value = mock_config
+    mock_build_sections.return_value = {
+        "evidence_count": 0,
+        "evidence_unavailable": True,
+        "storage_errors": ["OperationalError: unable to open database file"],
+        "acceptance_unavailable": True,
+        "acceptance_enrichment": {
+            "available": False, "source": "unavailable",
+            "error": "OperationalError: unable to open database file", "checkpointed_only": False,
+        },
+        "raw_evidence": [],
+        "severity_counts": {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0},
+        "verified_findings_total": 0,
+        "task_status_counts": {},
+        "total_task_count": 0,
+        "completed_task_count": 0,
+        "execution_history": "## EXECUTION HISTORY\n\nEvidence unavailable: semantic memory could not be read.",
+    }
+    mock_agent = MagicMock()
+    mock_report_gen.create_report_agent.return_value = mock_agent
+    mock_result = MagicMock()
+    mock_result.message = {"content": [{"text": "## Section Content\n"}]}
+    mock_agent.return_value = mock_result
+
+    def invoke_report_fixture(_prompt, **kwargs):
+        schema = kwargs.get("structured_output_model")
+        if schema is report_generator_module.ReportCritiqueOutput:
+            return SimpleNamespace(structured_output=schema(approved=False, feedback=["Clarify the claim"]))
+        return mock_result
+
+    mock_agent.side_effect = invoke_report_fixture
+    report_file = tmp_path / "degraded_report.md"
+
+    generate_security_report(
+        target="example.com",
+        objective="Test Objective",
+        operation_id="OP123",
+        config_params={"tools_used": ["nmap"], "completion_status": {"assessment_complete": False}},
+        filename=str(report_file),
+    )
+
+    assert report_file.exists()
+    assert (output_dir / "security_assessment_report.json").exists()
+    report_json = json.loads((output_dir / "security_assessment_report.json").read_text())
+    assert report_json["canonical"]["evidence_unavailable"] is True
+    assert report_json["canonical"]["acceptance_unavailable"] is True
+    assert report_json["canonical"]["acceptance_enrichment"]["source"] == "unavailable"
+    assert report_json["canonical"]["storage_errors"] == ["OperationalError: unable to open database file"]
+
+
 @patch("modules.handlers.report_generator.build_report_sections")
 def test_generate_security_report_no_evidence(mock_build_sections, tmp_path):
     mock_build_sections.return_value = {"evidence_count": 0}
@@ -3293,6 +3355,91 @@ def test_generate_security_report_no_evidence(mock_build_sections, tmp_path):
     
     assert not report_file.exists()
     callback_handler.emit_ui_event.assert_not_called()
+
+
+@patch("modules.handlers.report_generator.build_report_sections")
+def test_generate_security_report_error_envelope_is_not_reported_as_no_evidence(mock_build_sections, tmp_path):
+    mock_build_sections.return_value = {
+        "error": "unable to open database file",
+        "operation_id": "OP123",
+        "target": "example.com",
+        "objective": "Test",
+    }
+    report_file = tmp_path / "no_report.md"
+
+    with patch.object(report_generator_module.logger, "warning") as logger_warning, patch.object(
+        report_generator_module.logger, "info"
+    ) as logger_info:
+        generate_security_report(
+            target="example.com",
+            objective="Test",
+            operation_id="OP123",
+            config_params={},
+            callback_handler=MagicMock(),
+            filename=str(report_file),
+        )
+
+    assert not report_file.exists()
+    assert any("Report sections unavailable" in str(call) for call in logger_warning.call_args_list)
+    assert not any("No evidence/memories collected" in str(call) for call in logger_info.call_args_list)
+
+
+def test_deterministic_fallback_marks_acceptance_unavailable(tmp_path, monkeypatch):
+    mock_config = MagicMock()
+    mock_config.get_provider.return_value = "ollama"
+    mock_config.get_llm_config.return_value.model_id = "test-model"
+    monkeypatch.setattr(report_generator_module, "get_config_manager", lambda: mock_config)
+    monkeypatch.setattr(report_generator_module, "get_output_path", lambda **_kwargs: str(tmp_path))
+    monkeypatch.setattr(report_generator_module, "list_persisted_operation_model_metrics", lambda _operation_id: [])
+    monkeypatch.setattr(
+        report_generator_module,
+        "build_report_sections",
+        lambda **_kwargs: {
+            "operation_id": "OP_DEGRADED",
+            "target": "https://example.test",
+            "objective": "Assess the target",
+            "module": "web",
+            "raw_evidence": [],
+            "severity_counts": {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0},
+            "verified_findings_total": 0,
+            "task_status_counts": {"done": 1},
+            "total_task_count": 1,
+            "completed_task_count": 1,
+            "phase_coverage": [],
+            "target_coverage": "No target coverage data was recorded.",
+            "execution_history": (
+                "## EXECUTION HISTORY\n\n"
+                "Acceptance enrichment unavailable: task acceptance results could not be loaded "
+                "from the SQLite store, so acceptance outcomes above are marked unavailable."
+            ),
+            "summary_table": "",
+            "latest_run": {"configured_budget": {"duration": 60}},
+            "reportable_tools_used": [],
+            "acceptance_unavailable": True,
+            "acceptance_enrichment": {
+                "available": False,
+                "source": "unavailable",
+                "error": "OperationalError: unable to open database file",
+            },
+            "acceptance_storage_errors": ["OperationalError: unable to open database file"],
+        },
+    )
+
+    result = generate_deterministic_fallback_report(
+        target="https://example.test",
+        objective="Assess the target",
+        operation_id="OP_DEGRADED",
+        config_params={"completion_status": {"assessment_complete": True, "workflow_complete": True}},
+        error=RuntimeError("store unavailable"),
+    )
+
+    markdown = (tmp_path / "security_assessment_report.md").read_text()
+    payload = json.loads((tmp_path / "security_assessment_report.json").read_text())
+    assert result["status"] == "fallback"
+    assert "Acceptance enrichment unavailable" in markdown
+    assert payload["canonical"]["acceptance_unavailable"] is True
+    assert payload["canonical"]["acceptance_enrichment"]["source"] == "unavailable"
+    assert payload["canonical"]["acceptance_storage_errors"] == ["OperationalError: unable to open database file"]
 
 
 def test_deterministic_fallback_report_renders_canonical_sections_without_narrative(tmp_path, monkeypatch):
@@ -3433,6 +3580,147 @@ def test_fallback_report_uses_controller_snapshot_when_store_sections_fail(tmp_p
 
     assert result["status"] == "fallback"
     assert "| 1 | Recon | done |" in result["content"]
+
+
+def test_fallback_report_uses_snapshot_for_error_envelope_return(tmp_path, monkeypatch):
+    # The real build_report_sections returns an {"error": ...} envelope on
+    # failure instead of raising; the fallback must treat it identically.
+    mock_config = MagicMock()
+    mock_config.get_provider.return_value = "ollama"
+    mock_config.get_llm_config.return_value.model_id = "test-model"
+    monkeypatch.setattr(report_generator_module, "get_config_manager", lambda: mock_config)
+    monkeypatch.setattr(report_generator_module, "get_output_path", lambda **_kwargs: str(tmp_path))
+    monkeypatch.setattr(report_generator_module, "list_persisted_operation_model_metrics", lambda _operation_id: [])
+    monkeypatch.setattr(
+        report_generator_module,
+        "build_report_sections",
+        lambda **_kwargs: {
+            "error": "unable to open database file",
+            "operation_id": "OP_ENVELOPE",
+            "target": "https://example.test",
+            "objective": "Assess the target",
+        },
+    )
+
+    result = generate_deterministic_fallback_report(
+        target="https://example.test",
+        objective="Assess the target",
+        operation_id="OP_ENVELOPE",
+        config_params={
+            "operation_state_snapshot": {
+                "plan": {"phases": [{"id": 1, "title": "Recon", "status": "done"}]},
+                "tasks": [{"phase": 1, "title": "Recon", "status": "done", "target_ids": ["target-1"]}],
+                "findings": [],
+            },
+            "completion_status": {"assessment_complete": False, "termination_reason": "error"},
+        },
+        error=RuntimeError("report agent unavailable"),
+    )
+
+    markdown = (tmp_path / "security_assessment_report.md").read_text()
+    payload = json.loads((tmp_path / "security_assessment_report.json").read_text())
+    assert result["status"] == "fallback"
+    assert "| 1 | Recon | done |" in result["content"]
+    assert "Acceptance enrichment unavailable" in markdown
+    assert "Evidence unavailable" in markdown
+    assert "No verified findings were recorded" not in markdown
+    assert payload["canonical"]["acceptance_unavailable"] is True
+    assert payload["canonical"]["acceptance_enrichment"] == {
+        "available": False,
+        "source": "unavailable",
+        "error": "unable to open database file",
+        "checkpointed_only": False,
+    }
+    assert payload["canonical"]["evidence_unavailable"] is True
+    assert payload["canonical"]["storage_errors"] == ["unable to open database file"]
+
+
+def test_fallback_report_raises_for_error_envelope_without_snapshot(tmp_path, monkeypatch):
+    monkeypatch.setattr(report_generator_module, "get_output_path", lambda **_kwargs: str(tmp_path))
+    monkeypatch.setattr(
+        report_generator_module,
+        "build_report_sections",
+        lambda **_kwargs: {"error": "unable to open database file", "operation_id": "OP_ENVELOPE"},
+    )
+
+    with pytest.raises(RuntimeError, match="unable to open database file"):
+        generate_deterministic_fallback_report(
+            target="https://example.test",
+            objective="Assess the target",
+            operation_id="OP_ENVELOPE",
+            config_params={},
+            error=RuntimeError("report agent unavailable"),
+        )
+
+
+def test_canonical_report_data_does_not_default_missing_enrichment_to_primary():
+    canonical = _canonical_report_data({"raw_evidence": []})
+    assert canonical["acceptance_unavailable"] is True
+    assert canonical["acceptance_enrichment"]["available"] is False
+    assert canonical["acceptance_enrichment"]["source"] == "unavailable"
+
+    explicit_primary = _canonical_report_data(
+        {"raw_evidence": [], "acceptance_unavailable": False}
+    )
+    assert explicit_primary["acceptance_unavailable"] is False
+    assert explicit_primary["acceptance_enrichment"]["source"] == "primary"
+
+
+@patch("modules.tools.memory.QdrantMemoryClient")
+def test_fallback_report_writes_marked_report_when_store_reads_fail(mock_client_cls, tmp_path, monkeypatch):
+    import sqlite3
+
+    from modules.tools.memory import Task
+    from tests.helpers.acceptance import make_acceptance
+
+    mock_config = MagicMock()
+    mock_config.get_provider.return_value = "ollama"
+    mock_config.get_llm_config.return_value.model_id = "test-model"
+    monkeypatch.setattr(report_generator_module, "get_config_manager", lambda: mock_config)
+    monkeypatch.setattr(report_generator_module, "get_output_path", lambda **_kwargs: str(tmp_path))
+    monkeypatch.setattr(report_generator_module, "list_persisted_operation_model_metrics", lambda _operation_id: [])
+    client = mock_client_cls.return_value
+    client.list_memories.return_value = [{
+        "id": "observation", "memory": "[OBSERVATION] The service responds to HTTP",
+        "metadata": {"category": "observation", "operation_id": "OP_DEGRADED"},
+    }]
+    client.get_active_plan.return_value = None
+    client.list_tasks.return_value = [
+        Task(
+            task_uid="task-1", title="Recon", phase=1, objective="Map endpoints",
+            acceptance=make_acceptance("t1"), status="done",
+        )
+    ]
+    client.list_task_acceptance_results.side_effect = sqlite3.OperationalError("unable to open database file")
+    monkeypatch.setattr(
+        report_generator_module,
+        "list_task_acceptance_results_read_only",
+        lambda operation_id, task_uid: (_ for _ in ()).throw(sqlite3.OperationalError("read-only open failed")),
+    )
+    client.list_finding_records.side_effect = OSError("finding records unavailable")
+    client.list_credential_usage.side_effect = sqlite3.DatabaseError("credential store unavailable")
+
+    result = generate_deterministic_fallback_report(
+        target="https://example.test",
+        objective="Assess the target",
+        operation_id="OP_DEGRADED",
+        config_params={"completion_status": {"assessment_complete": False, "termination_reason": "error"}},
+        error=RuntimeError("report agent unavailable"),
+    )
+
+    markdown_path = tmp_path / "security_assessment_report.md"
+    json_path = tmp_path / "security_assessment_report.json"
+    assert result["report_path"] == str(markdown_path)
+    assert markdown_path.exists() and json_path.exists()
+    markdown = markdown_path.read_text()
+    payload = json.loads(json_path.read_text())
+    assert result["status"] == "fallback"
+    assert "Acceptance enrichment unavailable" in markdown
+    assert "Report storage degraded" in markdown
+    assert payload["canonical"]["acceptance_unavailable"] is True
+    assert payload["canonical"]["acceptance_enrichment"]["source"] == "unavailable"
+    assert payload["canonical"]["storage_errors"]
+    assert payload["canonical"]["evidence_unavailable"] is False
 
 
 def test_fallback_report_excludes_replanned_tasks_from_current_counts():

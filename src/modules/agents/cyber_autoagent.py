@@ -78,6 +78,7 @@ from modules.handlers.utils import (
     tool_append_description,
 )
 from modules.tools.advanced_payload_coordinator import advanced_payload_coordinator
+from modules.tools.api_manifest_discovery import api_manifest_inventory, mapping_fetch_artifact
 from modules.tools.artifact import create_artifact_reader, create_artifact_searcher, resolve_tool_result_max_chars
 from modules.tools.artifact_references import ArtifactReferenceInputNormalizationHook
 from modules.tools.auth_chain_analyzer import auth_chain_analyzer
@@ -98,6 +99,7 @@ from modules.tools.browser import (
     browser_take_screenshot,
     initialize_browser,
 )
+from modules.tools.browser_inventory import inventory_from_browser_observations
 from modules.tools.channels import (
     channel_close,
     channel_create_forward,
@@ -134,6 +136,8 @@ from modules.tools.editor import create_absolute_path_editor
 from modules.tools.http_request import http_request
 from modules.tools.idor_specialist import idor_specialist
 from modules.tools.inventory_item import create_inventory_item_reader
+from modules.tools.mapping_authentication import authenticated_mapping_tool
+from modules.tools.mapping_material import invoke_authenticated_tool, prepare_mapping_authentication
 from modules.tools.mcp import (
     discover_mcp_tools,
 )
@@ -561,6 +565,7 @@ For all tools that make HTTP requests, include these bug bounty traffic HTTP hea
         browser_take_screenshot,
         browser_perform_action,
         browser_observe_page,
+        inventory_from_browser_observations,
         browser_evaluate_js,
         browser_get_cookies,
         channel_create_forward,
@@ -579,6 +584,11 @@ For all tools that make HTTP requests, include these bug bounty traffic HTTP hea
         auth_chain_analyzer,
         idor_specialist,
         client_bundle_inventory,
+        api_manifest_inventory,
+        mapping_fetch_artifact,
+        authenticated_mapping_tool,
+        prepare_mapping_authentication,
+        invoke_authenticated_tool,
     ]
 
     web_search_instructions = """
@@ -1157,6 +1167,12 @@ def create_agent(
         trace_attributes["cyber.agent.run_id"] = str(callback_handler.agent_run_id)
 
     agent_hooks = list(runtime.hooks) if runtime.hooks else []
+    timing_budgets = set()
+    for candidate in tools or []:
+        timing_hook = getattr(candidate, "_interactive_timing_hook", None)
+        if timing_hook is not None and id(timing_hook.budget) not in timing_budgets:
+            agent_hooks.append(timing_hook)
+            timing_budgets.add(id(timing_hook.budget))
     failure_recovery_hook = None
     evaluator_artifact_read_limit_hook = None
     if agent_type in {

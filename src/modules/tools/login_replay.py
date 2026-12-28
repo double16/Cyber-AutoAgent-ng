@@ -15,6 +15,7 @@ from strands import tool
 from modules.tools.artifact_references import extract_artifact_references
 from modules.tools.authentication import _active_record, _safe_flow_descriptor_url
 from modules.tools.browser import (
+    _annotate_receipts_with_rendered_page,
     _interaction_response_receipts,
     _save_rendered_page,
     format_toon_table,
@@ -307,8 +308,20 @@ def build_login_action_tool(
     capture: Callable[[], Any],
     observations: BrowserFlowObservations | None = None,
     credential_resolver: Callable[[], tuple[Any, dict[str, Any], str]] | None = None,
+    attempt_classifier: Callable[[], dict[str, Any] | None] | None = None,
 ) -> Any:
-    """Bind direct browser operations to one selected credential and its mapped origins."""
+    """Bind direct browser operations to one selected credential and its mapped origins.
+
+    ``attempt_classifier`` is invoked with the just-published receipt batch,
+    before capture and before the next action can replace those receipts; it
+    stores the controller outcome in ``attempt["login_outcome"]``. A classifier
+    failure is never silent: the bounded error is recorded in
+    ``attempt["classification_error"]`` and included in the return JSON.
+    Classification is fail-closed for ``click`` (the only submission-shaped
+    login action: the action is not captured or reported performed and a
+    ``ValueError`` is raised) and fail-open for navigation/fill/select/check,
+    where a transient classifier error must not block ordinary progress.
+    """
 
     origins = {_origin(url) for url in allowed_origins}
 
@@ -337,6 +350,9 @@ def build_login_action_tool(
                 "checked": checked,
             }
         )
+        prior_outcome = attempt.get("login_outcome")
+        if isinstance(prior_outcome, dict) and prior_outcome.get("outcome") == "credential_rejected":
+            raise ValueError("Login credential was rejected; do not submit further login actions")
         _task, record, _identifier = (
             credential_resolver() if credential_resolver is not None else _active_record(credential_id)
         )
@@ -403,11 +419,25 @@ def build_login_action_tool(
                         summary = await interaction.summarize(captured_requests)
                         controls = await _login_controls(page, payload)
                         receipts = await _interaction_response_receipts(captured_requests)
+                        receipts = await _annotate_receipts_with_rendered_page(receipts, page)
                         har = re.search(r"\[Full HAR saved to ([^\]]+)\]", summary)
                         if har:
                             for receipt in receipts:
                                 receipt["evidence_ref"] = har.group(1)
                         set_browser_interaction_receipts(receipts)
+                        if attempt_classifier is not None:
+                            try:
+                                classified = attempt_classifier()
+                            except Exception as error:
+                                attempt["classification_error"] = str(error)[:300]
+                                if item.action == "click":
+                                    raise ValueError(
+                                        "Login action classification failed; do not submit further login actions"
+                                    ) from error
+                            else:
+                                if classified is not None:
+                                    attempt["login_outcome"] = dict(classified)
+                                    attempt.pop("classification_error", None)
                         if observations is not None:
                             requests = [
                                 {
@@ -455,6 +485,8 @@ def build_login_action_tool(
                 "completed_actions": len(attempt["replay_actions"]),
                 "page_artifact": dom,
                 "network_artifacts": references,
+                "login_outcome": attempt.get("login_outcome"),
+                "classification_error": attempt.get("classification_error"),
                 "controls": _control_tables(controls),
             },
             ensure_ascii=False,

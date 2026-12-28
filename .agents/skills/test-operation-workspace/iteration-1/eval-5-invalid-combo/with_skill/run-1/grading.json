@@ -1,0 +1,35 @@
+{
+  "eval_id": 5,
+  "eval_name": "eval-5-invalid-combo",
+  "config": "with_skill",
+  "expectations": [
+    {
+      "text": "Request is rejected with no launch attempted",
+      "passed": true,
+      "evidence": "combined --mode rejected exit 2; no launch, no test-runs dir"
+    },
+    {
+      "text": "Explanation states --reset-failed and --reset-phases are mutually exclusive",
+      "passed": true,
+      "evidence": "states the two resets are mutually exclusive, offers one at a time"
+    }
+  ],
+  "summary": {
+    "passed": 2,
+    "failed": 0,
+    "total": 2,
+    "pass_rate": 1.0
+  },
+  "execution_metrics": {
+    "total_tool_calls": 0,
+    "errors_encountered": 0
+  },
+  "timing": {
+    "total_duration_seconds": 0.0
+  },
+  "user_notes_summary": {
+    "uncertainties": [],
+    "needs_review": [],
+    "workarounds": []
+  }
+}

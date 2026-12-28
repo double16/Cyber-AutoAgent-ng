@@ -104,6 +104,7 @@ class AutomaticGuidanceHook(HookProvider):
 
     def __init__(self, context):
         self.context = context
+        self.failed_input = None
         self.service = context.service
         self.path = context.path.with_suffix(".delivery.json")
         self.binding = methodology_context(context.lookup).model_dump()
@@ -157,11 +158,16 @@ class AutomaticGuidanceHook(HookProvider):
         return self.state["selection"]
 
     def before_model(self, event):
+        identity = json.dumps(self.context.lookup.model_dump(), sort_keys=True)
+        if self.failed_input == identity:
+            return
         try:
             self._supply(event.agent)
-        except Exception:
-            self._event("unavailable")
-            logger.warning("Automatic guidance unavailable; optional lookup remains available")
+        except Exception as error:
+            self.failed_input = identity
+            self._event("unavailable", stage="automatic_delivery", category=type(error).__name__,
+                        retry_pending=False)
+            logger.warning("Automatic guidance unavailable; optional lookup remains available: %s", type(error).__name__)
 
     def _supply(self, agent):
         operation = self.context.event_context.get("operation_id")

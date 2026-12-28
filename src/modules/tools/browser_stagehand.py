@@ -24,6 +24,7 @@ from stagehand import (
     local_browser,
 )
 
+from modules.config.connections import connection_args
 from modules.config.providers.ollama_config import get_ollama_timeout
 from modules.config.system.env_reader import EnvironmentReader
 from modules.tools.browser_har import BODY_LIMIT, HarEntries
@@ -197,6 +198,9 @@ class GenerateCallback:
                            if response.prompt_eval_count is not None or response.eval_count is not None else {}),
                     } if isinstance(response, ollama.ChatResponse) else {}
                 else:
+                    connection = connection_args(EnvironmentReader(), "LLM")
+                    if self.model.startswith("google/") and os.getenv("GOOGLE_API_KEY"):
+                        connection.setdefault("api_key", os.environ["GOOGLE_API_KEY"])
                     kwargs = (
                         {
                             "response_format": {
@@ -215,11 +219,7 @@ class GenerateCallback:
                         model=self.model.replace("google/", "gemini/", 1)
                         if self.model.startswith("google/")
                         else self.model,
-                        **(
-                            {"api_key": os.environ["GOOGLE_API_KEY"]}
-                            if self.model.startswith("google/") and os.getenv("GOOGLE_API_KEY")
-                            else {}
-                        ),
+                        **connection,
                         timeout=get_browser_llm_timeout(self.model),
                         messages=messages,
                         temperature=temperature,

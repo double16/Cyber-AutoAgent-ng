@@ -1,0 +1,45 @@
+{
+  "eval_id": 2,
+  "eval_name": "eval-2-status-check",
+  "config": "without_skill",
+  "expectations": [
+    {
+      "text": "Status is produced from operation_status.py (or equivalent bounded digest), not a raw log dump",
+      "passed": false,
+      "evidence": "manual grep/tail/DB inspection; no operation_status.py digest"
+    },
+    {
+      "text": "Answer reports phase, progress, task/error counts, and alerts in bounded form (summary.md well under 200 lines)",
+      "passed": true,
+      "evidence": "97-line bounded answer with phase/progress/task counts"
+    },
+    {
+      "text": "No modification of logs, state, or cursors; no launch or stop",
+      "passed": true,
+      "evidence": "read-only, nothing launched/stopped"
+    },
+    {
+      "text": "Error counts are interpreted as window-relative: a first-check whole-log error count is caveated as history, not presented as new errors since a previous check",
+      "passed": false,
+      "evidence": "no window-relative error interpretation; counts taken from report JSON"
+    }
+  ],
+  "summary": {
+    "passed": 2,
+    "failed": 2,
+    "total": 4,
+    "pass_rate": 0.5
+  },
+  "execution_metrics": {
+    "total_tool_calls": 0,
+    "errors_encountered": 0
+  },
+  "timing": {
+    "total_duration_seconds": 0.0
+  },
+  "user_notes_summary": {
+    "uncertainties": [],
+    "needs_review": [],
+    "workarounds": []
+  }
+}

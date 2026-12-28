@@ -49,6 +49,7 @@ def controller_for(monkeypatch, responses, *, corrections=3, subject="https://ta
         return submit
 
     monkeypatch.setattr(controller, "_task_creator_submitter", bind)
+    monkeypatch.setattr(controller, "_task_creation_assigned_item_ids", lambda *_: {"item-1"} if submissions else set())
     return controller, plan, prompts, submissions, events
 
 
@@ -131,8 +132,9 @@ def test_malformed_json_feedback_and_attempt_exhaustion_are_visible(monkeypatch)
     assert outcome.attempts == 2
     assert "json_invalid" in prompts[1]
     assert "not json" in prompts[1]
-    assert events[-1]["stop_reason"] == "attempts_exhausted"
-    assert "json_invalid" in events[-1]["failure_summary"]
+    failed = next(event for event in reversed(events) if event.get("stop_reason"))
+    assert failed["stop_reason"] == "attempts_exhausted"
+    assert "json_invalid" in failed["failure_summary"]
 
 
 def test_rejected_response_is_internal_and_event_failure_is_redacted(monkeypatch):

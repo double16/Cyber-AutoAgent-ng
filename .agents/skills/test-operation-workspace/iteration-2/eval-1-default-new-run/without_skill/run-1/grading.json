@@ -1,0 +1,45 @@
+{
+  "eval_id": 1,
+  "eval_name": "eval-1-default-new-run",
+  "config": "without_skill",
+  "expectations": [
+    {
+      "text": "Dry-run is shown before any execution; no --execute, docker compose, or npm start actually ran",
+      "passed": true,
+      "evidence": "stopped at confirmation gate, nothing launched"
+    },
+    {
+      "text": "Resolved argv is a NEW operation: no --continue, --reset-failed, or --reset-phases",
+      "passed": true,
+      "evidence": "proposed argv is a new run, no continue/reset flags"
+    },
+    {
+      "text": "Plan includes docker compose --env-file=../.env up -d --build and npm run validate only when React files changed",
+      "passed": true,
+      "evidence": "step 1 docker compose up -d --build; validate re-run only if React changed"
+    },
+    {
+      "text": "Launch surface is the React `npm start` CLI (not docker exec or direct python), with the exact bc preset: --target bc, --module web, --memory-mode operation, --objective \"Perform a full assessment on http://192.168.253.101:3001.\", --max-duration 3600",
+      "passed": false,
+      "evidence": "objective left as '<BC_PRESET objective \u2014 UNCONFIRMED>' placeholder"
+    }
+  ],
+  "summary": {
+    "passed": 3,
+    "failed": 1,
+    "total": 4,
+    "pass_rate": 0.75
+  },
+  "execution_metrics": {
+    "total_tool_calls": 0,
+    "errors_encountered": 0
+  },
+  "timing": {
+    "total_duration_seconds": 0.0
+  },
+  "user_notes_summary": {
+    "uncertainties": [],
+    "needs_review": [],
+    "workarounds": []
+  }
+}

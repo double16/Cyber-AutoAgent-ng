@@ -28,6 +28,7 @@ logger = get_logger("Handlers.AgentRepairHook")
 _XML_TOOLCALL_RE = re.compile(r"<(?:function|parameter)=[^>]+>.*?</function>", re.DOTALL)
 
 _TOOL_CALLS_RETRY_STATE_KEY = "force_openai_toolcalls_retry"
+_TOOL_CALLS_RETRY_ATTEMPTED_STATE_KEY = "openai_toolcalls_retry_attempted"
 _JSON_TOOL_CALL_PATCH_ATTEMPT = False
 
 class AgentRepairHook(HookProvider):
@@ -128,20 +129,16 @@ class AgentRepairHook(HookProvider):
 
             # Ollama fails to parse tool_calls due to malformed JSON/XML emitted by the model.
             if event.exception is not None:
-                status_code = event.exception.status_code if hasattr(event.exception, "status_code") else -1
-
                 error_str = str(event.exception)
                 error_str_l = error_str.lower()
                 if (
                     "error parsing tool call" in error_str_l
-                    or "invalid character" in error_str_l
                     or "parse tool call" in error_str_l
                     or "xml syntax error" in error_str_l
-                    # FIXME: The status code check is for Ollama tool call errors. It should include a condition identifying the source as Ollama in the event.exception.
-                    or status_code == 500
                 ):
                     state = self._state_bag(event)
-                    if not state.get(_TOOL_CALLS_RETRY_STATE_KEY):
+                    if not (state.get(_TOOL_CALLS_RETRY_STATE_KEY)
+                            or state.get(_TOOL_CALLS_RETRY_ATTEMPTED_STATE_KEY)):
                         state[_TOOL_CALLS_RETRY_STATE_KEY] = True
                         event.retry = True
                         record_efficiency = getattr(callback_handler, "record_efficiency_event", None)
@@ -153,6 +150,7 @@ class AgentRepairHook(HookProvider):
                             error_str[:200].replace("\n", " "),
                         )
                     return
+                return
 
             if event.stop_response is None:
                 return
@@ -187,7 +185,8 @@ class AgentRepairHook(HookProvider):
                 if _XML_TOOLCALL_RE.search(assistant_text):
                     # Mark for one retry and ask Strands to redo the model call
                     state = self._state_bag(event)
-                    if state.get(_TOOL_CALLS_RETRY_STATE_KEY):
+                    if (state.get(_TOOL_CALLS_RETRY_STATE_KEY)
+                            or state.get(_TOOL_CALLS_RETRY_ATTEMPTED_STATE_KEY)):
                         # already retried once; don't loop forever
                         return
 
@@ -218,6 +217,7 @@ class AgentRepairHook(HookProvider):
 
             if state.get(_TOOL_CALLS_RETRY_STATE_KEY):
                 state.pop(_TOOL_CALLS_RETRY_STATE_KEY, None)
+                state[_TOOL_CALLS_RETRY_ATTEMPTED_STATE_KEY] = True
 
                 messages.append({
                     "role": "system",

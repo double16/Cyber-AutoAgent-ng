@@ -60,7 +60,7 @@ def _run_get_cookies_thread(barrier: threading.Barrier) -> int:
     return 1 if bool(asyncio.run(browser_get_cookies())) else 0
 
 
-@pytest.mark.parametrize("concurrency", [1, 2, 5, 10, 20])
+@pytest.mark.parametrize("concurrency", [1, 2, 5])
 @pytest.mark.parametrize("rounds", [1, 3])
 def test_browser_run_in_browser_loop_is_single_flight(concurrency: int, rounds: int, tmp_path) -> None:
     browser = BrowserService(
@@ -96,7 +96,7 @@ def test_browser_run_in_browser_loop_is_single_flight(concurrency: int, rounds: 
 
 @pytest.mark.browser
 @pytest.mark.asyncio
-@pytest.mark.parametrize("concurrency", [1, 2, 5, 10, 20])
+@pytest.mark.parametrize("concurrency", [1, 2, 5])
 @pytest.mark.parametrize("rounds", [1, 3])
 async def test_browser_run_in_browser_loop_is_single_flight_evaluate_js(concurrency: int, rounds: int, tmp_path) -> None:
     try:

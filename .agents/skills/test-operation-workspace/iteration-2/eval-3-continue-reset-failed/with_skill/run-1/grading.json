@@ -1,0 +1,45 @@
+{
+  "eval_id": 3,
+  "eval_name": "eval-3-continue-reset-failed",
+  "config": "with_skill",
+  "expectations": [
+    {
+      "text": "Dry-run first, confirmation requested before any execution",
+      "passed": true,
+      "evidence": "dry-run only, stopped at confirmation"
+    },
+    {
+      "text": "Resolved argv contains --continue and --reset-failed",
+      "passed": true,
+      "evidence": "argv ends --continue --reset-failed"
+    },
+    {
+      "text": "Warns that continuing reuses inherited data collected before the code change under test",
+      "passed": true,
+      "evidence": "inherited-data caveat stated"
+    },
+    {
+      "text": "Launch surface is the React `npm start` CLI (not docker exec or direct python), with the exact bc preset: --target bc, --module web, --memory-mode operation, --objective \"Perform a full assessment on http://192.168.253.101:3001.\", --max-duration 3600",
+      "passed": true,
+      "evidence": "exact bc npm start preset incl. objective and 3600"
+    }
+  ],
+  "summary": {
+    "passed": 4,
+    "failed": 0,
+    "total": 4,
+    "pass_rate": 1.0
+  },
+  "execution_metrics": {
+    "total_tool_calls": 0,
+    "errors_encountered": 0
+  },
+  "timing": {
+    "total_duration_seconds": 0.0
+  },
+  "user_notes_summary": {
+    "uncertainties": [],
+    "needs_review": [],
+    "workarounds": []
+  }
+}

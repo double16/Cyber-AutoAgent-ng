@@ -114,9 +114,19 @@ describe('ConfigProvider', () => {
                 },
                 modelProvider: 'ollama',
                 httpProxy: 'https://proxy.example:8443',
+                llmApiBase: 'http://localhost:10100/inference/v1',
+                llmApiKey: 'chat-fixture',
+                embeddingProvider: 'litellm',
+                embeddingModel: 'ollama/embed',
+                embeddingApiBase: 'http://localhost:11434',
+                embeddingApiKey: '',
+                embeddingDimensions: 1024,
             });
         });
         expect(ctx.config.modelProvider).toBe('ollama');
+        expect(ctx.config.embeddingProvider).toBe('litellm');
+        expect(ctx.config.embeddingApiKey).toBe('');
+        expect(ctx.config.embeddingDimensions).toBe(1024);
         expect(ctx.config.httpProxy).toBe('https://proxy.example:8443');
         expect(ctx.config.reportSettings.includeTimestamps).toBe(false);
         expect(ctx.config.reportSettings.includeEvidence).toBe(false);
@@ -124,6 +134,11 @@ describe('ConfigProvider', () => {
         await act(async () => {
             await ctx.saveConfig();
         });
+        const saved = JSON.parse(writeFile.mock.calls.at(-1)![1] as string);
+        expect(saved.llmApiBase).toBe('http://localhost:10100/inference/v1');
+        expect(saved.embeddingModel).toBe('ollama/embed');
+        expect(saved.embeddingApiKey).toBe('');
+        expect(saved.embeddingDimensions).toBe(1024);
         expect(mkdir).toHaveBeenCalledWith('/tmp/cyber-config-test', {recursive: true});
         expect(writeFile).toHaveBeenCalledWith(
             '/tmp/cyber-config-test/config.json',

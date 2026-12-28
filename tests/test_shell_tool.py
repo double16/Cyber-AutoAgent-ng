@@ -1,6 +1,9 @@
 import importlib
 import os
 import shlex
+import signal
+import subprocess
+from collections import deque
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -32,8 +35,46 @@ def test_command_executor_execute_reports_nonzero_stderr(tmp_path):
     assert CommandExecutor(5).execute("printf bad >&2; exit 7", str(tmp_path)) == (7, "", "bad")
 
 
-def test_command_executor_execute_reports_timeout_with_partial_output(tmp_path):
-    code, output, error = CommandExecutor(1).execute("printf partial; sleep 10", str(tmp_path))
+def test_command_executor_execute_reports_timeout_with_partial_output(tmp_path, monkeypatch):
+    """Fake the subprocess timeout; the real 1s subprocess timeout is covered once by
+    tests/test_shell_bounded_capture.py::test_timeout, which exercises the same
+    CommandExecutor path against a live process. Faking Popen here preserves the
+    partial-output, exit-code, and process-group termination assertions without
+    burning a real second per run."""
+
+    class FakePipe:
+        def __init__(self, chunks):
+            self._chunks = deque(chunks)
+
+        def read(self, _size):
+            return self._chunks.popleft() if self._chunks else b""
+
+        def close(self):
+            pass
+
+    class FakeProcess:
+        pid = 424242
+        returncode = None
+
+        def __init__(self):
+            self.stdout = FakePipe([b"partial"])
+            self.stderr = FakePipe([])
+            self._waits = 0
+
+        def wait(self, timeout=None):
+            self._waits += 1
+            if self._waits == 1:
+                raise subprocess.TimeoutExpired("printf partial; sleep 10", 1)
+            self.returncode = -signal.SIGTERM
+            return self.returncode
+
+    fake_process = FakeProcess()
+    monkeypatch.setattr(shell_module.os, "killpg", lambda pid, sig: None)
+    with patch.object(shell_module.subprocess, "Popen", return_value=fake_process) as popen:
+        code, output, error = CommandExecutor(1).execute("printf partial; sleep 10", str(tmp_path))
+
+    popen.assert_called_once()
+    assert popen.call_args.args[0] == "printf partial; sleep 10"
     assert code == 124
     assert output == "partial"
     assert "timed out" in error

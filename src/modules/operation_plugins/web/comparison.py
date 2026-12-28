@@ -129,3 +129,23 @@ def bind_comparison_contract(
             return None
         bound.extend({**assertion.model_dump(), "identity": identity} for identity in matches)
     return {**template.model_dump(exclude={"comparison", "assertions"}), "assertions": bound}
+
+
+def reject_inventory_comparison_evidence(references: list[str]) -> None:
+    """Inventory declarations cannot stand in for actual request/response comparisons."""
+    import json
+
+    from modules.tools.artifact import resolve_operation_artifact_path
+
+    for reference in references:
+        try:
+            with open(resolve_operation_artifact_path(reference), encoding="utf-8") as source:
+                payload = json.load(source)
+        except (OSError, ValueError):
+            continue  # Availability is checked independently by the evidence gate.
+        if isinstance(payload, dict) and (
+            ("items" in payload and "unassessed_gaps" in payload)
+            or payload.get("schema_version") == "client_bundle_inventory_v2"
+            or "openapi" in payload or "swagger" in payload
+        ):
+            raise ValueError("Comparison evidence must cite HTTP captures, not inventory or API declarations")

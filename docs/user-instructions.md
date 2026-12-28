@@ -44,8 +44,8 @@ options include:
 | `--memory-mode` | `operation` (current operation only) or `shared` (same target across operations) |
 | `--provider` / `--model` / `--region` | Model configuration |
 | `--continue` / `--report` / `--evaluate` | Continue, regenerate a report, or re-run evaluation for the latest operation, optionally by ID |
-| `--reset-failed` | With `--continue`, retry all partial-failure and blocked tasks and phases |
-| `--reset-phases` | With `--continue`, archive selected phase tasks and create fresh work; accepts `3,5-` style selectors |
+| `--reset-failed` | Implies `--continue`; retry all partial-failure and blocked tasks and phases |
+| `--reset-phases` | Implies `--continue`; archive selected phase tasks and create fresh work; accepts `3,5-` style selectors |
 | `--deployment-mode` | `local-cli`, `single-container`, or `full-stack` |
 | `--mcp-enabled` / `--mcp-conns` | Enable and configure MCP servers |
 | `--headless` / `--recording` / `--debug, -d` | Output and diagnostic modes |
@@ -82,8 +82,8 @@ default is `web`; its provider choices are `bedrock`, `ollama`, `litellm`, and `
 | `--memory-path` / `--memory-mode` / `--keep-memory` | Memory configuration |
 | `--output-dir` | Output directory override |
 | `--continue` / `--report` / `--evaluate` | Continue, regenerate a report, or re-run evaluation for an operation |
-| `--reset-failed` | With `--continue`, reset partial-failure and blocked work before retrying the operation |
-| `--reset-phases SELECTOR` | With `--continue`, archive selected phase work and create fresh work |
+| `--reset-failed` | Implies `--continue`; reset partial-failure and blocked work before retrying the operation |
+| `--reset-phases SELECTOR` | Implies `--continue`; archive selected phase work and create fresh work |
 | `--eval-rubric` | Enable evaluation with the selected rubric |
 | `--mcp-enabled` / `--mcp-conns` | Enable and configure MCP servers |
 | `--bug-bounty-header NAME=VALUE` | Add an authorized request header; repeatable |
@@ -174,8 +174,10 @@ parentheses below.
 | **Single Container** (`single-container`) | Runs the core agent inside an isolated Docker container. | Docker Desktop or another compatible container runtime. | You want a self-contained assessment environment with the agent and its security tools isolated from the host. |
 | **Full Stack** (`full-stack`) | Runs the agent and supporting services with Docker Compose. | Docker Compose and more disk, memory, and startup time than the other modes. | You want the complete platform with observability, evaluation, service networking, databases, caching, and storage. |
 
-The Full Stack option may be shown as **Enterprise Stack** during setup. Observability and automatic evaluation are
-enabled by default for the full stack; local Python and single-container modes use lighter defaults and do not start
+The Full Stack option may be shown as **Enterprise Stack** during setup. Observability is opt-in per backend behind
+Docker Compose profiles: the full Langfuse stack (`langfuse`) or Phoenix (`phoenix`) — start the stack with
+`docker compose --profile langfuse up` (plus `--profile phoenix`) and set `ENABLE_OBSERVABILITY=true` (and
+`ENABLE_PHOENIX=true`) to enable it. Local Python and single-container modes use lighter defaults and do not start
 the built-in supporting service stack. Provider credentials or a running local Ollama server are still required in
 every mode.
 
@@ -438,19 +440,24 @@ headers or command values rather than committing secrets.
 
 ## Docker management
 
-From the repository root, use the repository compose file:
+From the repository root, use the repository compose file. The app starts by default; add profiles for
+observability backends:
 
 ```bash
 docker compose -f docker/docker-compose.yml up -d
-docker compose -f docker/docker-compose.yml ps
-docker compose -f docker/docker-compose.yml logs -f
-docker compose -f docker/docker-compose.yml down
+docker compose --profile langfuse -f docker/docker-compose.yml up -d   # Langfuse full stack
+docker compose --profile phoenix -f docker/docker-compose.yml up -d   # Phoenix only
+docker compose --profile langfuse --profile phoenix -f docker/docker-compose.yml ps
+docker compose --profile langfuse --profile phoenix -f docker/docker-compose.yml logs -f
+docker compose --profile langfuse --profile phoenix -f docker/docker-compose.yml down
 ```
 
 ## Target preflight
 
 Before a new assessment, the runner resolves executable targets and performs the applicable route, TCP, filesystem, or
-resolver check. Each target produces a `PREFLIGHT PASS`, `PREFLIGHT FAIL`, or `PREFLIGHT SKIP` event. A failed preflight
+resolver check. HTTP/HTTPS URLs receive a streaming GET to their path and query, honoring environment
+proxies and accepting untrusted certificates. Any HTTP status establishes availability; redirects are not
+followed and response bodies are not downloaded. Disconnects before headers and timeouts fail. Each target produces a `PREFLIGHT PASS`, `PREFLIGHT FAIL`, or `PREFLIGHT SKIP` event. A failed preflight
 stops the assessment before agents and tools start.
 
 ## Troubleshooting

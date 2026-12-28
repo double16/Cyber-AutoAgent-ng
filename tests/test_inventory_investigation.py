@@ -284,3 +284,38 @@ def test_exact_literal_links_expose_pageable_candidates_with_source_ranges(clien
         offset = page["next_context_offset"]
     assert seen == entries
     assert entries[1]["type"] == "input_candidate"
+
+
+def test_exact_usage_precedes_related_declarations_and_does_not_mix_inputs():
+    from modules.tools.http_request_usages import literal, request_usage
+
+    put = request_usage("PUT", "https://target.test/raw?path=x", body=literal("marker"))
+    get = request_usage("GET", "/raw?other=y")
+    endpoint = record(value="https://target.test/raw", request_usage=put, usage_evidence=[{"kind": "client_source"}],
+                      interaction={"operations": ["PUT"], "inputs": [], "extensions": {
+                          "client_source_operations": [
+                              {"method": "GET", "url": "/raw?other=y", "request_usage": get},
+                              {"method": "PUT", "url": "/raw?path=x", "request_usage": put},
+                          ]}})
+    entries = investigation_entries({"items": [endpoint]}, endpoint)
+    assert entries[0]["type"] == "request_usage"
+    assert entries[1]["type"] == "usage_evidence"
+    assert [entry["declaration"]["method"] for entry in entries if entry["type"] == "client_operation"] == ["PUT"]
+    assert any(entry["type"] == "related_client_operation" for entry in entries)
+    assert not any(entry.get("name") == "other" for entry in entries if entry["type"] == "input_candidate")
+
+
+def test_navigation_link_cannot_supply_inputs_for_an_assigned_write(monkeypatch, tmp_path):
+    from modules.tools.http_request_usages import literal, request_usage
+
+    monkeypatch.setattr("modules.tools.memory._operation_output_root", lambda: str(tmp_path))
+    monkeypatch.setattr("modules.tools.client_inventory_context.saved_route_index", lambda *_: {
+        "route_analysis_status": "complete", "route_links": [], "literal_links": [
+            {"url": "/raw?navigation_only=x", "source_location": {"start_line": 1, "end_line": 1}},
+        ],
+    })
+    endpoint = record(value="https://target.test/raw", implementation_refs=["artifact:page.js"],
+                      request_usage=request_usage("PUT", "https://target.test/raw", body=literal("marker")))
+    entries = investigation_entries({"items": [endpoint]}, endpoint, read_source=lambda _: b"navigation")
+    assert any(entry["type"] == "related_client_link" for entry in entries)
+    assert not any(entry.get("name") == "navigation_only" for entry in entries if entry["type"] == "input_candidate")

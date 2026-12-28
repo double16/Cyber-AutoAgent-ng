@@ -298,7 +298,12 @@ def test_evaluator_setup_models_all_providers(monkeypatch):
     monkeypatch.setattr(eval_mod, "get_config_manager", lambda: manager)
     monkeypatch.setattr(eval_mod, "LangchainLLMWrapper", FakeWrapper)
     monkeypatch.setattr(eval_mod, "LangchainEmbeddingsWrapper", FakeWrapper)
-    for attr in ["ChatOllama", "OllamaEmbeddings", "ChatLiteLLM", "BedrockEmbeddings", "ChatGoogleGenerativeAI", "GoogleGenerativeAIEmbeddings", "ChatBedrock"]:
+    from modules.storage import qdrant
+
+    manager.env = {}
+    manager.get_qdrant_memory_config = lambda _: {"embedding_model": "ollama/embed"}
+    monkeypatch.setattr(qdrant, "build_embeddings", lambda config: SimpleNamespace(kwargs=config))
+    for attr in ["ChatOllama", "ChatLiteLLM", "ChatGoogleGenerativeAI", "ChatBedrock"]:
         monkeypatch.setattr(eval_mod, attr, lambda **kwargs: SimpleNamespace(kwargs=kwargs))
 
     evaluator = FakeEvaluator()

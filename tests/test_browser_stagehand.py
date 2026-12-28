@@ -133,6 +133,42 @@ async def test_litellm_callback(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["openai/local-model", "google/test"])
+@pytest.mark.parametrize("configured", [False, True])
+async def test_callback_uses_chat_connection_without_embedding_settings(monkeypatch, model, configured):
+    monkeypatch.delenv("CYBER_AGENT_LLM_API_BASE", raising=False)
+    monkeypatch.delenv("CYBER_AGENT_LLM_API_KEY", raising=False)
+    monkeypatch.setenv("CYBER_AGENT_EMBEDDING_API_BASE", "http://embedding.invalid/v1")
+    monkeypatch.setenv("CYBER_AGENT_EMBEDDING_API_KEY", "embedding-key")
+    monkeypatch.setenv("GOOGLE_API_KEY", "google-key")
+    if configured:
+        monkeypatch.setenv("CYBER_AGENT_LLM_API_BASE", "http://chat.invalid/v1")
+        monkeypatch.setenv("CYBER_AGENT_LLM_API_KEY", "chat-key")
+    completion = AsyncMock(
+        return_value=SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content='{"ok": true}'))])
+    )
+    monkeypatch.setattr("modules.tools.browser_stagehand.litellm.acompletion", completion)
+    await GenerateCallback(model)(request())
+    arguments = completion.call_args.kwargs
+    if configured:
+        assert arguments["api_base"] == "http://chat.invalid/v1"
+        assert arguments["api_key"] == "chat-key"
+    else:
+        assert "api_base" not in arguments
+        assert arguments.get("api_key") == ("google-key" if model.startswith("google/") else None)
+
+
+@pytest.mark.asyncio
+async def test_callback_rejects_invalid_chat_endpoint_before_dispatch(monkeypatch):
+    monkeypatch.setenv("CYBER_AGENT_LLM_API_BASE", "file:///invalid")
+    completion = AsyncMock()
+    monkeypatch.setattr("modules.tools.browser_stagehand.litellm.acompletion", completion)
+    with pytest.raises(ValueError, match="LLM API base"):
+        await GenerateCallback("openai/local-model")(request())
+    completion.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("fail", [False, True, "missing_target"])
 @pytest.mark.parametrize("native", [False, True])
 @pytest.mark.parametrize("locked", [False, True])

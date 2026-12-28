@@ -21,6 +21,8 @@
       <sourceFolder url="file://$MODULE_DIR$/src" isTestSource="false" />
       <sourceFolder url="file://$MODULE_DIR$/tests" isTestSource="true" />
       <sourceFolder url="file://$MODULE_DIR$/.uv-cache/wheels-v6/pypi/botocore/1.43.74-py3-none-any/botocore/vendored/requests/packages" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/outputs/.uv-cache/archive-v0/Ta6tjxXben3hpF0-" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/outputs/.uv-cache/wheels-v8/pypi/playwright/1.65.3-py3-none-macosx_11_0_arm64" isTestSource="false" />
       <excludeFolder url="file://$MODULE_DIR$/.uv-cache" />
       <excludeFolder url="file://$MODULE_DIR$/.venv" />
     </content>

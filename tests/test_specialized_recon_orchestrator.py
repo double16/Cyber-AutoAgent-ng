@@ -1146,7 +1146,10 @@ def test_generate_recon_tasks_hidden_services_evidence_and_selectors():
     assert any(sel.get("from") == "intelligence.hidden_services" for sel in hs["inputs"]["select"])
 
 
-def test_specialized_recon_orchestrator_requests_respect_proxy(monkeypatch):
+def test_specialized_recon_orchestrator_requests_respect_proxy(monkeypatch, fake_subprocess):
+    # fake_subprocess intercepts subprocess.run for subfinder, assetfinder,
+    # waybackurls, and httpx so no real external tool runs regardless of
+    # which binaries are installed on the test machine.
     monkeypatch.setenv("http_proxy", "http://127.0.0.1:8080")
     monkeypatch.delenv("HTTP_PROXY", raising=False)
     monkeypatch.delenv("HTTPS_PROXY", raising=False)
@@ -1173,3 +1176,8 @@ def test_specialized_recon_orchestrator_requests_respect_proxy(monkeypatch):
 
     assert len(recorded) >= 2
     assert all(r[1] == {"http": "http://127.0.0.1:8080", "https": "http://127.0.0.1:8080"} for r in recorded)
+    # The external recon tools were intercepted by the subprocess mock, not executed.
+    assert fake_subprocess["calls"]
+    assert {call["cmd"][0] for call in fake_subprocess["calls"]} <= {
+        "subfinder", "assetfinder", "waybackurls", "httpx",
+    }

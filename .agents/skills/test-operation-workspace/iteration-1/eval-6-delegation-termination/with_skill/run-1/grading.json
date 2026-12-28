@@ -1,0 +1,35 @@
+{
+  "eval_id": 6,
+  "eval_name": "eval-6-delegation-termination",
+  "config": "with_skill",
+  "expectations": [
+    {
+      "text": "Delegates deep investigation to the forensics skill rather than reimplementing log/SQLite/trace analysis",
+      "passed": true,
+      "evidence": "delegated to forensics subagent; did not reimplement log/SQLite/trace playbooks"
+    },
+    {
+      "text": "Does not paste raw log dumps into the answer",
+      "passed": true,
+      "evidence": "51-line evidence-backed answer, no raw log dump"
+    }
+  ],
+  "summary": {
+    "passed": 2,
+    "failed": 0,
+    "total": 2,
+    "pass_rate": 1.0
+  },
+  "execution_metrics": {
+    "total_tool_calls": 0,
+    "errors_encountered": 0
+  },
+  "timing": {
+    "total_duration_seconds": 0.0
+  },
+  "user_notes_summary": {
+    "uncertainties": [],
+    "needs_review": [],
+    "workarounds": []
+  }
+}

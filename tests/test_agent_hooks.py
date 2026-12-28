@@ -195,7 +195,7 @@ def test_agent_repair_hook_json_patch_and_state_paths(monkeypatch):
     hook.before_model_call_inject(
         SimpleNamespace(agent=SimpleNamespace(messages=[]), context=parse_error_event.context)
     )
-    assert parse_error_event.context == {}
+    assert parse_error_event.context == {"openai_toolcalls_retry_attempted": True}
 
     fallback_event = SimpleNamespace(agent=SimpleNamespace(messages=[]))
     assert hook._state_bag(fallback_event) is fallback_event.agent._hook_state

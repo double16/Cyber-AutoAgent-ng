@@ -339,7 +339,10 @@ def test_method_discovery_policy_survives_prompt_assembly_and_fitting(review_cas
             assert "GET requests\n  only" in execution
         else:
             assert "attempt bounded POST discovery" in fitted
-            assert "even without a form or API declaration" in fitted
+            if module == "web":
+                assert "not declared application usages" in fitted
+            else:
+                assert "even without a form or API declaration" in fitted
             assert "response alone does not establish a vulnerability" in fitted
             assert "bounded POST" in execution
             assert "GET results alone do not establish POST coverage" in termination

@@ -19,8 +19,9 @@ within the applicable operational phases; do not create a separate consolidation
 <module_execution_policy>
 - Map services and entry points, authentication mechanisms, session artifacts, observed roles, tenant boundaries,
   technology, major user journeys, and interesting endpoints with parameter names and access requirements.
-- Prefer safe comparisons such as unauthenticated versus authenticated responses, role or tenant denial behavior,
-  validation differences, policy consistency across versions or content types, and non-destructive workflow navigation.
+- During mapping, exercise anonymous access separately from one authenticated account per assigned role.
+  Preserve observations for later analysis; account, role and tenant comparisons belong to explicitly assigned
+  hypothesis-driven verification, not routine mapping.
 - Reuse completed current-operation baseline prerequisites; capture a new baseline only when assigned. Use supplied
   credentials through controller-validated task-bound authentication contexts and record missing roles, accounts,
   MFA, or eligible credentials as coverage gaps.

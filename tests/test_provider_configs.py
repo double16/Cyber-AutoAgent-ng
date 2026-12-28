@@ -294,7 +294,7 @@ def test_align_litellm_defaults_caps_tokens_and_aligns_related_llms(monkeypatch)
     assert defaults["embedding"].dimensions == 1536
 
 
-def test_align_litellm_defaults_uses_ollama_memory_model_for_ollama_embedding(monkeypatch):
+def test_align_litellm_defaults_preserves_chat_model_for_ollama_embedding(monkeypatch):
     defaults = _defaults()
     monkeypatch.setattr(litellm_config.litellm, "get_max_tokens", lambda model: None)
 
@@ -302,7 +302,7 @@ def test_align_litellm_defaults_uses_ollama_memory_model_for_ollama_embedding(mo
         defaults, Env({"CYBER_AGENT_EMBEDDING_MODEL": "ollama/mxbai-embed-large:latest"})
     )
 
-    assert defaults["memory_llm"].model_id == "ollama/llama3.2:3b"
+    assert defaults["memory_llm"].model_id == "openai/gpt-test"
     assert defaults["embedding"].model_id == "ollama/mxbai-embed-large:latest"
     assert defaults["embedding"].dimensions == 1024
 
@@ -392,3 +392,16 @@ def test_get_ollama_host_falls_back_after_docker_connection_errors(monkeypatch):
     )
 
     assert get_ollama_host(Env()) == "http://host.docker.internal:11434"
+
+
+def test_litellm_alignment_preserves_explicit_role_models(monkeypatch):
+    defaults = _defaults()
+    monkeypatch.setattr(litellm_config.litellm, "get_max_tokens", lambda model: None)
+    litellm_config.align_litellm_defaults(defaults, Env({
+        "CYBER_AGENT_EVALUATION_MODEL": "openai/evaluator",
+        "CYBER_AGENT_SWARM_MODEL": "openai/worker",
+        "CYBER_AGENT_EMBEDDING_MODEL": "ollama/mxbai-embed-large:latest",
+    }))
+    assert defaults["evaluation_llm"].model_id == "openai/evaluator"
+    assert defaults["swarm_llm"].model_id == "openai/worker"
+    assert defaults["memory_llm"].model_id == defaults["llm"].model_id

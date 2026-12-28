@@ -84,8 +84,10 @@ def workflow_executor_session(*, runtime, role: str, tools: list[Any], system_pr
                     getattr(getattr(agent, "_cyber_evaluator_artifact_read_limit_hook", None),
                             "limit_events", ())
                 ),
-                recovery_required=bool(recovery_hook and recovery_hook.unresolved),
-                recovery_exhausted=bool(recovery_hook and recovery_hook.exhausted),
+                recovery_required=bool(run_result.reason == "tool_recovery_exhausted"
+                                       or (recovery_hook and recovery_hook.unresolved)),
+                recovery_exhausted=bool(run_result.reason == "tool_recovery_exhausted"
+                                        or (recovery_hook and recovery_hook.exhausted)),
                 recovery_guidance=recovery_guidance(recovery_hook),
                 repeat_loop_detected=isinstance(repeat_loop, dict),
                 repeat_loop_signature=(

@@ -42,6 +42,7 @@ from modules.config.system.env_reader import EnvironmentReader
 from modules.config.system.logger import get_logger
 from modules.config.system.validation import validate_provider
 from modules.config.types import (
+    EMBEDDING_DIMENSIONS,
     EmbeddingConfig,
     EvaluationConfig,
     LLMConfig,
@@ -52,6 +53,7 @@ from modules.config.types import (
     MemoryLLMConfig,
     MemoryVectorStoreConfig,
     ModelConfig,
+    ModelProvider,
     OutputConfig,
     RateLimitConfig,
     SDKConfig,
@@ -375,6 +377,12 @@ class ConfigManager:
         if provider == "litellm":
             self._align_litellm_defaults(defaults)
 
+        if any(self.getenv(name) for name in (
+            "CYBER_AGENT_EMBEDDING_PROVIDER", "CYBER_AGENT_EMBEDDING_DIMENSIONS",
+            "CYBER_AGENT_EMBEDDING_API_BASE", "CYBER_AGENT_EMBEDDING_API_KEY",
+        )):
+            defaults["embedding"] = self.get_embedding_config(provider)
+
         # Build memory configuration
         memory_config = MemoryConfig(
             embedder=self._get_memory_embedder_config(provider, defaults),
@@ -468,7 +476,25 @@ class ConfigManager:
 
     def get_embedding_config(self, server: str, **overrides) -> EmbeddingConfig:
         """Get embedding configuration for the specified server."""
-        return self._lightweight_defaults(server)["embedding"]
+        selected = (self.getenv("CYBER_AGENT_EMBEDDING_PROVIDER") or server).strip().lower()
+        self._validate_provider(selected)
+        embedding = self._lightweight_defaults(selected)["embedding"]
+        embedding.dimensions = EMBEDDING_DIMENSIONS.get(embedding.model_id, embedding.dimensions)
+        dimensions = self.getenv("CYBER_AGENT_EMBEDDING_DIMENSIONS")
+        if dimensions:
+            try:
+                embedding.dimensions = int(dimensions)
+            except ValueError:
+                raise ValueError("Embedding dimensions must be a positive integer") from None
+            if embedding.dimensions <= 0:
+                raise ValueError("Embedding dimensions must be a positive integer")
+        from modules.config.connections import connection_args
+
+        connection = connection_args(self.env, "EMBEDDING")
+        embedding.api_base = connection.get("api_base")
+        embedding.api_key = connection.get("api_key")
+        embedding.parameters["dimensions"] = embedding.dimensions
+        return embedding
 
     def get_memory_config(self, server: str, **overrides) -> MemoryConfig:
         """Get memory configuration for the specified server."""
@@ -643,16 +669,22 @@ class ConfigManager:
         """Return the embedding and Qdrant settings used by semantic memory."""
         embedding = self.get_embedding_config(server, **overrides)
         return {
-            "embedding_provider": server,
+            "embedding_provider": embedding.provider.value.replace("aws_bedrock", "bedrock"),
+            "embedding_api_base": embedding.api_base,
+            "embedding_api_key": embedding.api_key,
             "embedding_model": embedding.model_id,
             "embedding_dimensions": embedding.dimensions,
             "aws_region": self.get_default_region(),
-            "ollama_base_url": self.get_ollama_host() if server == "ollama" else None,
+            "ollama_base_url": self.get_ollama_host() if embedding.provider == ModelProvider.OLLAMA else None,
             "collection_name": self.getenv("QDRANT_COLLECTION", "cyber_autoagent_memories"),
         }
 
     def validate_requirements(self, provider: str) -> None:
         """Validate that all requirements are met for the specified provider."""
+        from modules.config.connections import connection_args
+
+        connection_args(self.env, "LLM")
+        self.get_qdrant_memory_config(provider)
         # Delegate to validation module
         ollama_host = _get_ollama_host_from_env(self.env) if provider == "ollama" else None
         region = self.get_default_region() if provider == "bedrock" else None
@@ -794,6 +826,8 @@ class ConfigManager:
             model_id=embedding_config.model_id,
             aws_region=defaults.get("region", self.get_default_region()),
             dimensions=embedding_config.dimensions,
+            api_base=embedding_config.api_base,
+            api_key=embedding_config.api_key,
         )
 
     def _get_memory_llm_config(

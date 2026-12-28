@@ -6,7 +6,6 @@ after the recent refactoring.
 """
 
 import os
-import tempfile
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -105,42 +104,36 @@ class TestOutputDisplayIntegration:
 class TestEnvironmentLoggingIntegration:
     """Test environment module logging integration."""
 
-    def test_clean_operation_memory_logging(self):
+    def test_clean_operation_memory_logging(self, monkeypatch, tmp_path):
         """Test that clean_operation_memory uses proper logging."""
-        with tempfile.TemporaryDirectory() as temp_dir:
-            target_name = "example.com"
-            operation_id = "OP_20250718_123456"
+        target_name = "example.com"
+        operation_id = "OP_20250718_123456"
 
-            original_cwd = os.getcwd()
-            os.chdir(temp_dir)
+        monkeypatch.chdir(tmp_path)
 
-            try:
-                # Capture log messages
-                with patch("modules.config.system.environment.get_logger") as mock_logger, patch(
-                    "modules.config.system.environment.QdrantClient"
-                ) as mock_client_cls:
-                    mock_log = MagicMock()
-                    mock_logger.return_value = mock_log
-                    mock_client_cls.return_value.collection_exists.return_value = True
+        # Capture log messages
+        with patch("modules.config.system.environment.get_logger") as mock_logger, patch(
+            "modules.config.system.environment.QdrantClient"
+        ) as mock_client_cls:
+            mock_log = MagicMock()
+            mock_logger.return_value = mock_log
+            mock_client_cls.return_value.collection_exists.return_value = True
 
-                    # Call cleanup
-                    clean_operation_memory(operation_id, target_name)
+            # Call cleanup
+            clean_operation_memory(operation_id, target_name)
 
-                    # Verify logging calls were made
-                    mock_log.debug.assert_called()
-                    mock_log.info.assert_called()
+            # Verify logging calls were made
+            mock_log.debug.assert_called()
+            mock_log.info.assert_called()
 
-                    # Check that debug logging includes correct parameters
-                    debug_calls = mock_log.debug.call_args_list
-                    assert len(debug_calls) >= 1
+            # Check that debug logging includes correct parameters
+            debug_calls = mock_log.debug.call_args_list
+            assert len(debug_calls) >= 1
 
-                    # Verify the first debug call contains operation_id and target_name
-                    first_call = debug_calls[0]
-                    assert operation_id in str(first_call)
-                    assert target_name in str(first_call)
-
-            finally:
-                os.chdir(original_cwd)
+            # Verify the first debug call contains operation_id and target_name
+            first_call = debug_calls[0]
+            assert operation_id in str(first_call)
+            assert target_name in str(first_call)
 
     def test_clean_operation_memory_requires_target_values(self):
         """Cleanup fails closed when mandatory target scope is unavailable."""

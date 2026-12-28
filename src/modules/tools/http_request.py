@@ -22,6 +22,7 @@ async def http_request(
 
     Transport failures remain errors. Requests honor HTTP(S) proxy environment variables.
     Redirect responses are returned directly so their headers and bodies remain observable.
+    Active operation tasks also receive a durable capture_ref for the completed exchange.
     Methods are GET, POST, PUT, DELETE, PATCH, HEAD, or OPTIONS (case-insensitive).
     Timeout must be finite and positive, in seconds; it bounds each network operation.
     """
@@ -45,12 +46,34 @@ async def http_request(
                 chunks.append(chunk)
             check_cancelled()
             text = b"".join(chunks).decode(response.encoding or "utf-8", errors="replace")
-            return {
+            result = {
                 "status": response.status_code,
                 "status_text": response.reason_phrase,
                 "headers": dict(response.headers),
                 "body": text,
             }
+            if tool_context is not None:
+                from modules.tools.http_evidence_capture import capture_http_exchange, raw_request_authentication_mode
+                from modules.tools.memory import (
+                    _get_database_store,
+                    _operation_id,
+                    _operation_output_root,
+                    active_credential_task,
+                )
+
+                task = active_credential_task(_get_database_store(), _operation_id())
+                if task is not None:
+                    try:
+                        result["capture_ref"] = capture_http_exchange(
+                            _operation_output_root(), task_uid=task.task_uid, credential_id="",
+                            method=method, url=url, headers=headers or {}, body=body, response=result.copy(),
+                            authentication_mode=raw_request_authentication_mode(url, headers or {}),
+                            tool_use_id=tool_context.tool_use["toolUseId"],
+                        )
+                    except OSError:
+                        # Preserve the observed exchange so output repair does not require another request.
+                        result["capture_error"] = "durable_capture_unavailable"
+            return result
 
 
 # Keep canonical schema values while accepting common casing variants at the runtime boundary.

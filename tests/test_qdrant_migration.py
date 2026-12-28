@@ -66,7 +66,11 @@ def test_migration_refuses_unsafe_or_unavailable_source(legacy, failure):
     assert (legacy / "meta.json").read_bytes() == original
 
 
-def test_active_client_lock_prevents_migration(legacy):
+def test_active_client_lock_prevents_migration(legacy, monkeypatch):
+    # timeout=0 makes the contended Lock fail on its first attempt instead of
+    # retrying for portalocker.utils.DEFAULT_TIMEOUT (5s); the holding lock below
+    # is uncontended, so timeout=0 is harmless there.
+    monkeypatch.setattr("portalocker.utils.DEFAULT_TIMEOUT", 0)
     with portalocker.Lock(str(legacy / ".lock"), mode="a", flags=portalocker.LOCK_EX | portalocker.LOCK_NB):
         with pytest.raises(portalocker.exceptions.LockException):
             migrate_unnamed_collection(legacy)

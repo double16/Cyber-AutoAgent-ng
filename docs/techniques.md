@@ -243,6 +243,14 @@ Phases advertise `technique_contexts` in structured planning metadata. Recommend
 The existing `produces_hypotheses` flag and finding-validation task kind supply compatible contexts for
 older plans; phase names and numbers never imply a context. Module phase contracts may fix contexts.
 
+Credential handling is a narrow exception. Tasks marked `credential_provisioning` in structured recovery
+metadata, and tasks whose controller credential-access grant includes
+`establish_credential_authenticated_context`, `capture_browser_authenticated_context`, or
+`record_authentication_flow`, receive no technique binding, trigger matching, or use evaluation;
+authentication workers likewise receive no `get_technique` tool. Detection uses structured metadata
+only — never task titles or objective prose. Other authenticated work, including
+`authenticated_http_request`-only and `credential_rotation` tasks, remains eligible.
+
 Techniques advertise natural-language trigger conditions and generic lookup requests. Trusted modules
 may also provide `technique_signals.py` with `detect(text)` and `sanitize(text)` functions. The web
 adapter recognizes structurally valid compact JWT/JWE candidates, including ordinary URL encoding,

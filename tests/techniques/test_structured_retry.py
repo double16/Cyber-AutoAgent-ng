@@ -13,7 +13,7 @@ class Decision(BaseModel):
     result: str
 
 
-@pytest.mark.parametrize("outcome", ["success", "recovered", "exhausted", "capacity", "unknown", "invalid"])
+@pytest.mark.parametrize("outcome", ["success", "recovered", "exhausted", "capacity", "unknown", "invalid", "repetition"])
 def test_structured_recovery_is_bounded_and_scoped(monkeypatch, outcome):
     agent = SimpleNamespace(messages=[{"role": "user", "content": [{"text": "Original"}]}],
                             model=SimpleNamespace(_cyber_llm_role="technique_judge", config={"model_id": "fixture"}))
@@ -23,9 +23,11 @@ def test_structured_recovery_is_bounded_and_scoped(monkeypatch, outcome):
         agent.messages.append({"role": "assistant", "content": [{"text": "partial"}]})
         if outcome == "invalid":
             raise ValueError("Invalid contract")
-        if outcome == "success" or (outcome == "recovered" and len(calls) == 2):
+        if outcome == "success" or (outcome in {"recovered", "repetition"} and len(calls) == 2):
             return "complete"
         error = MaxTokensReachedException("Truncated")
+        if outcome == "repetition":
+            error.max_token_classification = SimpleNamespace(kind="output_repetition")
         error.native_finalization_messages = list(agent.messages)
         raise error
     monkeypatch.setattr(structured_retry, "invoke_structured", invoke)
@@ -36,14 +38,14 @@ def test_structured_recovery_is_bounded_and_scoped(monkeypatch, outcome):
         output_ceiling=4096 if outcome == "capacity" else 16384,
     ))
     monkeypatch.setattr(structured_retry, "retained_finalization_prompt", lambda *args: "Retained evidence")
-    if outcome in {"success", "recovered"}:
+    if outcome in {"success", "recovered", "repetition"}:
         assert structured_retry.invoke_technique_structured(agent, "Full input", Decision, investigate=True) == "complete"
     else:
         with pytest.raises(ValueError if outcome == "invalid" else RuntimeError):
             structured_retry.invoke_technique_structured(agent, "Full input", Decision, investigate=True)
-    assert len(calls) == (2 if outcome in {"recovered", "exhausted"} else 1)
+    assert len(calls) == (2 if outcome in {"recovered", "exhausted", "repetition"} else 1)
     if len(calls) == 2:
-        assert calls[1][2] == 8192
+        assert calls[1][2] == (4096 if outcome == "repetition" else 8192)
         assert calls[1][1]["investigate"] is False
         assert "Retained evidence" in calls[1][0]
     assert invocation_output_tokens("technique_judge") is None

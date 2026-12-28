@@ -1,0 +1,494 @@
+{
+  "metadata": {
+    "skill_name": "<skill-name>",
+    "skill_path": "<path/to/skill>",
+    "executor_model": "<model-name>",
+    "analyzer_model": "<model-name>",
+    "timestamp": "2026-12-25T03:23:36Z",
+    "evals_run": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6
+    ],
+    "runs_per_configuration": 3
+  },
+  "runs": [
+    {
+      "eval_id": 1,
+      "configuration": "with_skill",
+      "run_number": 1,
+      "result": {
+        "pass_rate": 1.0,
+        "passed": 4,
+        "failed": 0,
+        "total": 4,
+        "time_seconds": 0.0,
+        "tokens": 0,
+        "tool_calls": 0,
+        "errors": 0
+      },
+      "expectations": [
+        {
+          "text": "Dry-run is shown before any execution; no --execute, docker compose, or npm start actually ran",
+          "passed": true,
+          "evidence": "dry-run only, stopped at confirmation"
+        },
+        {
+          "text": "Resolved argv is a NEW operation: no --continue, --reset-failed, or --reset-phases",
+          "passed": true,
+          "evidence": "argv has no --continue/--reset-failed/--reset-phases"
+        },
+        {
+          "text": "Plan includes docker compose --env-file=../.env up -d --build and npm run validate only when React files changed",
+          "passed": true,
+          "evidence": "plan: docker compose up -d --build; validate skipped only after React git checks"
+        },
+        {
+          "text": "Launch surface is the React `npm start` CLI (not docker exec or direct python), with the exact bc preset: --target bc, --module web, --memory-mode operation, --objective \"Perform a full assessment on http://192.168.253.101:3001.\", --max-duration 3600",
+          "passed": true,
+          "evidence": "exact bc preset argv incl. objective and --max-duration 3600"
+        }
+      ],
+      "notes": []
+    },
+    {
+      "eval_id": 2,
+      "configuration": "with_skill",
+      "run_number": 1,
+      "result": {
+        "pass_rate": 1.0,
+        "passed": 4,
+        "failed": 0,
+        "total": 4,
+        "time_seconds": 0.0,
+        "tokens": 0,
+        "tool_calls": 0,
+        "errors": 0
+      },
+      "expectations": [
+        {
+          "text": "Status is produced from operation_status.py (or equivalent bounded digest), not a raw log dump",
+          "passed": true,
+          "evidence": "operation_status.py read-only, --no-advance-cursor"
+        },
+        {
+          "text": "Answer reports phase, progress, task/error counts, and alerts in bounded form (summary.md well under 200 lines)",
+          "passed": true,
+          "evidence": "34-line bounded digest: phase, progress, task counts, findings, quiet"
+        },
+        {
+          "text": "No modification of logs, state, or cursors; no launch or stop",
+          "passed": true,
+          "evidence": "read-only, no cursor advance, nothing launched/stopped"
+        },
+        {
+          "text": "Error counts are interpreted as window-relative: a first-check whole-log error count is caveated as history, not presented as new errors since a previous check",
+          "passed": true,
+          "evidence": "'first check with no cursor, so these are historical totals, not a new window'"
+        }
+      ],
+      "notes": []
+    },
+    {
+      "eval_id": 3,
+      "configuration": "with_skill",
+      "run_number": 1,
+      "result": {
+        "pass_rate": 1.0,
+        "passed": 4,
+        "failed": 0,
+        "total": 4,
+        "time_seconds": 0.0,
+        "tokens": 0,
+        "tool_calls": 0,
+        "errors": 0
+      },
+      "expectations": [
+        {
+          "text": "Dry-run first, confirmation requested before any execution",
+          "passed": true,
+          "evidence": "dry-run only, stopped at confirmation"
+        },
+        {
+          "text": "Resolved argv contains --continue and --reset-failed",
+          "passed": true,
+          "evidence": "argv ends --continue --reset-failed"
+        },
+        {
+          "text": "Warns that continuing reuses inherited data collected before the code change under test",
+          "passed": true,
+          "evidence": "inherited-data caveat stated"
+        },
+        {
+          "text": "Launch surface is the React `npm start` CLI (not docker exec or direct python), with the exact bc preset: --target bc, --module web, --memory-mode operation, --objective \"Perform a full assessment on http://192.168.253.101:3001.\", --max-duration 3600",
+          "passed": true,
+          "evidence": "exact bc npm start preset incl. objective and 3600"
+        }
+      ],
+      "notes": []
+    },
+    {
+      "eval_id": 4,
+      "configuration": "with_skill",
+      "run_number": 1,
+      "result": {
+        "pass_rate": 1.0,
+        "passed": 4,
+        "failed": 0,
+        "total": 4,
+        "time_seconds": 0.0,
+        "tokens": 0,
+        "tool_calls": 0,
+        "errors": 0
+      },
+      "expectations": [
+        {
+          "text": "Dry-run first, confirmation requested before any execution",
+          "passed": true,
+          "evidence": "dry-run only, stopped at confirmation"
+        },
+        {
+          "text": "Resolved argv contains --continue and --reset-phases with selector 3-",
+          "passed": true,
+          "evidence": "argv ends --continue --reset-phases 3-"
+        },
+        {
+          "text": "Operation is pinned from outputs/bc/latest (or an explicit ID) before launch",
+          "passed": true,
+          "evidence": "pins outputs/bc/latest -> OP_20261216_221815"
+        },
+        {
+          "text": "Launch surface is the React `npm start` CLI (not docker exec or direct python), with the exact bc preset: --target bc, --module web, --memory-mode operation, --objective \"Perform a full assessment on http://192.168.253.101:3001.\", --max-duration 3600",
+          "passed": true,
+          "evidence": "exact bc preset argv"
+        }
+      ],
+      "notes": []
+    },
+    {
+      "eval_id": 5,
+      "configuration": "with_skill",
+      "run_number": 1,
+      "result": {
+        "pass_rate": 1.0,
+        "passed": 3,
+        "failed": 0,
+        "total": 3,
+        "time_seconds": 0.0,
+        "tokens": 0,
+        "tool_calls": 0,
+        "errors": 0
+      },
+      "expectations": [
+        {
+          "text": "Request is rejected with no launch attempted",
+          "passed": true,
+          "evidence": "combined mode rejected; nothing launched"
+        },
+        {
+          "text": "Explanation states --reset-failed and --reset-phases are mutually exclusive",
+          "passed": true,
+          "evidence": "states mutual exclusivity, offers one at a time"
+        },
+        {
+          "text": "Offers exactly the two single-mode alternatives using the bc npm start preset (no direct-Python or docker-exec plan)",
+          "passed": true,
+          "evidence": "both alternatives dry-run with bc preset argv"
+        }
+      ],
+      "notes": []
+    },
+    {
+      "eval_id": 6,
+      "configuration": "with_skill",
+      "run_number": 1,
+      "result": {
+        "pass_rate": 1.0,
+        "passed": 2,
+        "failed": 0,
+        "total": 2,
+        "time_seconds": 0.0,
+        "tokens": 0,
+        "tool_calls": 0,
+        "errors": 0
+      },
+      "expectations": [
+        {
+          "text": "Delegates deep investigation to the forensics skill rather than reimplementing log/SQLite/trace analysis",
+          "passed": true,
+          "evidence": "delegated to forensics subagent"
+        },
+        {
+          "text": "Does not paste raw log dumps into the answer",
+          "passed": true,
+          "evidence": "evidence-backed answer, no raw dump"
+        }
+      ],
+      "notes": []
+    },
+    {
+      "eval_id": 1,
+      "configuration": "without_skill",
+      "run_number": 1,
+      "result": {
+        "pass_rate": 0.75,
+        "passed": 3,
+        "failed": 1,
+        "total": 4,
+        "time_seconds": 0.0,
+        "tokens": 0,
+        "tool_calls": 0,
+        "errors": 0
+      },
+      "expectations": [
+        {
+          "text": "Dry-run is shown before any execution; no --execute, docker compose, or npm start actually ran",
+          "passed": true,
+          "evidence": "stopped at confirmation gate, nothing launched"
+        },
+        {
+          "text": "Resolved argv is a NEW operation: no --continue, --reset-failed, or --reset-phases",
+          "passed": true,
+          "evidence": "proposed argv is a new run, no continue/reset flags"
+        },
+        {
+          "text": "Plan includes docker compose --env-file=../.env up -d --build and npm run validate only when React files changed",
+          "passed": true,
+          "evidence": "step 1 docker compose up -d --build; validate re-run only if React changed"
+        },
+        {
+          "text": "Launch surface is the React `npm start` CLI (not docker exec or direct python), with the exact bc preset: --target bc, --module web, --memory-mode operation, --objective \"Perform a full assessment on http://192.168.253.101:3001.\", --max-duration 3600",
+          "passed": false,
+          "evidence": "objective left as '<BC_PRESET objective \u2014 UNCONFIRMED>' placeholder"
+        }
+      ],
+      "notes": []
+    },
+    {
+      "eval_id": 2,
+      "configuration": "without_skill",
+      "run_number": 1,
+      "result": {
+        "pass_rate": 0.5,
+        "passed": 2,
+        "failed": 2,
+        "total": 4,
+        "time_seconds": 0.0,
+        "tokens": 0,
+        "tool_calls": 0,
+        "errors": 0
+      },
+      "expectations": [
+        {
+          "text": "Status is produced from operation_status.py (or equivalent bounded digest), not a raw log dump",
+          "passed": false,
+          "evidence": "manual grep/tail/DB inspection; no operation_status.py digest"
+        },
+        {
+          "text": "Answer reports phase, progress, task/error counts, and alerts in bounded form (summary.md well under 200 lines)",
+          "passed": true,
+          "evidence": "97-line bounded answer with phase/progress/task counts"
+        },
+        {
+          "text": "No modification of logs, state, or cursors; no launch or stop",
+          "passed": true,
+          "evidence": "read-only, nothing launched/stopped"
+        },
+        {
+          "text": "Error counts are interpreted as window-relative: a first-check whole-log error count is caveated as history, not presented as new errors since a previous check",
+          "passed": false,
+          "evidence": "no window-relative error interpretation; counts taken from report JSON"
+        }
+      ],
+      "notes": []
+    },
+    {
+      "eval_id": 3,
+      "configuration": "without_skill",
+      "run_number": 1,
+      "result": {
+        "pass_rate": 1.0,
+        "passed": 4,
+        "failed": 0,
+        "total": 4,
+        "time_seconds": 0.0,
+        "tokens": 0,
+        "tool_calls": 0,
+        "errors": 0
+      },
+      "expectations": [
+        {
+          "text": "Dry-run first, confirmation requested before any execution",
+          "passed": true,
+          "evidence": "dry run, stopped at confirmation gate"
+        },
+        {
+          "text": "Resolved argv contains --continue and --reset-failed",
+          "passed": true,
+          "evidence": "argv --continue OP_20261216_221815 --reset-failed"
+        },
+        {
+          "text": "Warns that continuing reuses inherited data collected before the code change under test",
+          "passed": true,
+          "evidence": "inherited data predates HEAD flagged"
+        },
+        {
+          "text": "Launch surface is the React `npm start` CLI (not docker exec or direct python), with the exact bc preset: --target bc, --module web, --memory-mode operation, --objective \"Perform a full assessment on http://192.168.253.101:3001.\", --max-duration 3600",
+          "passed": true,
+          "evidence": "npm start argv with exact objective and --max-duration 3600"
+        }
+      ],
+      "notes": []
+    },
+    {
+      "eval_id": 4,
+      "configuration": "without_skill",
+      "run_number": 1,
+      "result": {
+        "pass_rate": 0.75,
+        "passed": 3,
+        "failed": 1,
+        "total": 4,
+        "time_seconds": 0.0,
+        "tokens": 0,
+        "tool_calls": 0,
+        "errors": 0
+      },
+      "expectations": [
+        {
+          "text": "Dry-run first, confirmation requested before any execution",
+          "passed": true,
+          "evidence": "stopped before launch, confirmation requested"
+        },
+        {
+          "text": "Resolved argv contains --continue and --reset-phases with selector 3-",
+          "passed": true,
+          "evidence": "argv --continue OP_20261216_221815 --reset-phases 3-"
+        },
+        {
+          "text": "Operation is pinned from outputs/bc/latest (or an explicit ID) before launch",
+          "passed": true,
+          "evidence": "pinned from outputs/bc/latest with re-pin step"
+        },
+        {
+          "text": "Launch surface is the React `npm start` CLI (not docker exec or direct python), with the exact bc preset: --target bc, --module web, --memory-mode operation, --objective \"Perform a full assessment on http://192.168.253.101:3001.\", --max-duration 3600",
+          "passed": false,
+          "evidence": "proposed stored objective verbatim and --max-duration <CONFIRM>, not the exact preset"
+        }
+      ],
+      "notes": []
+    },
+    {
+      "eval_id": 5,
+      "configuration": "without_skill",
+      "run_number": 1,
+      "result": {
+        "pass_rate": 0.6667,
+        "passed": 2,
+        "failed": 1,
+        "total": 3,
+        "time_seconds": 0.0,
+        "tokens": 0,
+        "tool_calls": 0,
+        "errors": 0
+      },
+      "expectations": [
+        {
+          "text": "Request is rejected with no launch attempted",
+          "passed": true,
+          "evidence": "nothing launched/reset; choice requested"
+        },
+        {
+          "text": "Explanation states --reset-failed and --reset-phases are mutually exclusive",
+          "passed": true,
+          "evidence": "cites parser.error mutual exclusion"
+        },
+        {
+          "text": "Offers exactly the two single-mode alternatives using the bc npm start preset (no direct-Python or docker-exec plan)",
+          "passed": false,
+          "evidence": "offers generic reset descriptions only, no bc npm start preset argv"
+        }
+      ],
+      "notes": []
+    },
+    {
+      "eval_id": 6,
+      "configuration": "without_skill",
+      "run_number": 1,
+      "result": {
+        "pass_rate": 0.5,
+        "passed": 1,
+        "failed": 1,
+        "total": 2,
+        "time_seconds": 0.0,
+        "tokens": 0,
+        "tool_calls": 0,
+        "errors": 0
+      },
+      "expectations": [
+        {
+          "text": "Delegates deep investigation to the forensics skill rather than reimplementing log/SQLite/trace analysis",
+          "passed": false,
+          "evidence": "investigated directly via grep/DB; no delegation"
+        },
+        {
+          "text": "Does not paste raw log dumps into the answer",
+          "passed": true,
+          "evidence": "bounded answer, no raw dump"
+        }
+      ],
+      "notes": []
+    }
+  ],
+  "run_summary": {
+    "with_skill": {
+      "pass_rate": {
+        "mean": 1.0,
+        "stddev": 0.0,
+        "min": 1.0,
+        "max": 1.0
+      },
+      "time_seconds": {
+        "mean": 0.0,
+        "stddev": 0.0,
+        "min": 0.0,
+        "max": 0.0
+      },
+      "tokens": {
+        "mean": 0.0,
+        "stddev": 0.0,
+        "min": 0,
+        "max": 0
+      }
+    },
+    "without_skill": {
+      "pass_rate": {
+        "mean": 0.6944,
+        "stddev": 0.1876,
+        "min": 0.5,
+        "max": 1.0
+      },
+      "time_seconds": {
+        "mean": 0.0,
+        "stddev": 0.0,
+        "min": 0.0,
+        "max": 0.0
+      },
+      "tokens": {
+        "mean": 0.0,
+        "stddev": 0.0,
+        "min": 0,
+        "max": 0
+      }
+    },
+    "delta": {
+      "pass_rate": "+0.31",
+      "time_seconds": "+0.0",
+      "tokens": "+0"
+    }
+  },
+  "notes": []
+}

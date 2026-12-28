@@ -51,6 +51,13 @@ export interface Config {
   modelId: string;
   /** Vector embedding model for semantic memory and evaluation */
   embeddingModel?: string;
+  llmApiBase?: string;
+  llmApiKey?: string;
+  embeddingProvider?: string;
+  embeddingApiBase?: string;
+  embeddingApiKey?: string;
+  embeddingDimensions?: number | null;
+
   /** Quality evaluation model for assessment validation */
   evaluationModel?: string;
   /** Swarm tool coordination model */
@@ -234,6 +241,12 @@ export interface Config {
   langfusePromptLabel?: string; // Prompt label (production, staging, dev)
   langfusePromptCacheTTL?: number; // Cache TTL in seconds
 
+  // Phoenix Observability Settings
+  phoenixObservability?: boolean; // Enable Phoenix trace export (opt-in, disabled by default)
+  phoenixHost?: string; // Phoenix base URL used by the app
+  phoenixProjectName?: string; // Project name stamped onto traces (openinference.project.name)
+  phoenixApiKey?: string; // Optional API key for authenticated Phoenix deployments
+
   // Evaluation Settings
   autoEvaluation: boolean; // Enable automatic evaluation after operations
   evaluationBatchSize?: number; // Number of items per evaluation batch
@@ -345,11 +358,18 @@ const deploymentDefaults = getDeploymentDefaults();
 
 export const defaultConfig: Config = {
   // Model Provider Settings
-  modelProvider: 'bedrock',
-  modelId: 'global.anthropic.claude-opus-4-5-20251101-v1:0',
-  embeddingModel: 'amazon.titan-embed-text-v2:0',
-  evaluationModel: 'us.anthropic.claude-sonnet-4-5-20250929-v1:0',
-  swarmModel: 'us.anthropic.claude-sonnet-4-5-20250929-v1:0',
+  modelProvider: (process.env.CYBER_AGENT_PROVIDER || 'bedrock') as Config['modelProvider'],
+  modelId: process.env.CYBER_AGENT_LLM_MODEL || 'global.anthropic.claude-opus-4-5-20251101-v1:0',
+  embeddingModel: process.env.CYBER_AGENT_EMBEDDING_MODEL || 'amazon.titan-embed-text-v2:0',
+  llmApiBase: process.env.CYBER_AGENT_LLM_API_BASE,
+  llmApiKey: process.env.CYBER_AGENT_LLM_API_KEY,
+  embeddingProvider: process.env.CYBER_AGENT_EMBEDDING_PROVIDER,
+  embeddingApiBase: process.env.CYBER_AGENT_EMBEDDING_API_BASE,
+  embeddingApiKey: process.env.CYBER_AGENT_EMBEDDING_API_KEY,
+  embeddingDimensions: Number(process.env.CYBER_AGENT_EMBEDDING_DIMENSIONS) || undefined,
+
+  evaluationModel: process.env.CYBER_AGENT_EVALUATION_MODEL || process.env.CYBER_AGENT_LLM_MODEL || 'us.anthropic.claude-sonnet-4-5-20250929-v1:0',
+  swarmModel: process.env.CYBER_AGENT_SWARM_MODEL || process.env.CYBER_AGENT_LLM_MODEL || 'us.anthropic.claude-sonnet-4-5-20250929-v1:0',
   temperature: 0.5,
   awsRegion: process.env.AWS_REGION || 'us-east-1',
   awsBearerToken: process.env.AWS_BEARER_TOKEN_BEDROCK,
@@ -448,6 +468,12 @@ export const defaultConfig: Config = {
   enableLangfusePrompts: deploymentDefaults.observabilityDefault || false,
   langfusePromptLabel: 'production',
   langfusePromptCacheTTL: 300,
+
+  // Phoenix observability settings - opt-in, disabled by default everywhere
+  phoenixObservability: false,
+  phoenixHost: process.env.PHOENIX_HOST || deploymentDefaults.phoenixHost || '',
+  phoenixProjectName: process.env.PHOENIX_PROJECT_NAME || 'cyber-autoagent',
+  phoenixApiKey: process.env.PHOENIX_API_KEY,
 
   // Evaluation Settings - deployment-aware defaults  
   autoEvaluation: deploymentDefaults.evaluationDefault || false, // Smart defaults based on deployment mode

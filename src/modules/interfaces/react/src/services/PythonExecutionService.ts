@@ -778,6 +778,12 @@ export class PythonExecutionService extends EventEmitter {
           AZURE_API_VERSION: config.azureApiVersion,
           OPENAI_API_VERSION: config.azureApiVersion 
         } : {}),
+        ...(config.llmApiBase !== undefined ? { CYBER_AGENT_LLM_API_BASE: String(config.llmApiBase ?? '') } : {}),
+        ...(config.llmApiKey !== undefined ? { CYBER_AGENT_LLM_API_KEY: String(config.llmApiKey ?? '') } : {}),
+        ...(config.embeddingProvider !== undefined ? { CYBER_AGENT_EMBEDDING_PROVIDER: String(config.embeddingProvider ?? '') } : {}),
+        ...(config.embeddingApiBase !== undefined ? { CYBER_AGENT_EMBEDDING_API_BASE: String(config.embeddingApiBase ?? '') } : {}),
+        ...(config.embeddingApiKey !== undefined ? { CYBER_AGENT_EMBEDDING_API_KEY: String(config.embeddingApiKey ?? '') } : {}),
+        ...(config.embeddingDimensions !== undefined ? { CYBER_AGENT_EMBEDDING_DIMENSIONS: String(config.embeddingDimensions ?? '') } : {}),
         ...(config.embeddingModel ? { CYBER_AGENT_EMBEDDING_MODEL: config.embeddingModel } : {}),
         ...(config.maxTokens ? { MAX_TOKENS: String(config.maxTokens) } : {}),
         ...(config.temperature !== undefined ? { CYBER_AGENT_TEMPERATURE: String(config.temperature) } : {}),
@@ -815,6 +821,13 @@ export class PythonExecutionService extends EventEmitter {
           LANGFUSE_SECRET_KEY: config.langfuseSecretKey || '',
           LANGFUSE_PROMPT_LABEL: config.langfusePromptLabel || '',
           LANGFUSE_PROMPT_CACHE_TTL: String(config.langfusePromptCacheTTL || '')
+        }),
+        // Phoenix observability settings from config (opt-in)
+        ENABLE_PHOENIX: config.phoenixObservability ? 'true' : 'false',
+        ...(config.phoenixObservability && {
+          PHOENIX_HOST: config.phoenixHost || '',
+          PHOENIX_PROJECT_NAME: config.phoenixProjectName || '',
+          PHOENIX_API_KEY: config.phoenixApiKey || ''
         }),
         // Evaluation settings when auto-evaluation is enabled
         ...(config.autoEvaluation && {

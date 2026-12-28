@@ -294,6 +294,9 @@ name: {tool_name}
 # COMMAND LINE PROGRAMS
 
 These are command-line programs invoked through the **shell** tool.
+They are not native/MCP tool names for invoke_authenticated_tool. Inspect the help below
+for header/cookie file options. An unavailable authentication adapter does not mean the
+program cannot authenticate; prepare_mapping_authentication provides private runtime files.
 """
             for shell_command in shell_commands:
                 if specific_tool and shell_command != keywords[0]:

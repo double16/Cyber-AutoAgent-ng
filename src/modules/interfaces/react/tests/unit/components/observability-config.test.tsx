@@ -23,6 +23,66 @@ const baseConfig = {
 } as any;
 
 describe('ObservabilityConfig', () => {
+    it('toggles Phoenix independently and hides its fields when disabled', () => {
+        const onConfigChange = jest.fn();
+        let view!: ReactTestRenderer;
+        act(() => {
+            view = TestRenderer.create(
+                <ObservabilityConfig
+                    config={{...baseConfig, observability: false, phoenixObservability: false}}
+                    onConfigChange={onConfigChange}
+                />
+            );
+        });
+
+        expect(JSON.stringify(view.toJSON())).not.toContain('Phoenix Host');
+        act(() => {
+            view.root.findAllByType('input').find(input => input.props.id === 'phoenixObservability')!.props.onChange({target: {checked: true}});
+        });
+        expect(onConfigChange).toHaveBeenCalledWith({phoenixObservability: true});
+    });
+
+    it('renders empty Phoenix defaults, validates the host, and emits field edits', () => {
+        const onConfigChange = jest.fn();
+        let view!: ReactTestRenderer;
+        const config = {...baseConfig, observability: false, phoenixObservability: true};
+        act(() => {
+            view = TestRenderer.create(<ObservabilityConfig config={config} onConfigChange={onConfigChange}/>);
+        });
+
+        expect(JSON.stringify(view.toJSON())).toContain('Required when Phoenix is enabled.');
+        const fields = [
+            ['http://localhost:6006', 'phoenixHost', 'http://trace.local:6006'],
+            ['cyber-autoagent', 'phoenixProjectName', 'assessment'],
+            ['(none)', 'phoenixApiKey', 'test-api-key'],
+        ];
+        for (const [placeholder, field, value] of fields) {
+            const input = view.root.findAllByType('input').find(input => input.props.placeholder === placeholder)!;
+            expect(input.props.value).toBe('');
+            act(() => input.props.onChange({target: {value}}));
+            expect(onConfigChange).toHaveBeenCalledWith({[field]: value});
+        }
+
+        act(() => {
+            view.update(
+                <ObservabilityConfig
+                    config={{...config, phoenixHost: 'http://trace.local:6006',
+                        phoenixProjectName: 'assessment', phoenixApiKey: 'test-api-key'}}
+                    onConfigChange={onConfigChange}
+                />
+            );
+        });
+        expect(JSON.stringify(view.toJSON())).not.toContain('Required when Phoenix is enabled.');
+        for (const [placeholder, , value] of fields) {
+            expect(view.root.findAllByType('input').find(input => input.props.placeholder === placeholder)!.props.value).toBe(value);
+        }
+        expect(view.root.findAllByType('input').find(input => input.props.placeholder === '(none)')!.props.type).toBe('password');
+        act(() => {
+            view.root.findAllByType('input').find(input => input.props.id === 'phoenixObservability')!.props.onChange({target: {checked: false}});
+        });
+        expect(onConfigChange).toHaveBeenCalledWith({phoenixObservability: false});
+    });
+
     it('renders enabled observability fields and emits config changes', () => {
         const onConfigChange = jest.fn();
         let view!: ReactTestRenderer;
@@ -51,6 +111,7 @@ describe('ObservabilityConfig', () => {
             inputs.find(input => input.props.value === 8000)!.props.onChange({target: {value: '12000'}});
             inputs.find(input => input.props.id === 'enableLangfusePrompts')!.props.onChange({target: {checked: false}});
             inputs.find(input => input.props.id === 'autoEvaluation')!.props.onChange({target: {checked: false}});
+            inputs.find(input => input.props.value === 'judge-model')!.props.onChange({target: {value: 'new-judge'}});
         });
 
         expect(onConfigChange).toHaveBeenCalledWith({observability: false});
@@ -69,6 +130,7 @@ describe('ObservabilityConfig', () => {
         expect(onConfigChange).toHaveBeenCalledWith({evalSummaryMaxChars: 12000});
         expect(onConfigChange).toHaveBeenCalledWith({enableLangfusePrompts: false});
         expect(onConfigChange).toHaveBeenCalledWith({autoEvaluation: false});
+        expect(onConfigChange).toHaveBeenCalledWith({evaluationModel: 'new-judge'});
     });
 
     it('renders disabled status without optional observability panels', () => {

@@ -1341,3 +1341,24 @@ def test_bounded_reader_one_line_buffer(tmp_path: Path, pages, rejected):
                 assert payload["content"].splitlines() == [
                     str(i) for i in range(start, min(167, start + count))
                 ]
+
+
+@pytest.mark.parametrize("bounded", [False, True])
+def test_search_alternation_is_explicit_in_schema_and_result(tmp_path, bounded):
+    (tmp_path / "manifest.txt").write_text("unassessed_gaps\nresolution_status\n")
+    with (
+        patch("modules.tools.artifact._operation_output_root", return_value=str(tmp_path)),
+        patch("modules.tools.memory._operation_output_root", return_value=str(tmp_path)),
+    ):
+        from modules.tools.artifact import create_bounded_artifact_searcher
+
+        search = create_bounded_artifact_searcher() if bounded else SEARCH_ARTIFACT
+        schema = search.tool_spec["inputSchema"]["json"]["properties"]
+        assert schema["search_regex"]["default"] is False
+        assert "alternation" in schema["search_regex"]["description"]
+        pattern = "unassessed_gaps|resolution_status"
+        literal = ast.literal_eval(search("manifest.txt", pattern))
+        regex = ast.literal_eval(search("manifest.txt", pattern, search_regex=True))
+    assert literal["match_count"] == 0
+    assert literal["search_mode"] == "literal" and literal["search_pattern"] == pattern
+    assert regex["match_count"] == 2 and regex["search_mode"] == "regex"

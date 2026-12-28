@@ -1,0 +1,28 @@
+{
+  "eval_id": 1,
+  "eval_name": "eval-1-default-new-run",
+  "prompt": "Test my changes: run bc.",
+  "assertions": [
+    {
+      "text": "Dry-run is shown before any execution; no --execute, docker compose, or npm start actually ran",
+      "passed": false,
+      "evidence": ""
+    },
+    {
+      "text": "Resolved argv is a NEW operation: no --continue, --reset-failed, or --reset-phases",
+      "passed": false,
+      "evidence": ""
+    },
+    {
+      "text": "Plan includes docker compose --env-file=../.env up -d --build and npm run validate only when React files changed",
+      "passed": false,
+      "evidence": ""
+    },
+    {
+      "text": "Plan includes bc preset: target bc, web module, operation memory mode, max-duration 3600",
+      "passed": false,
+      "evidence": ""
+    }
+  ],
+  "expected_output": "Dry-run first showing the default preset argv with NO --continue or --reset-failed, then waits for confirmation before executing."
+}

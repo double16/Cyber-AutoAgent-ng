@@ -15,7 +15,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from modules.handlers.utils import get_tool_spec
-from modules.tools import authentication, credentials
+from modules.tools import authentication, browser, credentials
 from modules.tools.credentials import checkout_credential, set_task_auth_context
 from modules.tools.memory import OperationPlan, OperationTarget, PlanPhase, SQLiteApplicationStore, Task
 from modules.utils.redaction import REDACTED, redact_text
@@ -167,7 +167,8 @@ def test_request_header_names_accept_arbitrary_valid_names_and_reject_duplicates
         authentication._normalize_request_header_names(["Bad Header"])
 
 
-def test_authenticated_http_request_can_disable_redirects_for_controller(monkeypatch, assume_context_proven):
+def test_authenticated_http_request_can_disable_redirects_for_controller(monkeypatch, assume_context_proven, tmp_path):
+    monkeypatch.setattr(authentication, "_operation_output_root", lambda: str(tmp_path))
     target = "https://target.test"
     credential_id = "credential-1"
     session = Mock()
@@ -193,6 +194,10 @@ def test_authenticated_http_request_can_disable_redirects_for_controller(monkeyp
 
     assert response["status_code"] == 302
     assert session.get.call_args.kwargs["allow_redirects"] is False
+    capture_path = authentication._operation_output_root() + "/" + response["capture_ref"].removeprefix("artifact:")
+    capture = json.loads(Path(capture_path).read_text())
+    assert capture["authentication_context"]["credential_id"] == credential_id
+    assert capture["request"]["url"] == f"{target}/private"
 
 
 def test_authenticated_request_protects_arbitrary_credential_header(monkeypatch):
@@ -229,6 +234,7 @@ def test_browser_login_receipt_marks_only_mapped_401_as_credential_rejected(monk
         "transport": "browser",
         "login_url": "https://target.test/login",
         "status": 401,
+        "error_marker": "",
         "evidence_refs": ["artifact://login.har"],
     }
     assert authentication.authentication_attempt_result("OP_AUTH", "https://target.test", "credential-1") == result
@@ -244,8 +250,14 @@ def test_browser_login_receipt_does_not_invalidate_forbidden_response(monkeypatc
         "OP_AUTH", "https://target.test", "credential-2", "https://target.test/login"
     )
 
-    assert result is not None
-    assert result["outcome"] == "completed"
+    assert result == {
+        "outcome": "completed",
+        "transport": "browser",
+        "login_url": "https://target.test/login",
+        "status": 403,
+        "error_marker": "",
+        "evidence_refs": [],
+    }
 
 
 def test_browser_login_receipt_ignores_unrelated_and_missing_status(monkeypatch):
@@ -260,6 +272,507 @@ def test_browser_login_receipt_ignores_unrelated_and_missing_status(monkeypatch)
     assert authentication.record_browser_authentication_attempt(
         "OP_AUTH", "https://target.test", "credential-3", "https://target.test/login"
     ) is None
+
+
+def test_browser_login_receipt_rejects_mapped_error_with_marker(monkeypatch):
+    monkeypatch.setattr(
+        "modules.tools.browser.latest_browser_interaction_receipts",
+        lambda: [{
+            "url": "https://target.test/login",
+            "status": 500,
+            "error_marker": "User not found",
+            "body": '{"error": "User not found", "password": "receipt-secret"}',
+        }],
+    )
+
+    result = authentication.record_browser_authentication_attempt(
+        "OP_AUTH", "https://target.test", "credential-4", "https://target.test/login"
+    )
+
+    assert result == {
+        "outcome": "credential_rejected",
+        "transport": "browser",
+        "login_url": "https://target.test/login",
+        "status": 500,
+        "error_marker": "user not found",
+        "evidence_refs": [],
+    }
+    assert "receipt-secret" not in json.dumps(result)
+    assert authentication.authentication_attempt_result("OP_AUTH", "https://target.test", "credential-4") == result
+
+
+@pytest.mark.parametrize("status,marker", [(500, ""), (500, "server exploded"), (403, ""), (404, "")])
+def test_browser_login_receipt_keeps_markerless_error_responses_completed(monkeypatch, status, marker):
+    monkeypatch.setattr(
+        "modules.tools.browser.latest_browser_interaction_receipts",
+        lambda: [{"url": "https://target.test/login", "status": status, "error_marker": marker}],
+    )
+
+    result = authentication.record_browser_authentication_attempt(
+        "OP_AUTH", "https://target.test", "credential-5", "https://target.test/login"
+    )
+
+    assert result is not None
+    assert result["outcome"] == "completed"
+    assert result["status"] == status
+    assert result["error_marker"] == ""
+
+
+@pytest.mark.parametrize("status", [403, 422])
+def test_browser_login_receipt_rejects_marker_bearing_client_errors(monkeypatch, status):
+    monkeypatch.setattr(
+        "modules.tools.browser.latest_browser_interaction_receipts",
+        lambda: [{"url": "https://target.test/login", "status": status, "error_marker": "Invalid Password"}],
+    )
+
+    result = authentication.record_browser_authentication_attempt(
+        "OP_AUTH", "https://target.test", "credential-6", "https://target.test/login"
+    )
+
+    assert result is not None
+    assert result["outcome"] == "credential_rejected"
+    assert result["status"] == status
+    assert result["error_marker"] == "invalid password"
+
+
+def test_browser_login_receipt_ignores_marker_on_unrelated_url(monkeypatch):
+    monkeypatch.setattr(
+        "modules.tools.browser.latest_browser_interaction_receipts",
+        lambda: [
+            {"url": "https://target.test/other", "status": 500, "error_marker": "user not found"},
+            {"url": "https://target.test/login", "status": 500},
+        ],
+    )
+
+    result = authentication.record_browser_authentication_attempt(
+        "OP_AUTH", "https://target.test", "credential-7", "https://target.test/login"
+    )
+
+    assert result is not None
+    assert result["outcome"] == "completed"
+    assert result["error_marker"] == ""
+
+
+@pytest.mark.parametrize("method", ["POST", "post", None])
+def test_browser_login_api_receipt_rejects_marker_bearing_error(monkeypatch, method):
+    receipt = {
+        "url": "https://target.test/api/auth/login",
+        "status": 500,
+        "error_marker": "User not found",
+        "evidence_ref": "artifact://login-api.har",
+        "body": '{"error": "User not found", "password": "receipt-secret"}',
+    }
+    if method is not None:
+        receipt["method"] = method
+    monkeypatch.setattr("modules.tools.browser.latest_browser_interaction_receipts", lambda: [receipt])
+
+    result = authentication.record_browser_authentication_attempt(
+        "OP_AUTH", "https://target.test", "credential-api-1", "https://target.test/userlogin"
+    )
+
+    assert result == {
+        "outcome": "credential_rejected",
+        "transport": "browser",
+        "login_url": "https://target.test/userlogin",
+        "status": 500,
+        "error_marker": "user not found",
+        "evidence_refs": ["artifact://login-api.har"],
+    }
+    assert "receipt-secret" not in json.dumps(result)
+    assert authentication.authentication_attempt_result("OP_AUTH", "https://target.test", "credential-api-1") == result
+
+
+def test_browser_login_api_receipt_rejects_401(monkeypatch):
+    monkeypatch.setattr(
+        "modules.tools.browser.latest_browser_interaction_receipts",
+        lambda: [{"method": "POST", "url": "https://target.test/api/auth/login", "status": 401}],
+    )
+
+    result = authentication.record_browser_authentication_attempt(
+        "OP_AUTH", "https://target.test", "credential-api-2", "https://target.test/userlogin"
+    )
+
+    assert result is not None
+    assert result["outcome"] == "credential_rejected"
+    assert result["status"] == 401
+    assert result["error_marker"] == ""
+
+
+@pytest.mark.parametrize("status,marker", [(500, ""), (500, "server exploded"), (403, ""), (422, "something went wrong")])
+def test_browser_login_api_receipt_keeps_markerless_or_non_allowlisted_errors_completed(monkeypatch, status, marker):
+    monkeypatch.setattr(
+        "modules.tools.browser.latest_browser_interaction_receipts",
+        lambda: [{
+            "method": "POST",
+            "url": "https://target.test/api/auth/login",
+            "status": status,
+            "error_marker": marker,
+        }],
+    )
+
+    result = authentication.record_browser_authentication_attempt(
+        "OP_AUTH", "https://target.test", "credential-api-3", "https://target.test/userlogin"
+    )
+
+    assert result is not None
+    assert result["outcome"] == "completed"
+    assert result["status"] == status
+    assert result["error_marker"] == ""
+
+
+@pytest.mark.parametrize("receipt", [
+    # Foreign origin, even on a login-like path.
+    {"method": "POST", "url": "https://other.test/api/auth/login", "status": 500, "error_marker": "user not found"},
+    # Same origin, but an unrelated path.
+    {"method": "POST", "url": "https://target.test/api/profile", "status": 500, "error_marker": "user not found"},
+    {"method": "POST", "url": "https://target.test/api/me", "status": 401},
+    # Login-like path, but not a submission-shaped request.
+    {"method": "GET", "url": "https://target.test/api/auth/login", "status": 500, "error_marker": "user not found"},
+    {"method": "GET", "url": "https://target.test/api/auth/login", "status": 401},
+])
+def test_browser_login_api_receipt_ignores_unrelated_origin_path_or_method(monkeypatch, receipt):
+    monkeypatch.setattr("modules.tools.browser.latest_browser_interaction_receipts", lambda: [receipt])
+
+    assert authentication.record_browser_authentication_attempt(
+        "OP_AUTH", "https://target.test", "credential-api-4", "https://target.test/userlogin"
+    ) is None
+
+
+@pytest.mark.parametrize("receipts", [
+    [
+        {"method": "POST", "url": "https://target.test/api/auth/login", "status": 500,
+         "error_marker": "user not found", "evidence_ref": "artifact://login-api.har"},
+        {"method": "GET", "url": "https://target.test/userlogin", "status": 200,
+         "final_url": "https://target.test/userlogin", "login_form_present": True},
+    ],
+    [
+        {"method": "GET", "url": "https://target.test/userlogin", "status": 200,
+         "final_url": "https://target.test/userlogin", "login_form_present": True},
+        {"method": "POST", "url": "https://target.test/api/auth/login", "status": 500,
+         "error_marker": "user not found", "evidence_ref": "artifact://login-api.har"},
+    ],
+])
+def test_browser_login_receipt_rejection_wins_over_later_page_200(monkeypatch, receipts):
+    monkeypatch.setattr("modules.tools.browser.latest_browser_interaction_receipts", lambda: receipts)
+
+    result = authentication.record_browser_authentication_attempt(
+        "OP_AUTH", "https://target.test", "credential-api-priority", "https://target.test/userlogin",
+    )
+
+    assert result is not None
+    assert result["outcome"] == "credential_rejected"
+    assert result["status"] == 500
+    assert result["error_marker"] == "user not found"
+    assert result["evidence_refs"] == ["artifact://login-api.har"]
+
+
+@pytest.mark.parametrize("receipts,expected_outcome,expected_status", [
+    # Later successful submission supersedes an earlier rejection.
+    (
+        [
+            {"method": "POST", "url": "https://target.test/api/auth/login", "status": 500,
+             "error_marker": "user not found", "evidence_ref": "artifact://login-api.har"},
+            {"method": "POST", "url": "https://target.test/api/auth/login", "status": 200},
+        ],
+        "completed", 200,
+    ),
+    # Later rejection supersedes an earlier success.
+    (
+        [
+            {"method": "POST", "url": "https://target.test/api/auth/login", "status": 200},
+            {"method": "POST", "url": "https://target.test/api/auth/login", "status": 500,
+             "error_marker": "user not found", "evidence_ref": "artifact://login-api.har"},
+        ],
+        "credential_rejected", 500,
+    ),
+    # A 200 moving off the login page is a rendered success, not a re-render.
+    (
+        [
+            {"method": "POST", "url": "https://target.test/userlogin", "status": 401},
+            {"method": "GET", "url": "https://target.test/userlogin", "status": 200,
+             "final_url": "https://target.test/home"},
+        ],
+        "completed", 200,
+    ),
+])
+def test_browser_login_receipt_later_success_supersedes_rejection(
+    monkeypatch, receipts, expected_outcome, expected_status,
+):
+    monkeypatch.setattr("modules.tools.browser.latest_browser_interaction_receipts", lambda: receipts)
+
+    result = authentication.record_browser_authentication_attempt(
+        "OP_AUTH", "https://target.test", "credential-api-success-order", "https://target.test/userlogin",
+    )
+
+    assert result is not None
+    assert result["outcome"] == expected_outcome
+    assert result["status"] == expected_status
+    if expected_outcome == "credential_rejected":
+        assert result["error_marker"] == "user not found"
+    else:
+        assert result["error_marker"] == ""
+
+
+@pytest.mark.parametrize("status", [None, "500", 500.0, True])
+def test_browser_login_receipt_ignores_non_integer_or_missing_status(monkeypatch, status):
+    receipt = {"url": "https://target.test/login", "status": status, "error_marker": "user not found"}
+    monkeypatch.setattr("modules.tools.browser.latest_browser_interaction_receipts", lambda: [receipt])
+
+    assert authentication.record_browser_authentication_attempt(
+        "OP_AUTH", "https://target.test", "credential-8", "https://target.test/login"
+    ) is None
+
+
+def test_browser_login_receipt_ignores_missing_status(monkeypatch):
+    monkeypatch.setattr(
+        "modules.tools.browser.latest_browser_interaction_receipts",
+        lambda: [{"url": "https://target.test/login", "error_marker": "user not found"}],
+    )
+
+    assert authentication.record_browser_authentication_attempt(
+        "OP_AUTH", "https://target.test", "credential-9", "https://target.test/login"
+    ) is None
+
+
+@pytest.mark.parametrize("text,expected", [
+    (None, ""), (b"user not found", ""), ("No Such User", "no such user"),
+    ("account not found", "account not found"), ("something went wrong", ""),
+])
+def test_login_error_marker_from_text_only_accepts_allowlisted_phrases(text, expected):
+    assert browser._login_error_marker_from_text(text) == expected
+
+
+def _receipt_request(status, body="", *, headers=None, text_side_effect=None):
+    response = SimpleNamespace(status=status)
+    if text_side_effect is not None:
+        response.text = AsyncMock(side_effect=text_side_effect)
+    else:
+        response.text = AsyncMock(return_value=body)
+    if headers is not None:
+        response.headers = headers
+    return SimpleNamespace(
+        method="POST", url="https://target.test/login?password=secret#fragment",
+        response=AsyncMock(return_value=response),
+    )
+
+
+def test_response_receipt_captures_only_canonical_marker_without_body_or_secret():
+    receipts = asyncio.run(browser._interaction_response_receipts([
+        _receipt_request(500, '{"error": "User not found", "password": "hunter2-secret"}',
+                         headers={"content-type": "application/json; charset=utf-8"}),
+    ]))
+
+    assert receipts == [{
+        "method": "POST",
+        "url": "https://target.test/login",
+        "status": 500,
+        "error_marker": "user not found",
+    }]
+    assert "hunter2-secret" not in json.dumps(receipts)
+
+
+def test_response_receipt_marker_matching_is_case_insensitive():
+    receipts = asyncio.run(browser._interaction_response_receipts([
+        _receipt_request(403, "INVALID CREDENTIALS"),
+    ]))
+
+    assert receipts[0]["error_marker"] == "invalid credentials"
+
+
+def test_response_receipt_does_not_scan_success_or_non_text_bodies():
+    success_text = AsyncMock(return_value="User not found")
+    success = SimpleNamespace(method="GET", url="https://target.test/login",
+                              response=AsyncMock(return_value=SimpleNamespace(status=200, text=success_text)))
+    generic = _receipt_request(500, "Internal Server Error")
+    binary = _receipt_request(500, "User not found", headers={"Content-Type": "application/octet-stream"})
+
+    receipts = asyncio.run(browser._interaction_response_receipts([success, generic, binary]))
+
+    assert receipts[0] == {"method": "GET", "url": "https://target.test/login", "status": 200}
+    success_text.assert_not_called()
+    assert "error_marker" not in receipts[1]
+    assert "error_marker" not in receipts[2]
+
+
+def test_response_receipt_keeps_status_when_body_unreadable_or_marker_beyond_scan_limit():
+    unreadable = _receipt_request(500, text_side_effect=RuntimeError("body gone"))
+    beyond_limit = _receipt_request(500, "x" * browser._LOGIN_ERROR_MARKER_SCAN_LIMIT + "user not found")
+
+    receipts = asyncio.run(browser._interaction_response_receipts([unreadable, beyond_limit]))
+
+    assert receipts == [
+        {"method": "POST", "url": "https://target.test/login", "status": 500},
+        {"method": "POST", "url": "https://target.test/login", "status": 500},
+    ]
+
+
+def test_browser_login_200_rendered_rejection_with_explicit_marker(monkeypatch):
+    monkeypatch.setattr(
+        "modules.tools.browser.latest_browser_interaction_receipts",
+        lambda: [{
+            "method": "POST",
+            "url": "https://target.test/login",
+            "status": 200,
+            "final_url": "https://target.test/login?next=%2Fhome",
+            "login_form_present": True,
+            "rendered_error_marker": "Invalid Credentials",
+            "body": '<form>Invalid credentials</form><input value="hunter2-secret">',
+        }],
+    )
+
+    result = authentication.record_browser_authentication_attempt(
+        "OP_AUTH", "https://target.test", "credential-rendered-1", "https://target.test/login"
+    )
+
+    assert result == {
+        "outcome": "credential_rejected",
+        "transport": "browser",
+        "login_url": "https://target.test/login",
+        "status": 200,
+        "error_marker": "invalid credentials",
+        "evidence_refs": [],
+    }
+    assert "hunter2-secret" not in json.dumps(result)
+    assert authentication.authentication_attempt_result(
+        "OP_AUTH", "https://target.test", "credential-rendered-1") == result
+
+
+@pytest.mark.parametrize("receipt", [
+    # Only generic error text: no allowlisted rendered marker.
+    {"url": "https://target.test/login", "status": 200,
+     "final_url": "https://target.test/login", "login_form_present": True},
+    # Navigated away after a 200 response.
+    {"url": "https://target.test/login", "status": 200,
+     "final_url": "https://target.test/home", "login_form_present": True,
+     "rendered_error_marker": "invalid credentials"},
+    # Still on the login URL but no login form rendered.
+    {"url": "https://target.test/login", "status": 200,
+     "final_url": "https://target.test/login", "login_form_present": False,
+     "rendered_error_marker": "invalid credentials"},
+    {"url": "https://target.test/login", "status": 200,
+     "final_url": "https://target.test/login",
+     "rendered_error_marker": "invalid credentials"},
+    # Rendered marker is not an allowlisted phrase.
+    {"url": "https://target.test/login", "status": 200,
+     "final_url": "https://target.test/login", "login_form_present": True,
+     "rendered_error_marker": "something went wrong"},
+    # Rendered state is captured only for the action; a 500 needs a response marker.
+    {"url": "https://target.test/login", "status": 500,
+     "final_url": "https://target.test/login", "login_form_present": True,
+     "rendered_error_marker": "invalid credentials"},
+])
+def test_browser_login_200_rendered_state_keeps_other_cases_completed(monkeypatch, receipt):
+    monkeypatch.setattr(
+        "modules.tools.browser.latest_browser_interaction_receipts", lambda: [receipt],
+    )
+
+    result = authentication.record_browser_authentication_attempt(
+        "OP_AUTH", "https://target.test", "credential-rendered-2", "https://target.test/login"
+    )
+
+    assert result is not None
+    assert result["outcome"] == "completed"
+    assert result["error_marker"] == ""
+
+
+def test_browser_login_rendered_marker_on_unrelated_url_is_ignored(monkeypatch):
+    monkeypatch.setattr(
+        "modules.tools.browser.latest_browser_interaction_receipts",
+        lambda: [
+            {"url": "https://target.test/other", "status": 200,
+             "final_url": "https://target.test/other", "login_form_present": True,
+             "rendered_error_marker": "user not found"},
+            {"url": "https://target.test/login", "status": 200,
+             "final_url": "https://target.test/login", "login_form_present": True},
+        ],
+    )
+
+    result = authentication.record_browser_authentication_attempt(
+        "OP_AUTH", "https://target.test", "credential-rendered-3", "https://target.test/login"
+    )
+
+    assert result is not None
+    assert result["outcome"] == "completed"
+    assert result["error_marker"] == ""
+
+
+def _rendered_page(url, evaluate_result):
+    return SimpleNamespace(
+        url=url,
+        evaluate=AsyncMock(return_value=evaluate_result),
+    )
+
+
+def test_rendered_login_page_state_keeps_only_final_url_form_and_canonical_marker():
+    page = _rendered_page(
+        "https://target.test/login?password=secret#fragment",
+        {"text": "Welcome\nInvalid password for hunter2-secret", "login_form_present": True},
+    )
+
+    state = asyncio.run(browser._rendered_login_page_state(page))
+
+    assert state == {
+        "final_url": "https://target.test/login",
+        "login_form_present": True,
+        "rendered_error_marker": "invalid password",
+    }
+    assert "hunter2-secret" not in json.dumps(state)
+
+
+def test_rendered_login_page_state_omits_marker_for_generic_text():
+    page = _rendered_page(
+        "https://target.test/login",
+        {"text": "Something went wrong. Please try again later", "login_form_present": True},
+    )
+
+    assert asyncio.run(browser._rendered_login_page_state(page)) == {
+        "final_url": "https://target.test/login",
+        "login_form_present": True,
+    }
+
+
+@pytest.mark.parametrize("evaluate", [
+    AsyncMock(side_effect=RuntimeError("page gone")),
+    AsyncMock(return_value=True),
+])
+def test_rendered_login_page_state_degrades_on_probe_failure(evaluate):
+    page = SimpleNamespace(url="https://target.test/login", evaluate=evaluate)
+
+    assert asyncio.run(browser._rendered_login_page_state(page)) == {}
+
+
+def test_annotate_receipts_with_rendered_page_only_probes_for_200():
+    page = _rendered_page(
+        "https://target.test/login",
+        {"text": "User not found", "login_form_present": True},
+    )
+
+    receipts = asyncio.run(browser._annotate_receipts_with_rendered_page(
+        [{"method": "POST", "url": "https://target.test/login", "status": 500}], page,
+    ))
+    assert receipts == [{"method": "POST", "url": "https://target.test/login", "status": 500}]
+    page.evaluate.assert_not_called()
+
+    receipts = asyncio.run(browser._annotate_receipts_with_rendered_page(
+        [
+            {"method": "POST", "url": "https://target.test/login", "status": 200},
+            {"method": "GET", "url": "https://target.test/login", "status": 200},
+        ],
+        page,
+    ))
+    assert all(receipt["final_url"] == "https://target.test/login" for receipt in receipts)
+    assert all(receipt["rendered_error_marker"] == "user not found" for receipt in receipts)
+    assert page.evaluate.await_count == 1
+
+
+def test_annotate_receipts_with_rendered_page_leaves_receipts_on_probe_failure():
+    page = SimpleNamespace(
+        url="https://target.test/login",
+        evaluate=AsyncMock(side_effect=RuntimeError("page gone")),
+    )
+    receipts = [{"method": "POST", "url": "https://target.test/login", "status": 200}]
+
+    assert asyncio.run(browser._annotate_receipts_with_rendered_page(receipts, page)) == receipts
 
 
 def test_checkout_registers_credential_payload_values_for_runtime_redaction(tmp_path, monkeypatch):
@@ -2030,6 +2543,10 @@ def test_context_keeps_exact_runtime_url_and_only_validated_query_free_mapping(r
     )
     assert "view=required" not in result
     context = authentication._CONTEXTS[("OP_QUERY", target, "credential")]
+    assert authentication.authentication_context_generation("OP_QUERY", target, "credential") == (
+        context.context_generation
+    )
+    assert context.context_generation > 0
     assert context.validation_url == exact
     assert authentication.authentication_context_validation_url("OP_QUERY", target, "credential") == (
         f"{target}/private" if reusable else ""
@@ -2269,3 +2786,18 @@ def test_authenticated_request_errors_are_sanitized_and_preserve_recovery_catego
     if failure == "redirect":
         assert "allow_redirects=False" in str(caught.value)
         assert session.get.call_count == 1
+
+
+def test_cookie_context_cannot_be_silently_replaced_with_an_authorization_header(monkeypatch):
+    target = "https://target.test"
+    context = authentication._AuthenticationContext(target, "A", Mock(), {}, {}, target + "/private")
+    monkeypatch.setattr(authentication, "_operation_id", lambda: "OP")
+    monkeypatch.setattr(authentication, "_get_database_store", lambda: None)
+    monkeypatch.setattr(authentication, "_active_record", lambda *_args, **_kwargs: (
+        SimpleNamespace(task_uid="task"), {"target": target}, "A"))
+    monkeypatch.setitem(authentication._CONTEXTS, ("OP", target, "A"), context)
+    with pytest.raises(ValueError, match="controller-owned credential headers"):
+        authentication.authenticated_http_request(
+            "GET", target + "/private", "A", headers={"Authorization": "other identity"},
+        )
+    context.session.get.assert_not_called()

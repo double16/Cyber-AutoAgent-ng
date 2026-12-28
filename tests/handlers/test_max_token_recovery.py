@@ -4,6 +4,7 @@ import json
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
 from strands.types.exceptions import MaxTokensReachedException
 
 from modules.config.models.agent_profiles import (
@@ -181,6 +182,7 @@ def test_json_agent_workflow_adaptation_recovery():
     workflow._log_workflow = MagicMock()
     workflow._record_max_token_exhaustion = MagicMock()
     workflow._emit_workflow_activity = MagicMock()
+    workflow._emit_workflow_event = MagicMock()
     workflow._json_max_token_retry_prompt = lambda prompt, kind: f"RETRY {prompt}"
 
     # Verify task_creator defaults
@@ -239,6 +241,7 @@ def test_plan_critic_max_tokens_reduction_and_retry():
     workflow._log_workflow = MagicMock()
     workflow._record_max_token_exhaustion = MagicMock()
     workflow._emit_workflow_activity = MagicMock()
+    workflow._emit_workflow_event = MagicMock()
     workflow._json_max_token_retry_prompt = lambda prompt, kind: f"RETRY {prompt}"
 
     # Verify plan_critic initial reasoning level is LOW.
@@ -298,6 +301,7 @@ def test_active_low_reasoning_max_tokens_retries_with_reasoning_disabled():
     workflow._log_workflow = MagicMock()
     workflow._record_max_token_exhaustion = MagicMock()
     workflow._emit_workflow_activity = MagicMock()
+    workflow._emit_workflow_event = MagicMock()
     workflow._json_max_token_retry_prompt = lambda prompt, kind: f"RETRY {prompt}"
 
     attempt_reasoning_levels = []
@@ -348,6 +352,7 @@ def test_non_reasoning_max_tokens_boost_and_retry():
     workflow._log_workflow = MagicMock()
     workflow._record_max_token_exhaustion = MagicMock()
     workflow._emit_workflow_activity = MagicMock()
+    workflow._emit_workflow_event = MagicMock()
     workflow._json_max_token_retry_prompt = lambda prompt, kind: f"RETRY {prompt}"
 
     # taxonomy_annotator has reasoning NONE and max_tokens 4096
@@ -382,3 +387,40 @@ def test_non_reasoning_max_tokens_boost_and_retry():
     assert invocation_output_tokens("taxonomy_annotator") is None
     # Recovery never changes the shared profile.
     assert registry.get_settings("taxonomy_annotator").max_tokens == 4096
+
+
+def test_native_output_repetition_uses_failed_output_not_reasoning():
+    from modules.handlers.max_token_recovery import attach_native_output_failure
+
+    error = RuntimeError("length")
+    output = '["ev:registry:E1", "ev:registry:E2", "ev:registry:E3"]\n' * 200
+    attach_native_output_failure(error, {"content": [
+        {"text": output}, {"reasoningContent": {"reasoningText": {"text": "A short decision"}}},
+    ]}, {"outputTokens": 9216})
+    assert error.max_token_classification.kind == "output_repetition"
+    assert error.max_token_classification.is_reasoning_induced is False
+    assert error.native_failure_stage == "finalization"
+    assert len(error.max_token_failure_snapshot.partial_output) < 4100
+    assert error.max_token_failure_snapshot.usage == {"outputTokens": 9216}
+
+
+@pytest.mark.parametrize("content,expected", [
+    ([], "output_truncation"),
+    ([{"text": "incomplete output"}], "output_truncation"),
+    ([{"reasoningContent": {"reasoningText": {"text": "Reasoning only"}}}], "reasoning_exhaustion"),
+])
+def test_native_failure_without_repetition(content, expected):
+    from modules.handlers.max_token_recovery import attach_native_output_failure
+
+    error = RuntimeError("length")
+    attach_native_output_failure(error, {"content": content}, {})
+    assert error.max_token_classification.kind == expected
+
+
+def test_native_truncated_json_array_repetition():
+    from modules.handlers.max_token_recovery import attach_native_output_failure
+
+    error = RuntimeError("length")
+    output = '{"decision":"inconclusive","refs":[' + '"ev:registry:E1",' * 100 + '"ev:reg'
+    attach_native_output_failure(error, {"content": [{"text": output}]}, {})
+    assert error.max_token_classification.kind == "output_repetition"

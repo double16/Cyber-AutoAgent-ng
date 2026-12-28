@@ -107,3 +107,17 @@ const router = <Route path="/x" element={<Q/>}/>;
 """)
     definition = next(entry for entry in result["route_links"][0]["definitions"] if entry["symbol"] == "helper")
     assert definition["unresolved_request_declarations"]
+
+
+def test_formdata_file_part_retains_only_explicit_metadata():
+    result = extract_client_requests('''
+const body = new FormData();
+const selected = new File(["x"], "source.txt");
+body.append("upload", selected, "submitted.txt");
+fetch("/upload", {method: "POST", body});
+''')
+    usage = result["operations"][0]["request_usage"]
+    field = usage["body"]["fields"][0]
+    assert field["name"] == "upload"
+    assert field["part_type"] == "file"
+    assert field["filename"] == "submitted.txt"

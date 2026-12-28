@@ -254,12 +254,15 @@ def align_litellm_defaults(
     for key in ("memory_llm", "evaluation_llm", "swarm_llm"):
         cfg = defaults.get(key)
         if isinstance(cfg, MemoryLLMConfig):
-            cfg.model_id = "ollama/llama3.2:3b" if embed_override and embed_override.startswith("ollama/") else llm_cfg.model_id
+            cfg.model_id = llm_cfg.model_id
             cfg.provider = ModelProvider.LITELLM
             cfg.parameters["temperature"] = cfg.temperature
             cfg.parameters["max_tokens"] = cfg.max_tokens
         elif isinstance(cfg, LLMConfig):
-            cfg.model_id = llm_cfg.model_id
+            override_name = {
+                "evaluation_llm": "CYBER_AGENT_EVALUATION_MODEL", "swarm_llm": "CYBER_AGENT_SWARM_MODEL",
+            }[key]
+            cfg.model_id = env_reader.get(override_name) or llm_cfg.model_id
             cfg.provider = ModelProvider.LITELLM
             # Align swarm output cap to primary llm to avoid premature max_tokens stops
             if key == "swarm_llm":

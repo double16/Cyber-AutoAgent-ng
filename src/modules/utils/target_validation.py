@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
+import httpx
+
 from modules.tools.memory import OperationTarget
 
 PreflightStatus = Literal["pass", "fail", "skip"]
@@ -74,11 +76,13 @@ class TargetValidator:
         resolver: Callable[..., Sequence[tuple[Any, ...]]] = socket.getaddrinfo,
         socket_factory: Callable[..., socket.socket] = socket.socket,
         access_checker: Callable[[str, int], bool] = os.access,
+        http_client_factory: Callable[..., Any] = httpx.Client,
     ) -> None:
         self.timeout_seconds = timeout_seconds
         self.resolver = resolver
         self.socket_factory = socket_factory
         self.access_checker = access_checker
+        self.http_client_factory = http_client_factory
 
     def validate(self, target: Any) -> TargetValidationResult:
         """Validate one target, returning a result instead of raising probe errors."""
@@ -141,6 +145,8 @@ class TargetValidator:
         value: str,
         target_type: str,
     ) -> TargetValidationResult:
+        if urlsplit(value.strip()).scheme.lower() in {"http", "https"}:
+            return self._validate_http(target_id, value, target_type)
         checks: list[str] = []
         resolved_addresses: tuple[str, ...] = ()
         try:
@@ -190,6 +196,31 @@ class TargetValidator:
             "pass",
             tuple(checks),
             resolved_addresses=resolved_addresses,
+        )
+
+    def _validate_http(self, target_id: str, value: str, target_type: str) -> TargetValidationResult:
+        """Require HTTP headers without downloading bodies or following redirects."""
+        addresses: tuple[str, ...] = ()
+        try:
+            endpoint = self._parse_endpoint(value)
+            try:
+                addresses = self._resolved_addresses(
+                    self.resolver(endpoint.host, endpoint.port, socket.AF_UNSPEC, socket.SOCK_STREAM)
+                )
+            except OSError:
+                pass  # A configured proxy may resolve the target remotely.
+            with self.http_client_factory(
+                timeout=self.timeout_seconds, verify=False, trust_env=True, follow_redirects=False
+            ) as client:
+                with client.stream("GET", value.strip()):
+                    pass
+        except (httpx.HTTPError, OSError, ValueError) as error:
+            return TargetValidationResult(
+                target_id, value, target_type, "fail", ("http_get",),
+                f"HTTP GET failed: {error}", addresses,
+            )
+        return TargetValidationResult(
+            target_id, value, target_type, "pass", ("http_get",), resolved_addresses=addresses,
         )
 
     @staticmethod

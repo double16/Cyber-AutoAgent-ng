@@ -99,6 +99,7 @@ def test_production_inventory_pipeline_preserves_contract_through_activation(cap
     }})
     store.store_task("OP_AUTH", task)
     frozen_hash = task.acceptance.manifest_hash
+    store.reset_interrupted_tasks("OP_AUTH")
     active = controller._activate_task(task)
     assert active.recovery_context["phase_task_contract"]["execution_owner"] == "controller"
     binding = active.recovery_context["http_comparison_contract"]
@@ -215,6 +216,7 @@ def test_explicit_assertions_recheck_prerequisite_digests(capture_case, tmp_path
         task.acceptance, manifest_hash="", basis=replace(task.acceptance.basis, snapshot_hash=digest),
     ))
     store.store_task("OP_AUTH", task)
+    store.reset_interrupted_tasks("OP_AUTH")
     active = controller._activate_task(task)
     # Freeze the original proof, then replace it before execution. Matching packets cannot restore that proof.
     proof.write_text("Changed proof")

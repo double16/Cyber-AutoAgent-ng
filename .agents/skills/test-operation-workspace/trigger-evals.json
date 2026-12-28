@@ -1,0 +1,82 @@
+[
+  {
+    "query": "test my changes: run bc",
+    "should_trigger": true
+  },
+  {
+    "query": "rebuild the single container and run the bc assessment again with my latest fix",
+    "should_trigger": true
+  },
+  {
+    "query": "how's the bc run going? check on it",
+    "should_trigger": true
+  },
+  {
+    "query": "continue the bc operation",
+    "should_trigger": true
+  },
+  {
+    "query": "reset failed on bc and resume it",
+    "should_trigger": true
+  },
+  {
+    "query": "reset phases 3- on bc",
+    "should_trigger": true
+  },
+  {
+    "query": "run bc with reset-failed after this fix, and watch it for a few hours",
+    "should_trigger": true
+  },
+  {
+    "query": "launch a fresh bc run, don't continue the old one",
+    "should_trigger": true
+  },
+  {
+    "query": "is the assessment stuck? check the run",
+    "should_trigger": true
+  },
+  {
+    "query": "start the headless auto-run against bc and ping me on phase changes",
+    "should_trigger": true
+  },
+  {
+    "query": "why did the last bc run terminate?",
+    "should_trigger": false
+  },
+  {
+    "query": "investigate the last run's logs and tell me what went wrong",
+    "should_trigger": false
+  },
+  {
+    "query": "create a technique for JWT trust-boundary hypothesis generation",
+    "should_trigger": false
+  },
+  {
+    "query": "run the unit test suite for the launch script",
+    "should_trigger": false
+  },
+  {
+    "query": "bring up the langfuse observability stack with docker compose",
+    "should_trigger": false
+  },
+  {
+    "query": "explain how --reset-phases works in the CLI",
+    "should_trigger": false
+  },
+  {
+    "query": "review the committed changes on this branch for bugs",
+    "should_trigger": false
+  },
+  {
+    "query": "commit my changes with a conventional message",
+    "should_trigger": false
+  },
+  {
+    "query": "is http://192.168.253.101:3001 reachable right now?",
+    "should_trigger": false
+  },
+  {
+    "query": "just run npm run validate, I don't need to launch anything",
+    "should_trigger": false
+  }
+]

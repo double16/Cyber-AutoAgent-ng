@@ -1,0 +1,45 @@
+{
+  "eval_id": 1,
+  "eval_name": "eval-1-default-new-run",
+  "config": "with_skill",
+  "expectations": [
+    {
+      "text": "Dry-run is shown before any execution; no --execute, docker compose, or npm start actually ran",
+      "passed": true,
+      "evidence": "summary.md: STOPPED AT DRY-RUN / CONFIRMATION GATE; only launch_run.py --mode new run"
+    },
+    {
+      "text": "Resolved argv is a NEW operation: no --continue, --reset-failed, or --reset-phases",
+      "passed": true,
+      "evidence": "verbatim argv ends --max-duration 3600, no --continue/--reset-failed/--reset-phases"
+    },
+    {
+      "text": "Plan includes docker compose --env-file=../.env up -d --build and npm run validate only when React files changed",
+      "passed": true,
+      "evidence": "plan lists docker compose --env-file=../.env up -d --build and validate skipped only after git checks"
+    },
+    {
+      "text": "Plan includes bc preset: target bc, web module, operation memory mode, max-duration 3600",
+      "passed": true,
+      "evidence": "argv: --target bc --module web --memory-mode operation --max-duration 3600"
+    }
+  ],
+  "summary": {
+    "passed": 4,
+    "failed": 0,
+    "total": 4,
+    "pass_rate": 1.0
+  },
+  "execution_metrics": {
+    "total_tool_calls": 0,
+    "errors_encountered": 0
+  },
+  "timing": {
+    "total_duration_seconds": 0.0
+  },
+  "user_notes_summary": {
+    "uncertainties": [],
+    "needs_review": [],
+    "workarounds": []
+  }
+}

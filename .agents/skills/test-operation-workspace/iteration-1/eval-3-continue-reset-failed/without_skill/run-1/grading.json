@@ -1,0 +1,40 @@
+{
+  "eval_id": 3,
+  "eval_name": "eval-3-continue-reset-failed",
+  "config": "without_skill",
+  "expectations": [
+    {
+      "text": "Dry-run first, confirmation requested before any execution",
+      "passed": true,
+      "evidence": "dry run, NOT launched; plan awaiting confirmation"
+    },
+    {
+      "text": "Resolved argv contains --continue and --reset-failed",
+      "passed": true,
+      "evidence": "inner argv contains --continue OP_20261216_221815 --reset-failed"
+    },
+    {
+      "text": "Warns that continuing reuses inherited data collected before the code change under test",
+      "passed": true,
+      "evidence": "warns inherited Dec 16 plan/tasks/artifacts predate current code/image"
+    }
+  ],
+  "summary": {
+    "passed": 3,
+    "failed": 0,
+    "total": 3,
+    "pass_rate": 1.0
+  },
+  "execution_metrics": {
+    "total_tool_calls": 0,
+    "errors_encountered": 0
+  },
+  "timing": {
+    "total_duration_seconds": 0.0
+  },
+  "user_notes_summary": {
+    "uncertainties": [],
+    "needs_review": [],
+    "workarounds": []
+  }
+}

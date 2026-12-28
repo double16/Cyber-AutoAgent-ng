@@ -10,8 +10,37 @@ from modules.techniques.triggers import RecommendationContext, phase_contexts, s
 
 logger = logging.getLogger(__name__)
 
+# Credential-establishing and flow-recording tools whose tasks are handled by
+# controller-owned credential flows rather than technique guidance.
+_TECHNIQUE_EXCLUDED_CREDENTIAL_TOOL_NAMES = frozenset({
+    "establish_credential_authenticated_context",
+    "capture_browser_authenticated_context",
+    "record_authentication_flow",
+})
+
+
+def techniques_excluded_for_task(task) -> bool:
+    """Whether structured task metadata excludes technique guidance.
+
+    Uses controller-owned metadata only, never task title or objective prose:
+    true for credential-provisioning tasks, or when credential tool selection
+    grants an establish, capture, or record tool. Tasks without
+    ``recovery_context`` are treated as ordinary tasks.
+    """
+
+    context = getattr(task, "recovery_context", None) or {}
+    if isinstance(context, dict):
+        conditional = context.get("conditional_phase", {})
+        if isinstance(conditional, dict) and conditional.get("kind") == "credential_provisioning":
+            return True
+    from modules.tools.optional_tool_selection import credential_optional_tool_names
+
+    return bool(set(credential_optional_tool_names(task)) & _TECHNIQUE_EXCLUDED_CREDENTIAL_TOOL_NAMES)
+
 
 def bind_task_techniques(runtime, plan, task, tools):
+    if techniques_excluded_for_task(task):
+        return tools
     service = getattr(runtime, "technique_service", None)
     if service is None:
         return tools
@@ -78,11 +107,17 @@ def current_publication_context(task, operation_id):
 
 
 def evaluate_task_techniques(runtime, task, reason, outcomes, *, plan=None) -> None:
+    if techniques_excluded_for_task(task):
+        return
     service = getattr(runtime, "technique_service", None)
     if service is None:
         return
     try:
-        from modules.tools.artifact import create_bounded_artifact_reader, resolve_operation_artifact_path
+        from modules.tools.artifact import (
+            create_bounded_artifact_reader,
+            create_bounded_artifact_searcher,
+            resolve_operation_artifact_path,
+        )
 
         references = set(task.evidence)
         for outcome in outcomes or []:
@@ -106,6 +141,10 @@ def evaluate_task_techniques(runtime, task, reason, outcomes, *, plan=None) -> N
                         max_reads_per_artifact=2,
                         max_lines_per_read=200,
                         max_output_chars=8000,
+                    ),
+                    create_bounded_artifact_searcher(
+                        max_searches=4, allowed_artifact_refs=available,
+                        max_searches_per_artifact=2, max_output_chars=8000,
                     )
                 ]
                 if available

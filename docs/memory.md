@@ -172,8 +172,10 @@ An applied migration must never be edited; add the next numbered file instead.
 
 Before writable workflow state is initialized, the application runs SQLite `PRAGMA integrity_check`. If the existing
 database is unreadable or fails that check, it preserves timestamped `cyber_autoagent.corrupt-*.db` forensic copies
-and any SQLite `-wal`, `-shm`, or `-journal` sidecars. It then attempts SQLite's native `.recover` command and
-validates the recovered database before installing it. If recovery fails, the application starts with a fresh migrated
+and any SQLite `-wal`, `-shm`, or `-journal` sidecars. It then attempts recovery by dumping the database with Python's
+`sqlite3` module (no external `sqlite3` executable is required) and validates the recovered database before installing
+it. Sidecars that vanish during the forensic copy are tolerated, and a per-store recovery budget prevents repeated
+live failures from producing duplicate backups. If recovery fails, the application starts with a fresh migrated
 database; the preserved files remain available for operator-led forensic recovery.
 
 At assessment finalization, SQLite appends one metrics row per provider/model. Continued operations retain earlier
@@ -250,6 +252,10 @@ them with a purpose-built, reviewed process.
 | `QDRANT_COLLECTION` | `cyber_autoagent_memories` | Semantic-memory collection name. Unset, empty, or whitespace-only values use the Python default. |
 | `CYBER_AGENT_OUTPUT_DIR` | `./outputs` | Parent of the local `qdrant` directory and operation outputs. |
 | `CYBER_AGENT_EMBEDDING_MODEL` | provider default | Embedding model used for Qdrant vectors. |
+| `CYBER_AGENT_EMBEDDING_PROVIDER` | agent provider | Independent adapter: `litellm`, `ollama`, `bedrock`.|
+| `CYBER_AGENT_EMBEDDING_API_BASE` | provider default | LiteLLM or native Ollama embedding endpoint. |
+| `CYBER_AGENT_EMBEDDING_API_KEY` | provider credentials | Explicit LiteLLM embedding key, independent of chat credentials. |
+| `CYBER_AGENT_EMBEDDING_DIMENSIONS` | model/provider default | Positive vector size; mismatches require re-embedding or a new collection. |
 | `MEMORY_LIST_LIMIT` | `100` | Maximum default records returned by bounded list operations. |
 
 These variables are represented in `.env.example`; Docker Compose forwards the service-related values.
@@ -262,6 +268,23 @@ other operations untouched. Raw artifacts are not modified.
 Reports use the current operation's SQLite records and operation-tagged semantic evidence. Shared mode helps agent
 reasoning across earlier runs but does not allow another operation to overwrite current operation status, counts, or
 validation outcomes.
+
+If the SQLite store raises an error while report generation loads task acceptance results, the report first retries
+through a fresh read-only store (then an immutable, main-file-only read) without writing to or recovering the
+database. If acceptance results are still unavailable, the report continues from available evidence and explicitly
+marks acceptance enrichment unavailable in the execution history and the report JSON (`acceptance_unavailable` /
+`acceptance_enrichment`), rather than presenting the failure as recorded acceptance outcomes or as no evidence
+collected. A read through the immutable main-file-only fallback is reported as `source: "immutable_fallback"` with
+`checkpointed_only: true`: it may miss uncheckpointed WAL records, so its acceptance outcomes may be incomplete.
+A complete read-only fallback is reported as `source: "read_only_fallback"`.
+
+Other report inputs degrade individually instead of failing the whole section build: plan, task, finding-record, and
+credential-usage reads that fail with a SQLite or OS error fall back to empty values and are recorded under
+`storage_errors` (plan/task failures also under `workflow_storage_errors`), and a semantic-memory failure marks
+`evidence_unavailable` rather than empty evidence. The deterministic fallback report treats a section-build error
+envelope the same as an exception, using the controller state snapshot when one is available. These degraded
+sections are still rendered, with the missing inputs marked unavailable, instead of being presented as
+no evidence collected.
 
 ## Troubleshooting
 

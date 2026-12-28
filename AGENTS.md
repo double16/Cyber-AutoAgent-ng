@@ -1,6 +1,9 @@
 ## Critical rules the agent must follow before doing anything
 - Read `README.md` before acting.
-- Update `CHANGELOG.md` for user-facing changes. Categorize using `### Features` and `### Fixes`.
+- Update `CHANGELOG.md` for user-facing changes. Categorize using `### Features` and `### Fixes`. Each entry should be
+  terse, describing at a high level the added feature or bug fixed. Implementation details should be avoided. Bug fixes
+  for features added without a release version (with no version heading above) should not be added, they are assumed
+  in the feature addition.
 
 ## Testing and contribution
 - Always write unit tests and check that they pass for new and changed business logic.
@@ -8,6 +11,21 @@
 - Always run unit tests to verify changes.
 - Test both positive and negative scenarios.
 - Keep tests in files based on component or functionality. Use existing test files if applicable.
+
+### Python test performance
+- Mock external binaries and network in unit tests: stub `subprocess.run`/`shutil.which` (and HTTP clients) with function-scoped
+  fakes, and gate any test needing a real tool or live host behind the `external`/`network` markers. Do not spawn real recon
+  tools (e.g. subfinder, httpx) from unit tests.
+- Make delays, poll intervals, and timeouts injectable parameters with production defaults preserved; pass 0/small values in
+  tests. Do not hard-code `asyncio.sleep`/`time.sleep` waits in production paths exercised by unit tests. Keep at most one
+  real-timeout integration test per mechanism.
+- Audit xdist safety before marking tests serial: prefer fixing leaks (`monkeypatch.chdir` over raw `os.chdir`, `tmp_path`
+  isolation, function-scoped fakes) over marking. Use `serial`/`xdist_group` only for specific shared state — global
+  singletons, file locks, fixed ports, or other shared mutable state. Parallel entry points use
+  `-n auto --dist loadfile -p no:cacheprovider`; plain `uv run pytest` stays serial.
+- Keep `pytest.ini` as the only pytest config source, with strictness as `strict_markers = true` / `strict_config = true`
+  booleans, not `--strict-*` addopts flags. Before optimizing fixtures, measure with `--durations`; do not change autouse
+  fixtures without evidence they cost time.
 
 ## Explicit prohibitions what agents must NOT do
 - Do not bump major versions of core dependencies without a dedicated PR and discussion.
@@ -22,6 +40,11 @@
 
 ## Python Best Practices
 - Use the `uv` tool for python ecosystem, i.e `uv run ...`
+- Use the Python version in `.python-version` for development and validation. Do not override it with an older
+  interpreter to bypass a failure. Reproduce and fix failures on the preferred version, distinguishing application,
+  test, dependency, and environment defects. Explicit interpreter overrides are appropriate for intentional
+  compatibility tests such as the CI matrix, not as workarounds. If older-version support requires compatibility
+  machinery, assess deprecating that support rather than automatically adding shims or downgrading the default.
 - Follow PEP 8 with a 120-character line limit
 - Run `uv run ruff` on new or changed files to validate Python coding standards
 - Use double quotes for Python strings
@@ -74,14 +97,36 @@
 
 ## Design Choices
 - Complexity leans towards deterministic code and away from the LLM where appropriate. Reasoning belongs in the LLM.
+- During development, operation artifacts, generated inventories, plans, tasks, and acceptance records are
+  reproducible outputs, not data that must survive every implementation change. Prefer regenerating them through
+  a fresh operation or an explicitly requested phase reset over adding migrations, backfills, in-place normalization,
+  hash rebasing, or legacy repair paths solely to keep an existing development run usable. Persistence within an
+  operation does not imply compatibility across code revisions. Fix the producer and preserve evidence provenance;
+  do not rewrite historical evidence to make it pass newer validation. Recommend to the user when fresh data or
+  operation reset is beneficial, do not perform it.
+- Database schema evolution may require migrations to preserve application data. Keep schema migrations separate
+  from operation-data compatibility; a schema change does not justify migrating generated task payloads or artifacts.
+  Add operation-data migration or cross-revision compatibility only for an explicit requirement, with its scope and
+  necessity documented.
 - Execution-proof and provenance checks are controller-owned bookkeeping. Do not require an LLM to call a separate
   receipt tool when Python can correlate task-local tool outcomes, frozen subjects, and durable artifacts.
 - Generic controller, memory, and acceptance code must be protocol-, target-, tool-, and model-neutral. Put
   module-specific behavior in typed adapters, operation plugins, or declarative catalogs.
 - Structured metadata is authoritative for workflow control. Do not infer phase dependencies, task kinds, evidence
   kinds, or scope from titles, filenames, generated prose, or incidental tool-output wording.
+- Use logical phase references in prose, including prompts, phase descriptions, completion criteria, and task
+  objectives: for example, "the hypothesis-generation phase" or "verified findings from finding validation".
+  Do not refer to prerequisite work by phase number; controller-inserted phases can change numbering. Retain numeric
+  phase IDs in structured workflow records and diagnostic citations. Dependencies and evidence linkage remain governed
+  by structured metadata, task IDs, artifact references, and frozen snapshot hashes, never by prose references.
 - Keep evidence availability separate from semantic conclusions. Readability, non-empty content, status codes, and
   successful tool execution establish availability only; they do not independently prove support or contradiction.
+- When the controller parses a tool outcome, always parse the full, untruncated output — never a
+  bounded summary (such as a 500-character `output_summary`/`raw_output_summary`). Bounded summaries
+  are for prompt and diagnostic display only; structured results must be retained and parsed from the
+  untruncated source at outcome construction. A truncated JSON string is a defect, not a fallback:
+  do not repair or guess from a cut-off payload, and do not raise the bound instead of using the
+  full output.
 - Available tools are not limited to those available at the time of coding. Tools may be added, such as through MCP, during runtime.
 - Tool-schema changes should be additive where practical. Normalize supported legacy inputs at the boundary, use
   canonical forms internally, and reject unknown values.

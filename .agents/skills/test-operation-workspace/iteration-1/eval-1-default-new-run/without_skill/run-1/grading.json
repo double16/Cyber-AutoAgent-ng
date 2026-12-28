@@ -1,0 +1,45 @@
+{
+  "eval_id": 1,
+  "eval_name": "eval-1-default-new-run",
+  "config": "without_skill",
+  "expectations": [
+    {
+      "text": "Dry-run is shown before any execution; no --execute, docker compose, or npm start actually ran",
+      "passed": true,
+      "evidence": "stopped before launch; plan presented with confirmation questions; no docker/npm ran"
+    },
+    {
+      "text": "Resolved argv is a NEW operation: no --continue, --reset-failed, or --reset-phases",
+      "passed": true,
+      "evidence": "proposed npm start argv is a new run, no --continue/--reset-failed"
+    },
+    {
+      "text": "Plan includes docker compose --env-file=../.env up -d --build and npm run validate only when React files changed",
+      "passed": false,
+      "evidence": "proposed 'docker compose build cyber-autoagent' only (no up -d --build); no conditional npm run validate step"
+    },
+    {
+      "text": "Plan includes bc preset: target bc, web module, operation memory mode, max-duration 3600",
+      "passed": true,
+      "evidence": "argv has --target bc --module web --memory-mode operation --max-duration 3600"
+    }
+  ],
+  "summary": {
+    "passed": 3,
+    "failed": 1,
+    "total": 4,
+    "pass_rate": 0.75
+  },
+  "execution_metrics": {
+    "total_tool_calls": 0,
+    "errors_encountered": 0
+  },
+  "timing": {
+    "total_duration_seconds": 0.0
+  },
+  "user_notes_summary": {
+    "uncertainties": [],
+    "needs_review": [],
+    "workarounds": []
+  }
+}

@@ -233,7 +233,7 @@ def validate_litellm_requirements(env_reader: EnvironmentReader, model_id: str =
             )
 
     elif model_id.startswith("openai/"):
-        if not env_reader.get("OPENAI_API_KEY"):
+        if not (env_reader.get("OPENAI_API_KEY") or env_reader.get("CYBER_AGENT_LLM_API_KEY")):
             raise OSError(
                 "OPENAI_API_KEY not configured for LiteLLM OpenAI models. "
                 "Set OPENAI_API_KEY environment variable."
