@@ -282,6 +282,116 @@ describe('zero-coverage hooks', () => {
         hook.unmount();
     });
 
+    it('useAutoRun handles differing CLI overrides for budget, selection, and CTF flags', async () => {
+        const {useAutoRun} = await import('../../../src/hooks/useAutoRun.js');
+        const registerTimeout = jest.fn((fn: () => void) => fn());
+        const operationManager = {
+            assessmentFlowManager: {
+                processUserInput: jest.fn(),
+            },
+            startAssessmentExecution: jest.fn(),
+        };
+        const actions = {dismissInit: jest.fn()};
+
+        const hook = renderHook(() => useAutoRun({
+            autoRun: true,
+            target: 'example.com',
+            module: 'web',
+            objective: 'find exposed admin panels',
+            maxDuration: 120,
+            maxTokens: 10000,
+            maxCost: 5,
+            provider: 'gemini',
+            model: 'gemini-model',
+            region: 'us-east-1',
+            workSelection: 'impact',
+            ctf: true,
+            flagFormat: '^FLAG\\{.*\\}$',
+            flagLength: 32,
+            appState: {isConfigLoaded: true},
+            actions,
+            applicationConfig: {
+                budgetMaxDuration: 60,
+                budgetMaxTokens: 5000,
+                budgetMaxCost: 10,
+                modelProvider: 'ollama',
+                modelId: 'llama',
+                awsRegion: 'us-west-2',
+                workSelection: 'auto',
+                ctfMode: false,
+                flagFormat: '^OLD\\{.*\\}$',
+                flagLength: 16,
+            },
+            operationManager,
+            registerTimeout,
+        }));
+
+        expect(actions.dismissInit).toHaveBeenCalled();
+        expect(operationManager.assessmentFlowManager.processUserInput).toHaveBeenCalledWith('module web');
+        expect(operationManager.assessmentFlowManager.processUserInput).toHaveBeenCalledWith('target example.com');
+        expect(operationManager.assessmentFlowManager.processUserInput).toHaveBeenCalledWith('objective find exposed admin panels');
+        expect(registerTimeout).toHaveBeenCalledWith(expect.any(Function), 100);
+        expect(operationManager.startAssessmentExecution).toHaveBeenCalled();
+        hook.unmount();
+
+        // ctf explicitly false differing from a true configured value also takes the override path.
+        const actions2 = {dismissInit: jest.fn()};
+        const operationManager2 = {
+            assessmentFlowManager: {
+                processUserInput: jest.fn(),
+            },
+            startAssessmentExecution: jest.fn(),
+        };
+        const hook2 = renderHook(() => useAutoRun({
+            autoRun: true,
+            target: 'example.com',
+            module: 'web',
+            ctf: false,
+            appState: {isConfigLoaded: true},
+            actions: actions2,
+            applicationConfig: {ctfMode: true},
+            operationManager: operationManager2,
+            registerTimeout,
+        }));
+        expect(actions2.dismissInit).toHaveBeenCalled();
+        expect(operationManager2.assessmentFlowManager.processUserInput).toHaveBeenCalledWith('');
+        hook2.unmount();
+    });
+
+    it('useAutoRun skips when target, module, or config readiness is missing', async () => {
+        const {useAutoRun} = await import('../../../src/hooks/useAutoRun.js');
+        const registerTimeout = jest.fn((fn: () => void) => fn());
+
+        const cases = [
+            {target: undefined, module: 'web', isConfigLoaded: true},
+            {target: 'example.com', module: undefined, isConfigLoaded: true},
+            {target: 'example.com', module: 'web', isConfigLoaded: false},
+        ];
+        for (const {target, module, isConfigLoaded} of cases) {
+            const operationManager = {
+                assessmentFlowManager: {
+                    processUserInput: jest.fn(),
+                },
+                startAssessmentExecution: jest.fn(),
+            };
+            const actions = {dismissInit: jest.fn()};
+            const hook = renderHook(() => useAutoRun({
+                autoRun: true,
+                target,
+                module,
+                appState: {isConfigLoaded},
+                actions,
+                applicationConfig: {},
+                operationManager,
+                registerTimeout,
+            }));
+            expect(actions.dismissInit).not.toHaveBeenCalled();
+            expect(operationManager.assessmentFlowManager.processUserInput).not.toHaveBeenCalled();
+            expect(operationManager.startAssessmentExecution).not.toHaveBeenCalled();
+            hook.unmount();
+        }
+    });
+
     it('useDeploymentDetection shows setup, auto-selects healthy deployments, and prompts missing model config', async () => {
         jest.useFakeTimers();
         const {useDeploymentDetection} = await import('../../../src/hooks/useDeploymentDetection.js');
