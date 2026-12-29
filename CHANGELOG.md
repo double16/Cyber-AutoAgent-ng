@@ -8,6 +8,7 @@
 - Create replacement tasks bound to a successor identity when a credential is replaced, covering soft, frozen validation, interactive, and comparison bindings without rewriting original tasks.
 - Raise interactive exploration allowances to a 5-minute base and 30-minute hard elapsed ceiling, and cap each interactive tool stream at the base allowance so one hung call cannot consume the remaining hard ceiling.
 - Add a `test-operation` repository skill that rebuilds the single-container stack, conditionally validates React changes, launches headless test runs (new, continue, reset-failed, reset-phases, report, evaluate), and watches them with bounded status digests and a 30-minute alert watcher.
+- Report the active task's phase and `health.incomplete_phase_ids` in `test-operation` status digests, so global task selection can be monitored without a current-phase pointer.
 - Add `inventory_from_browser_observations` to convert session-bound HAR and rendered-HTML artifacts into a validated inventory manifest, with bound discovery context, provenance-aware merging, secret masking, and per-source conversion lineage.
 - Align assembled prompts with controller-owned lineage, identity verification, and deterministic evidence-repair routing, removing agent-managed bookkeeping.
 - Detect rejected credentials, invalidate them, and schedule same-role replacement instead of retrying rejected logins.
@@ -36,6 +37,10 @@
 
 ### Fixes
 
+- Re-execute missing capabilities during execution-prerequisite and evaluator-directed execution recovery against the frozen subject with task-local output, re-running the controller execution gate before acceptance; help/version and artifact-inspection-only cycles no longer consume the bounded repair, with one inspection-only re-issue per repair.
+- Credit shell-produced crawl output (such as `katana -o artifacts/katana_crawl.jsonl`) toward bounded-crawl inventory criteria only when its converted manifest is lineage-bound to the crawl and retains at least two distinct in-authority routes; single-route, out-of-authority, and unbound manifests no longer satisfy the criterion.
+- Treat credential target root paths `''` and `/` as the same target, so trailing-slash plan targets accept bound `store_credential` calls without broadening non-root path, authority, or userinfo checks.
+- Credit successful shell crawler outcomes (for example katana) as crawl execution evidence when the URL is quoted and the command is wrapped in `timeout` or piped through `tee`.
 - Remove the `ctf` module; use `--ctf` with any module instead of `--module ctf`.
 - Replace stored current/active phase sequencing with terminal phase verdicts derived from task state, updating plan display, health, and report coverage accordingly.
 - Remove per-phase budget caps: phases are no longer closed or deferred by proportional budget thresholds, and only the global budget limit applies.

@@ -31,6 +31,7 @@ Fatal failures such as budget exhaustion still propagate to the caller so the
 CLI can preserve its existing report generation and cleanup behavior.
 """
 
+import ast
 import asyncio
 import copy
 import hashlib
@@ -41,6 +42,7 @@ import logging
 import math
 import os
 import re
+import shlex
 import sqlite3
 import sys
 import uuid
@@ -50,7 +52,7 @@ from contextlib import AbstractContextManager, contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePath
 from types import SimpleNamespace
 from typing import Any, Literal, get_type_hints
 from urllib.error import HTTPError, URLError
@@ -293,9 +295,12 @@ from modules.tools.semantic_enum import normalize_semantic_enum
 from modules.tools.shell import scoped_shell_command_validator
 from modules.tools.shell_provenance import (
     ShellExecutionProvenance,
+    expanded_shell_commands_with_redirects,
+    literal_shell_commands,
     shell_execution_provenance,
 )
 from modules.tools.tool_catalog import (
+    get_crawl_enumerate_executables,
     get_shell_command_execution_capabilities,
     get_shell_command_help_context,
     get_shell_command_specs,
@@ -607,7 +612,11 @@ _SOURCE_ERROR_REASONS = frozenset({
     "frozen_snapshot_mismatch",
     "assigned_http_subject_has_no_usable_execution_contract",
 })
-_SHELL_URL_LITERAL_PATTERN = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s'\"<>`]+")
+# Backslash is excluded: a URL literal re-serialized through JSON escapes its
+# closing quote as a backslash, and a literal backslash is never part of an
+# unencoded URL. Stopping at the backslash recovers the URL instead of
+# producing a path such as "/\" from the JSON-escape artifact.
+_SHELL_URL_LITERAL_PATTERN = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s'\"<>`\\]+")
 _EXECUTION_METHOD_ALIASES = {
     "analysis": "analyze",
     "analyze": "analyze",
@@ -681,6 +690,26 @@ _SHELL_EXECUTION_CAPABILITIES = {
     "semgrep": frozenset({"analyze"}),
     "wget": frozenset({"request"}),
 }
+# Shell wrappers whose payload is the next non-option token; unwrapping them
+# keeps crawl attribution on the executable that actually ran.
+_SHELL_WRAPPER_COMMANDS = frozenset({"command", "env", "exec", "nice", "stdbuf", "sudo", "time", "timeout"})
+# Value-taking options per wrapper; flag-only options (sudo ``-n``, timeout
+# ``-p``/``--preserve-status``) must never consume the next token.
+_WRAPPER_VALUE_OPTIONS: dict[str, frozenset[str]] = {
+    "timeout": frozenset({"-k", "--kill-after", "-s", "--signal"}),
+    "sudo": frozenset({
+        "-u", "--user", "-g", "--group", "-U", "-p", "--prompt", "-C", "--close",
+        "-D", "--chdir", "-R", "--chroot", "-r", "--role", "-t", "--type",
+    }),
+    "nice": frozenset({"-n", "--adjustment"}),
+    "stdbuf": frozenset({"-i", "--input", "-e", "--error", "-o", "--output"}),
+    "env": frozenset({"-u", "--unset", "-C", "--chdir"}),
+    "exec": frozenset({"-a"}),
+    "time": frozenset({"-f", "--format", "-o", "--output"}),
+}
+_SHELL_OUTPUT_OPTIONS = frozenset({"-o", "--output", "--output-file"})
+_SHELL_URL_OPTIONS = frozenset({"-u", "--url", "-url"})
+_SHELL_HELP_OPTIONS = frozenset({"-h", "--help", "-help", "--usage"})
 
 
 def _phase_semantically_requires_finding_candidates(phase: PlanPhase) -> bool:
@@ -8037,8 +8066,10 @@ class MultiAgentWorkflowController:
             terminal_message="Execution prerequisite recovery completed",
             recovery_objective=task.objective,
             recovery_next_action=(
-                "Execute the exact frozen method against the exact frozen subject and retain its artifact. "
-                "Do not call record_task_acceptance; the controller retained the valid submission."
+                "Re-execute the missing capability against the exact frozen subject and retain its new "
+                "task-local artifact. Help/version probes and artifact inspection alone do not satisfy "
+                "the requirement. Do not call record_task_acceptance; the controller retained the valid "
+                "submission."
             ),
         )
         output_prerequisite_policy = AgentRunPolicy(
@@ -8083,6 +8114,7 @@ class MultiAgentWorkflowController:
         evidence_prerequisite_recovery_used = False
         execution_prerequisite_recovery_active = False
         execution_prerequisite_recovery_used = False
+        execution_prerequisite_inspection_reissue_used = False
         output_prerequisite_recovery_active = False
         output_prerequisite_recovery_used = False
         publication_only_recovery_active = False
@@ -8110,6 +8142,7 @@ class MultiAgentWorkflowController:
         endpoint_evidence_correction_limit = self._task_endpoint_evidence_correction_count()
         evaluator_correction_limit = self._task_evaluator_correction_count()
         evaluator_execution_repair_used = bool(controller_repair)
+        evaluator_execution_inspection_reissue_used = False
         evaluator_execution_repair_gaps: tuple[str, ...] = tuple(controller_repair.get("evidence_gaps", ()))
         evaluator_synthesis_repair_active = False
         evaluator_synthesis_repair_used = False
@@ -8430,10 +8463,12 @@ class MultiAgentWorkflowController:
                 allowed_actor_cycles += int(manifest_prerequisite_recovery_used)
                 allowed_actor_cycles += int(evidence_prerequisite_recovery_used)
                 allowed_actor_cycles += int(execution_prerequisite_recovery_used)
+                allowed_actor_cycles += int(execution_prerequisite_inspection_reissue_used)
                 allowed_actor_cycles += int(output_prerequisite_recovery_used)
                 allowed_actor_cycles += int(source_artifact_repair_used)
                 allowed_actor_cycles += int(max_token_recovery_used)
                 allowed_actor_cycles += int(evaluator_execution_repair_used)
+                allowed_actor_cycles += int(evaluator_execution_inspection_reissue_used)
                 allowed_actor_cycles += int(evaluator_synthesis_repair_used)
                 allowed_actor_cycles += int(publication_gap_rescue_used)
                 if cycle > allowed_actor_cycles:
@@ -8873,6 +8908,51 @@ class MultiAgentWorkflowController:
                         source_artifact_repair_active = False
                     else:
                         missing_ids = sorted(required_ids - set(receipts))
+                        # Re-gating above already ran the resolver over this
+                        # cycle's outcomes. An inspection-only cycle (help /
+                        # version probes and artifact inspection, with no
+                        # attempted execution of a missing capability) did
+                        # not spend the one bounded repair: re-issue the
+                        # recovery prompt once, still requiring a genuine
+                        # re-execution before acceptance. A genuine attempt
+                        # that fails the gate consumes the repair as before.
+                        missing_capabilities = self._missing_capabilities_from_diagnostics(refreshed_task)
+                        if (
+                            execution_prerequisite_recovery_active
+                            and not output_prerequisite_recovery_active
+                            and not execution_prerequisite_inspection_reissue_used
+                            and missing_capabilities
+                            and self._recovery_cycle_is_inspection_only(
+                                cycle_result.outcomes,
+                                missing_capabilities=missing_capabilities,
+                            )
+                        ):
+                            execution_prerequisite_inspection_reissue_used = True
+                            actor_prompt = self._execution_prerequisite_recovery_prompt(
+                                plan,
+                                refreshed_task,
+                                acceptance_recovery_evidence,
+                                next_cycle=cycle + 1,
+                                tool_outcomes=tool_outcomes,
+                                inspection_only_retry=True,
+                            )
+                            self._emit_workflow_event({
+                                "type": "task_execution_prerequisite_recovery",
+                                "task_uid": task.task_uid,
+                                "phase": task.phase,
+                                "cycle": cycle,
+                                "outcome": "inspection_only_reissue",
+                                "missing_requirement_ids": missing_ids,
+                                "missing_capabilities": sorted(missing_capabilities),
+                            })
+                            self._log_workflow(
+                                "task execution prerequisite recovery was inspection-only; re-issuing "
+                                "task=%s cycle=%s missing=%s",
+                                self._task_label(task),
+                                cycle,
+                                ", ".join(missing_ids),
+                            )
+                            continue
                         self._emit_controller_acceptance_replay(
                             task,
                             "unresolved",
@@ -9588,20 +9668,83 @@ class MultiAgentWorkflowController:
                                     )
                                 if decision.repair_kind == "execution":
                                     if evaluator_execution_repair_used:
-                                        decision = WorkflowDecision(
-                                            status="partial_failure",
-                                            reason=(
-                                                "Evaluator-identified execution gaps remained after the single "
-                                                "bounded evidence-producing repair: "
-                                                + "; ".join(decision.unresolved_evidence_gaps)
+                                        # ``_evaluate_task`` already re-gated this
+                                        # cycle (controller gate first, then the
+                                        # evaluator LLM). Mirror the
+                                        # acceptance-gate path: an inspection-only
+                                        # repair cycle (help/version probes and
+                                        # artifact inspection, no attempted
+                                        # execution of a missing capability) did
+                                        # not spend the bounded repair, so
+                                        # re-issue the recovery prompt once.
+                                        # A genuine attempt that still fails the
+                                        # gate exhausts the repair as before.
+                                        refreshed_task = next(
+                                            (
+                                                item
+                                                for item in self.state.list_tasks()
+                                                if item.task_uid == task.task_uid
                                             ),
-                                        )
-                                        self._emit_evaluator_execution_repair(
                                             task,
-                                            evaluator_execution_repair_gaps,
-                                            attempt=1,
-                                            outcome="exhausted",
                                         )
+                                        missing_capabilities = (
+                                            self._missing_capabilities_from_diagnostics(refreshed_task)
+                                        )
+                                        if (
+                                            not evaluator_execution_inspection_reissue_used
+                                            and missing_capabilities
+                                            and self._recovery_cycle_is_inspection_only(
+                                                cycle_result.outcomes,
+                                                missing_capabilities=missing_capabilities,
+                                            )
+                                        ):
+                                            evaluator_execution_inspection_reissue_used = True
+                                            evaluator_execution_repair_gaps = decision.unresolved_evidence_gaps
+                                            acceptance_submitted = False
+                                            evaluator_instructions = self._execution_prerequisite_recovery_prompt(
+                                                plan,
+                                                refreshed_task,
+                                                acceptance_recovery_evidence
+                                                or self._acceptance_recovery_context(
+                                                    task,
+                                                    acceptance_results,
+                                                    tool_outcomes,
+                                                    None,
+                                                ),
+                                                next_cycle=cycle + 1,
+                                                tool_outcomes=tool_outcomes,
+                                                inspection_only_retry=True,
+                                            )
+                                            continuation_criteria = list(decision.unresolved_evidence_gaps)
+                                            actor_prompt = evaluator_instructions
+                                            self._emit_evaluator_execution_repair(
+                                                task,
+                                                decision.unresolved_evidence_gaps,
+                                                attempt=1,
+                                                outcome="inspection_only_reissue",
+                                            )
+                                            self._log_workflow(
+                                                "task evaluator execution repair was inspection-only; "
+                                                "re-issuing task=%s cycle=%s missing=%s",
+                                                self._task_label(task),
+                                                cycle,
+                                                ", ".join(sorted(missing_capabilities)),
+                                            )
+                                        else:
+                                            decision = WorkflowDecision(
+                                                status="partial_failure",
+                                                reason=(
+                                                    "Evaluator-identified execution gaps remained after the single "
+                                                    "bounded evidence-producing repair: "
+                                                    + "; ".join(decision.unresolved_evidence_gaps)
+                                                ),
+                                            )
+                                            self._emit_evaluator_execution_repair(
+                                                task,
+                                                evaluator_execution_repair_gaps,
+                                                attempt=1,
+                                                outcome="exhausted",
+                                            )
                                     else:
                                         evaluator_execution_repair_used = True
                                         evaluator_execution_repair_gaps = decision.unresolved_evidence_gaps
@@ -10382,8 +10525,10 @@ class MultiAgentWorkflowController:
                 allowed_actor_cycles += int(manifest_prerequisite_recovery_used)
                 allowed_actor_cycles += int(evidence_prerequisite_recovery_used)
                 allowed_actor_cycles += int(execution_prerequisite_recovery_used)
+                allowed_actor_cycles += int(execution_prerequisite_inspection_reissue_used)
                 allowed_actor_cycles += int(output_prerequisite_recovery_used)
                 allowed_actor_cycles += int(max_token_recovery_used)
+                allowed_actor_cycles += int(evaluator_execution_inspection_reissue_used)
                 if (
                     cycle < allowed_actor_cycles
                     and not finding_acceptance_recovery
@@ -11179,6 +11324,128 @@ available evidence-producing tool. The controller retained the prior acceptance 
 output and replay it itself after this turn. Do not call or attempt to describe record_task_acceptance.
 """
 
+    @staticmethod
+    def _missing_capabilities_from_diagnostics(task: Task) -> set[str]:
+        """Return missing capabilities from persisted ``missing_capability`` diagnostics."""
+
+        diagnostics = task.recovery_context.get("execution_requirement_diagnostics", {})
+        if not isinstance(diagnostics, dict):
+            return set()
+        return {
+            str(capability)
+            for row in diagnostics.values()
+            if isinstance(row, dict) and row.get("reason") == "missing_capability"
+            for capability in row.get("missing_capabilities", [])
+        }
+
+    def _frozen_subject_execution_url(self, plan: OperationPlan, task: Task, subject_ref: str) -> str:
+        """Resolve a frozen execution subject to the URL a re-execution must use.
+
+        Return ``""`` when the subject cannot be resolved to an executable URL
+        (for example an unknown ``target:`` reference or a bare identifier);
+        callers must mark it unresolvable instead of embedding the raw
+        ``subject_ref`` in a command or tool example.
+        """
+
+        subject = str(subject_ref or "").strip()
+        if subject.startswith("target:"):
+            target_id = subject.split(":", 1)[1]
+            for target in plan.targets:
+                if target.target_id == target_id and (not task.target_ids or target.target_id in task.target_ids):
+                    return str(target.value).strip()
+            return ""
+        if self._canonical_url_subject(subject) is not None:
+            return subject
+        if subject.startswith("/"):
+            for target in plan.targets:
+                if task.target_ids and target.target_id not in task.target_ids:
+                    continue
+                value = str(target.value).strip()
+                if self._canonical_url_subject(value) is not None:
+                    return value.rstrip("/") + subject
+            return ""
+        return ""
+
+    @staticmethod
+    def _shell_segment_is_help_or_version(rest: list[str]) -> bool:
+        """Return whether one unwrapped shell segment probes help or version.
+
+        A help/version flag invalidates the segment even alongside a subject
+        or output flag, mirroring ``_crawl_command_segments`` validity.
+        """
+
+        return any(
+            token.split("=", 1)[0] in _SHELL_HELP_OPTIONS
+            or token.split("=", 1)[0] in {"-version", "--version", "version", "help"}
+            for token in rest
+        )
+
+    @classmethod
+    def _shell_outcome_has_missing_capability_execution(
+        cls,
+        outcome: ToolOutcome,
+        missing_capabilities: set[str],
+    ) -> bool:
+        """Return whether a shell outcome attempted a non-help execution of a missing capability."""
+
+        if outcome.tool_name != "shell" or not missing_capabilities:
+            return False
+        for argv, _redirects in expanded_shell_commands_with_redirects(cls._shell_command_text(outcome)):
+            unwrapped = cls._unwrap_shell_command(argv)
+            if unwrapped is None:
+                continue
+            executable, rest = unwrapped
+            if cls._shell_segment_is_help_or_version(rest):
+                continue
+            if rest and cls._capabilities_for_executable(executable).intersection(missing_capabilities):
+                return True
+        return False
+
+    @classmethod
+    def _recovery_cycle_has_missing_capability_execution(
+        cls, outcomes: list[ToolOutcome], missing_capabilities: set[str],
+    ) -> bool:
+        """Return whether a recovery cycle attempted execution of any missing capability.
+
+        Help/version probes, artifact listing or search, help/catalog lookups,
+        and durable-evidence stores are inspection only: they cannot re-run
+        the frozen subject and therefore cannot satisfy a ``missing_capability``
+        gap. A failed execution attempt still counts as an attempt (the bounded
+        repair was spent), as does an unknown tool provider that may carry the
+        capability at runtime.
+        """
+
+        if not missing_capabilities:
+            return False
+        for outcome in outcomes:
+            if outcome.tool_name == "shell":
+                if cls._shell_outcome_has_missing_capability_execution(outcome, missing_capabilities):
+                    return True
+                continue
+            if outcome.tool_name in _NON_EXECUTION_RECEIPT_TOOLS:
+                continue
+            capabilities = _TOOL_EXECUTION_CAPABILITIES.get(outcome.tool_name, frozenset())
+            if capabilities and not capabilities.intersection(missing_capabilities):
+                continue
+            # Known providers count only when they carry a missing capability;
+            # unknown providers may expose capabilities at runtime.
+            if not capabilities or capabilities.intersection(missing_capabilities):
+                return True
+        return False
+
+    @classmethod
+    def _recovery_cycle_is_inspection_only(
+        cls,
+        outcomes: list[ToolOutcome],
+        *,
+        missing_capabilities: set[str],
+    ) -> bool:
+        """Return whether a non-empty recovery cycle attempted no missing-capability execution."""
+
+        return bool(outcomes) and not cls._recovery_cycle_has_missing_capability_execution(
+            outcomes, missing_capabilities,
+        )
+
     def _execution_prerequisite_recovery_prompt(
         self,
         plan: OperationPlan,
@@ -11187,6 +11454,7 @@ output and replay it itself after this turn. Do not call or attempt to describe 
         *,
         next_cycle: int,
         tool_outcomes: list[ToolOutcome] | None = None,
+        inspection_only_retry: bool = False,
     ) -> str:
         """Build one provenance-only repair turn without exposing controller-owned acceptance replay."""
 
@@ -11262,9 +11530,77 @@ output and replay it itself after this turn. Do not call or attempt to describe 
                     "this requirement"
                 )
             elif reason == "missing_capability":
+                missing = [str(cap) for cap in route.get("missing_capabilities", []) or row.get(
+                    "missing_capabilities", [])]
+                requirement = next(
+                    (
+                        item
+                        for criterion in task.acceptance.criteria
+                        for item in criterion.execution_requirements
+                        if item.id == row["requirement_id"]
+                    ),
+                    None,
+                )
+                frozen_subject = requirement.subject_ref if requirement is not None else row["requirement_id"]
+                execution_url = self._frozen_subject_execution_url(plan, task, frozen_subject)
+                # Render one instruction per missing capability so a secondary
+                # capability is not masked by a higher-priority one. An
+                # unresolvable subject is marked as such instead of being
+                # embedded as an executable URL.
+                executions = []
+                for capability in missing:
+                    suffix = {"enumerate": "enumeration"}.get(capability, capability)
+                    output_ref = f"artifacts/{row['requirement_id']}_{suffix}.{'jsonl' if capability in {'crawl', 'enumerate'} else 'txt'}"
+                    if not execution_url:
+                        action = {
+                            "crawl": "Run one bounded crawl",
+                            "enumerate": "Run one bounded enumeration",
+                            "request": "Request the frozen subject",
+                        }.get(capability, f"Execute the frozen method carrying the `{capability}` capability")
+                        executions.append(
+                            f"{action} for the missing `{capability}` capability, but the frozen subject_ref "
+                            f"{json.dumps(frozen_subject)} could not be resolved to an executable URL, so it is "
+                            "unresolvable as written: resolve the frozen subject from frozen sources first and do "
+                            f"not run a tool with the raw subject_ref as a URL; retain any new task-local output at "
+                            f"{output_ref}."
+                        )
+                    elif capability == "crawl":
+                        executions.append(
+                            f"Run one bounded crawl against the frozen subject {json.dumps(execution_url)} "
+                            f"(frozen subject_ref {json.dumps(frozen_subject)}), writing new task-local output to "
+                            f"{output_ref}; e.g. `timeout 240 katana -u \"{execution_url}\" "
+                            f"-o {output_ref}` (substitute the configured crawl provider carrying the `crawl` "
+                            "capability if katana is unavailable). Do not widen the subject, authority, or bounds."
+                        )
+                    elif capability == "enumerate":
+                        executions.append(
+                            f"Run one bounded enumeration against the frozen subject {json.dumps(execution_url)} "
+                            f"(frozen subject_ref {json.dumps(frozen_subject)}), writing new task-local output to "
+                            f"{output_ref} with a configured enumeration provider. Do not widen the subject, "
+                            "authority, or bounds."
+                        )
+                    elif capability == "request":
+                        executions.append(
+                            f"Call the http_request tool with method=\"GET\" and url={json.dumps(execution_url)} "
+                            f"(frozen subject_ref {json.dumps(frozen_subject)}) to request the frozen subject, "
+                            f"retaining a new task-local artifact at {output_ref}. Do not widen the subject, "
+                            "authority, or bounds."
+                        )
+                    else:
+                        executions.append(
+                            f"Execute the frozen method carrying the `{capability}` capability against the "
+                            f"frozen subject {json.dumps(execution_url)} (frozen subject_ref "
+                            f"{json.dumps(frozen_subject)}), retaining a new task-local artifact at {output_ref}. "
+                            "Do not widen the subject, authority, or bounds."
+                        )
+                execution = " ".join(executions)
                 instruction = (
-                    f"supply only the missing capabilities {json.dumps(route.get('missing_capabilities', []))}; "
-                    "reuse matched acquisition and analysis"
+                    f"REQUIRED RE-EXECUTION for missing capabilities {json.dumps(missing)}: {execution} "
+                    "Reuse matched acquisition and analysis only for the parts already matched. Help/version "
+                    "probes (`-h`, `--help`, `-version`, `--version`), artifact listing/search, "
+                    "`get_tool_help`, and `tool_catalog` are inspection only and do not satisfy this "
+                    "requirement; the controller re-runs the execution gate from this cycle's outcomes "
+                    "before acceptance."
                 )
             elif reason == "contract_inconsistent" or reason in _SOURCE_ERROR_REASONS:
                 detail = f" ({route.get('source_error_detail') or reason})" if route.get(
@@ -11299,11 +11635,21 @@ output and replay it itself after this turn. Do not call or attempt to describe 
             "Every unresolved requirement is blocked or publication-only; do not re-execute completed identities "
             "or repeat a matched request.\n"
         )
+        inspection_retry_note = (
+            "The previous recovery cycle was inspection-only (help/version probes and/or artifact inspection) "
+            "and did not re-execute any missing capability, so it did not consume the bounded repair. This is "
+            "the single re-issue: run the REQUIRED RE-EXECUTION above now. Another inspection-only cycle "
+            "exhausts the repair and fails the task.\n"
+            if inspection_only_retry
+            else ""
+        )
         closing_instruction = (
             "Produce current-operation artifact-backed evidence for the exact frozen method and subject. The controller retained\n"
             "the prior acceptance submission and will validate and replay it itself after this turn. Do not call or attempt to\n"
             "describe record_task_acceptance. Reuse matched acquisition and analysis; repair only the missing capability,\n"
-            "artifact output, or subject binding rather than repeating a completed request."
+            "artifact output, or subject binding rather than repeating a completed request. For a missing_capability\n"
+            "requirement, inspection alone does not satisfy the requirement; the controller re-runs the execution gate\n"
+            "from this cycle's outcomes before acceptance."
             if actionable else
             "Do not guess over contract or source conflicts and do not produce new execution. Leave acceptance "
             "incomplete with a precise coverage gap for each blocked requirement."
@@ -11312,7 +11658,7 @@ output and replay it itself after this turn. Do not call or attempt to describe 
         return f"""Recorded execution gaps (do not execute these item/identity pairs):
 {json.dumps(task.recovery_context.get("execution_gaps", []), sort_keys=True)}
 ## Execution Evidence Recovery
-Start fresh actor cycle {next_cycle} for the existing task. Do not replay prior reasoning or broaden scope.
+{inspection_retry_note}Start fresh actor cycle {next_cycle} for the existing task. Do not replay prior reasoning or broaden scope.
 
 Assigned objective: {self._pre_auth_task_prompt_data(task)["objective"]}
 {self._executable_target_scope_text(plan, task)}
@@ -25412,7 +25758,11 @@ tools and durable evidence before relying on it."""
 
         subjects = []
         for candidate in _SHELL_URL_LITERAL_PATTERN.findall(str(text or "")):
-            normalized = cls._canonical_url_subject(candidate.rstrip(".,;:!?)]}"))
+            # Defensive canonicalization: drop a trailing backslash left by a
+            # JSON-escaped closing quote (or an escaped separator) so it can
+            # never become part of an extracted path, even if the literal
+            # pattern above is widened again.
+            normalized = cls._canonical_url_subject(candidate.rstrip(".,;:!?)]}").rstrip("\\"))
             if normalized is not None and normalized not in subjects:
                 subjects.append(normalized)
         return subjects
@@ -25653,6 +26003,430 @@ tools and durable evidence before relying on it."""
                 linked.append(outcome.tool_use_id)
         return matched, linked
 
+    @staticmethod
+    def _shell_command_text(outcome: ToolOutcome) -> str:
+        """Return the literal shell command recorded for one shell outcome."""
+        payload = outcome.structured_input
+        if not isinstance(payload, dict):
+            try:
+                payload = json.loads(outcome.input_summary)
+            except (TypeError, ValueError):
+                payload = {}
+        return str(payload.get("command") or payload.get("cmd") or "") if isinstance(payload, dict) else ""
+
+    @staticmethod
+    def _skip_wrapper_options(values: list[str], executable: str) -> list[str]:
+        """Skip leading wrapper options, consuming values only for valued ones.
+
+        Mirrors ``shell_provenance._skip_wrapper_options``: flag-only options
+        such as sudo's ``-n`` and timeout's ``-p`` never consume the next
+        token, while valued options accept bare, ``--option=value``, and
+        attached short (``-sKILL``) forms.
+        """
+
+        value_options = _WRAPPER_VALUE_OPTIONS.get(executable, frozenset())
+        short_value_chars = {
+            option[1] for option in value_options if len(option) == 2 and option.startswith("-")
+        }
+        while values and values[0].startswith("-") and values[0] != "-":
+            option = values.pop(0)
+            if option == "--":
+                break
+            if option.startswith("--"):
+                if "=" not in option and option in value_options and values:
+                    values.pop(0)
+                continue
+            if option in value_options:
+                if values:
+                    values.pop(0)
+                continue
+            if len(option) > 2 and option[1] in short_value_chars:
+                continue
+        return values
+
+    @staticmethod
+    def _unwrap_shell_command(argv: tuple[str, ...]) -> tuple[str, list[str]] | None:
+        """Return the effective executable and its arguments behind wrappers."""
+        if not argv:
+            return None
+        executable = PurePath(argv[0]).name.lower()
+        rest = list(argv[1:])
+        while executable in _SHELL_WRAPPER_COMMANDS:
+            rest = MultiAgentWorkflowController._skip_wrapper_options(rest, executable)
+            if executable == "env":
+                while rest and "=" in rest[0] and not rest[0].startswith("="):
+                    rest.pop(0)
+            if executable == "timeout" and rest:
+                rest.pop(0)  # timeout's duration argument precedes the payload.
+            if not rest:
+                return None
+            executable = PurePath(rest.pop(0)).name.lower()
+        return executable, rest
+
+    @staticmethod
+    def _capabilities_for_executable(executable: str) -> frozenset[str]:
+        capabilities = get_shell_command_execution_capabilities(executable)
+        return capabilities or _SHELL_EXECUTION_CAPABILITIES.get(executable, frozenset())
+
+    @classmethod
+    def _shell_has_crawl_attempt(cls, outcome: ToolOutcome) -> bool:
+        """Return whether a shell outcome attempted a crawl/enumerate command.
+
+        Unlike parsed provenance, this is attempt-based: failed outcomes are
+        still attempts. Parsed commands are checked through nested-executor
+        expansion (``bash``/``sh -c``, ``eval``, ``xargs``, ``time`` and
+        ``python -c`` payloads), so a crawl hidden inside a string argument
+        still counts. An unparseable command (unbalanced quote/paren, for
+        which expansion yields nothing) falls back to a recursive scan of
+        command-start positions in the raw text, descending into nested
+        payloads. Only a token in command position (after wrappers and
+        ``VAR=value`` prefixes, in a segment split on shell separators)
+        counts, so a crawl executable merely mentioned by ``echo`` is not
+        an attempt.
+        """
+
+        if outcome.tool_name != "shell":
+            return False
+        command = cls._shell_command_text(outcome)
+        if not command.strip():
+            return False
+        for argv, _redirects in expanded_shell_commands_with_redirects(command):
+            unwrapped = cls._unwrap_shell_command(argv)
+            if unwrapped is not None and cls._capabilities_for_executable(
+                unwrapped[0]).intersection({"crawl", "enumerate"}):
+                return True
+        return cls._textual_shell_crawl_attempt(command)
+
+    @staticmethod
+    def _textual_xargs_template(tokens: list[str]) -> list[str] | None:
+        """Return the command template following ``xargs`` options, if any."""
+
+        index = 0
+        while index < len(tokens):
+            token = tokens[index]
+            if token == "--":
+                index += 1
+                break
+            if token.startswith("--"):
+                index += 2 if "=" not in token and token in {
+                    "--replace", "--max-args", "--delimiter", "--max-lines",
+                    "--max-procs", "--max-chars", "--arg-file", "--eof",
+                } else 1
+                continue
+            if token.startswith("-") and token != "-":
+                index += 2 if len(token) == 2 and token[1] in set("IndLPsaE") else 1
+                continue
+            break
+        return tokens[index:] or None
+
+    @classmethod
+    def _textual_python_crawl_attempt(cls, script: str) -> bool:
+        """Detect a crawl executable as a quoted/listed command in Python code.
+
+        Parseable code was already handled by AST expansion, where a mere
+        ``print("katana …")`` mention is not an invocation; this raw scan
+        runs only for unparseable Python, where a quoted crawl executable
+        in command-literal position is treated as an attempt.
+        """
+
+        try:
+            ast.parse(script)
+        except (SyntaxError, ValueError):
+            pass
+        else:
+            return False
+        for executable in get_crawl_enumerate_executables():
+            if re.search(r"""["'\[]\s*""" + re.escape(executable) + r"""\s*(?=["',\)\]\s]|$)""", script):
+                return True
+        return False
+
+    @classmethod
+    def _textual_shell_crawl_attempt(cls, command: str, depth: int = 0) -> bool:
+        """Scan raw command text for crawl/enumerate tokens in command position."""
+
+        if depth > 6 or not command.strip():
+            return False
+        # Python code contains ``;`` separators, so segment splitting would
+        # cut a ``python -c`` script before the crawl literal. Scan the
+        # ``-c`` script (quoted when possible, else the unclosed remainder)
+        # as a whole first.
+        python_match = re.search(
+            r"(?:^|[;|&\n])\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*(?:\S*/)?(?:python\w*|pypy\w*)"
+            r"(?:\s+-\w+)*\s+-c\s+(['\"])(.*?)\1",
+            command,
+            re.DOTALL,
+        )
+        if python_match is not None:
+            if cls._textual_python_crawl_attempt(python_match.group(2)):
+                return True
+        else:
+            unclosed = re.search(r"(?:python\w*|pypy\w*)(?:\s+-\w+)*\s+-c\s+(.*)", command, re.DOTALL)
+            if unclosed is not None and cls._textual_python_crawl_attempt(unclosed.group(1)):
+                return True
+        for segment in re.split(r"[;|&\n]+|\$\(|\`", command):
+            raw_tokens = segment.split()
+            tokens = [token.strip("'\"()$`") for token in raw_tokens if token.strip("'\"()$`")]
+            while tokens and (
+                tokens[0] in {"!", "if", "then", "elif", "else", "do", "while", "until", "{", "("}
+                or re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tokens[0])
+            ):
+                tokens.pop(0)
+            if not tokens:
+                continue
+            # Unwrap wrapper prefixes (``timeout``/``sudo``/``env``/``command``/
+            # ``exec``/``nice``/``stdbuf``/``time``) textually before dispatch,
+            # so a nested executor hidden behind a wrapper is recursed into
+            # rather than only checked for its own crawl capability.
+            unwrapped = cls._unwrap_shell_command(tuple(tokens))
+            if unwrapped is None:
+                continue
+            head, rest = unwrapped
+            if head in {"bash", "sh", "zsh", "dash", "ksh"}:
+                script_index = next(
+                    (index for index, token in enumerate(rest)
+                     if token in {"-c", "--command"}
+                     or token.startswith("--command=")
+                     or (token.startswith("-") and not token.startswith("--") and "c" in token[1:])),
+                    None,
+                )
+                if script_index is not None and cls._textual_shell_crawl_attempt(
+                    " ".join(rest[script_index + 1:]), depth + 1):
+                    return True
+                continue
+            if head == "eval":
+                if cls._textual_shell_crawl_attempt(" ".join(rest), depth + 1):
+                    return True
+                continue
+            if head == "xargs":
+                template = cls._textual_xargs_template(rest)
+                if template and cls._capabilities_for_executable(
+                    PurePath(template[0]).name.lower()).intersection({"crawl", "enumerate"}):
+                    return True
+                if template and cls._textual_shell_crawl_attempt(" ".join(template), depth + 1):
+                    return True
+                continue
+            if head.startswith(("python", "pypy")):
+                # Use the raw tokens for the script: quote-stripping would
+                # destroy the Python syntax that _textual_python_crawl_attempt
+                # uses to tell a parseable ``print("katana …")`` mention from
+                # an unparseable execution literal.
+                script_index = next(
+                    (index for index, token in enumerate(raw_tokens)
+                     if token.strip("'\"()$`") == "-c"), None)
+                if script_index is not None and cls._textual_python_crawl_attempt(
+                    " ".join(raw_tokens[script_index + 1:])):
+                    return True
+                continue
+            if cls._capabilities_for_executable(head).intersection({"crawl", "enumerate"}):
+                return True
+        return False
+
+    @classmethod
+    def _crawl_command_segments(
+        cls, outcome: ToolOutcome,
+    ) -> list[tuple[tuple[tuple[str, str, int | None, str], ...], tuple[str, ...], bool, tuple[str, ...]]]:
+        """Return per-segment crawl subjects, ``-o`` outputs, validity, redirects.
+
+        Only command segments whose effective executable carries the ``crawl``
+        capability are returned. A segment is valid when it is not a help
+        invocation and names exactly one distinct URL subject: URL-option
+        values (``-u``/``--url``) take precedence, so a scope regex such as
+        ``-cs "^http://..."`` does not inflate the count, while two distinct
+        ``-u`` targets make the segment ambiguous. The fourth element lists
+        stdout redirect destinations attributed to this segment only.
+        """
+        segments = []
+        for argv, redirect_destinations in expanded_shell_commands_with_redirects(cls._shell_command_text(outcome)):
+            unwrapped = cls._unwrap_shell_command(argv)
+            if unwrapped is None:
+                continue
+            executable, rest = unwrapped
+            capabilities = get_shell_command_execution_capabilities(executable)
+            if not capabilities:
+                capabilities = _SHELL_EXECUTION_CAPABILITIES.get(executable, frozenset())
+            if "crawl" not in capabilities:
+                continue
+            url_values: list[str] = []
+            output_values: list[str] = []
+            consumed: set[int] = set()
+            for index, token in enumerate(rest):
+                if index in consumed:
+                    continue
+                if token in _SHELL_URL_OPTIONS and index + 1 < len(rest):
+                    url_values.append(rest[index + 1])
+                    consumed.add(index + 1)
+                elif token.startswith(("--url=", "-u=", "-url=")):
+                    url_values.append(token.split("=", 1)[1])
+                elif token in _SHELL_OUTPUT_OPTIONS and index + 1 < len(rest):
+                    output_values.append(rest[index + 1])
+                    consumed.add(index + 1)
+                elif token.startswith(("--output=", "--output-file=", "-o=")):
+                    output_values.append(token.split("=", 1)[1])
+            if url_values:
+                subjects = tuple(dict.fromkeys(
+                    subject for value in url_values
+                    if (subject := cls._canonical_url_subject(value)) is not None
+                ))
+                valid = len(url_values) == len(subjects) and len(subjects) == 1
+            else:
+                subjects = tuple(dict.fromkeys(
+                    subject for index, token in enumerate(rest)
+                    if index not in consumed and not token.startswith("-")
+                    and (subject := cls._canonical_url_subject(token)) is not None
+                ))
+                valid = len(subjects) == 1
+            # Help spellings with ``=value`` (``-h=true``) are still help;
+            # the prefix before ``=`` decides, so bundled flags like ``-hv``
+            # (a real katana flag) are not mistaken for help.
+            if any(token.split("=", 1)[0] in _SHELL_HELP_OPTIONS for token in rest):
+                valid = False
+            segments.append((subjects, tuple(output_values), valid, tuple(redirect_destinations)))
+        return segments
+
+    @staticmethod
+    def _absolutize_shell_path(value: str, base: str | None = None) -> str:
+        """Resolve a literal shell path against ``base`` (default: operation root)."""
+        candidate = Path(str(value))
+        if candidate.is_absolute():
+            return str(candidate)
+        root = Path(base) if base else (
+            Path(_operation_output_root()) if _operation_output_root() else None
+        )
+        return str(root / candidate) if root else str(candidate)
+
+    @classmethod
+    def _crawl_segment_working_directories(cls, outcome: ToolOutcome) -> list[str | None]:
+        """Return the working directory in effect for each crawl segment.
+
+        Tracks preceding ``cd`` segments in document order, starting from the
+        operation root, in the same order ``_crawl_command_segments`` returns
+        crawl segments, so relative ``-o``/redirect paths resolve against the
+        directory the crawl actually ran in.
+        """
+
+        working = Path(_operation_output_root()) if _operation_output_root() else None
+        directories: list[str | None] = []
+        for argv, _redirects in expanded_shell_commands_with_redirects(cls._shell_command_text(outcome)):
+            unwrapped = cls._unwrap_shell_command(argv)
+            if unwrapped is None:
+                continue
+            executable, rest = unwrapped
+            if executable == "cd":
+                targets = [token for token in rest if not token.startswith("-")]
+                if len(targets) == 1 and targets[0] != "-":
+                    candidate = Path(targets[0])
+                    working = candidate if candidate.is_absolute() else (
+                        working / candidate if working else None
+                    )
+                continue
+            capabilities = get_shell_command_execution_capabilities(executable)
+            if not capabilities:
+                capabilities = _SHELL_EXECUTION_CAPABILITIES.get(executable, frozenset())
+            if "crawl" in capabilities:
+                directories.append(str(working) if working else None)
+        return directories
+
+    def _crawl_bound_output_refs(self, outcome: ToolOutcome, provenance: ShellExecutionProvenance) -> set[str]:
+        """Credit outputs only when a valid crawl segment declared them.
+
+        A crawl wrapped in ``timeout`` and piped through ``tee`` (with trailing
+        verification commands) legitimately has several executables and
+        provenance noise such as ``2>&1``/``/dev/null`` output paths, but the
+        credited file must still be declared by a crawl segment itself, with
+        exactly one distinct ``-o`` target. When the single eligible crawl
+        segment declares no ``-o`` target, only a stdout redirect attributed
+        to that segment itself (not any provenance ``output_paths`` entry, which
+        collects redirects globally with no command attribution) may be
+        credited, and only when exactly one distinct redirect resolves.
+        Capability alone, anywhere in the pipeline, never suffices.
+        """
+        if not provenance.parsed:
+            return set()
+        directories = self._crawl_segment_working_directories(outcome)
+        eligible = [
+            (outputs, redirects, directories[index] if index < len(directories) else None)
+            for index, (_subjects, outputs, valid, redirects)
+            in enumerate(self._crawl_command_segments(outcome)) if valid
+        ]
+        produced = set()
+        for outputs, _redirects, working_directory in eligible:
+            if len(set(outputs)) != 1:
+                continue
+            reference = self._safe_execution_artifact_reference(
+                self._absolutize_shell_path(outputs[0], working_directory))
+            if reference is not None:
+                produced.add(reference)
+        if produced or len(eligible) != 1:
+            return produced
+        outputs, redirects, working_directory = eligible[0]
+        if outputs:
+            # An ``-o`` was declared (but did not resolve); a redirect from
+            # another producer, or a second output form, must not stand in.
+            return produced
+        redirect_refs = {
+            reference for destination in redirects
+            if (reference := self._safe_execution_artifact_reference(
+                self._absolutize_shell_path(destination, working_directory))) is not None
+        }
+        if len(redirect_refs) == 1:
+            produced.update(redirect_refs)
+        return produced
+
+    @classmethod
+    def _crawl_subject_matches(
+        cls, plan: OperationPlan, task: Task, subject_ref: str,
+        subjects: tuple[tuple[str, str, int | None, str], ...],
+    ) -> bool:
+        """Return whether every crawl-segment subject stays inside the frozen subject."""
+        subject = str(subject_ref or "").strip()
+        if subject.startswith("target:"):
+            # Authority-level binding, like the URL branch: the frozen
+            # subject is the assigned target, not a route, so any path under
+            # the target's authority (e.g. ``/admin``) is in scope.
+            target_id = subject.split(":", 1)[1]
+            assigned_authorities = {
+                normalized[:3] for target in plan.targets
+                if target.target_id == target_id and (not task.target_ids or target.target_id in task.target_ids)
+                if (normalized := cls._canonical_url_subject(target.value)) is not None
+            }
+            return bool(subjects) and all(candidate[:3] in assigned_authorities for candidate in subjects)
+        if subject.startswith("/"):
+            assigned_urls = cls._assigned_url_subjects(plan, task)
+            if not assigned_urls:
+                return False
+            authorities = {(scheme, host, port) for scheme, host, port, _path in assigned_urls}
+            route_pattern = cls._route_subject_pattern(subject)
+            return bool(subjects) and all(
+                (scheme, host, port) in authorities and bool(route_pattern.fullmatch(path))
+                for scheme, host, port, path in subjects
+            )
+        normalized_url = cls._canonical_url_subject(subject)
+        if normalized_url is not None:
+            authorities = {value[:3] for value in cls._assigned_url_subjects(plan, task)}
+            return bool(subjects) and all(
+                candidate == normalized_url and (not authorities or candidate[:3] in authorities)
+                for candidate in subjects
+            )
+        # Unrecognized subject forms (for example ``source:workspace``) have
+        # no deterministic URL binding; fail closed rather than crediting
+        # any crawl segment against them.
+        return False
+
+    def _crawl_segment_subjects_match(self, plan: OperationPlan, task: Task, subject_ref: str,
+                                      outcome: ToolOutcome) -> bool:
+        """Require valid crawl segments to exist and all stay inside the frozen subject.
+
+        Generic subject matching sees every URL in the outcome text, so a URL
+        printed by ``echo`` (or fetched by ``curl``) could otherwise stand in
+        for a crawl that itself targeted another authority.
+        """
+        segments = [segment for segment in self._crawl_command_segments(outcome) if segment[2]]
+        if not segments:
+            return False
+        return all(
+            self._crawl_subject_matches(plan, task, subject_ref, segment[0]) for segment in segments
+        )
+
     def _execution_output_refs(self, outcome: ToolOutcome) -> set[str]:
         """Separate produced evidence from references merely consumed by a tool."""
 
@@ -25670,10 +26444,18 @@ tools and durable evidence before relying on it."""
                 produced.add(reference)
         if outcome.tool_name == "shell":
             provenance = self._shell_execution_provenance(outcome)
-            if len(provenance.executables) == 1 and len(provenance.urls) <= 1 and len(provenance.output_paths) == 1:
+            if (
+                len(provenance.executables) == 1 and len(provenance.urls) <= 1 and len(provenance.output_paths) == 1
+                and "crawl" not in self._outcome_execution_capabilities(outcome)
+            ):
                 reference = self._safe_execution_artifact_reference(provenance.output_paths[0])
                 if reference is not None:
                     produced.add(reference)
+            else:
+                # Pipelined/wrapped crawls have several executables and
+                # provenance noise; credit only outputs bound to a valid
+                # crawl command segment (see _crawl_bound_output_refs).
+                produced.update(self._crawl_bound_output_refs(outcome, provenance))
         return produced
 
     @staticmethod
@@ -25997,6 +26779,69 @@ tools and durable evidence before relying on it."""
                         plan, task, tool_outcomes, matched, subject_ref=requirement.subject_ref,
                     ),
                 ]))
+                # Trigger on any shell crawl/enumerate attempt in
+                # ``tool_outcomes``, not only successful parsed candidates:
+                # a failed or unparseable crawl attempt (no parsed
+                # capabilities) must still gate an analyze-only converter
+                # whose own refs would otherwise survive, and an unmatched
+                # evil crawl or a good crawl without ``-o`` must still gate
+                # a converter matched only on a ``target_id`` claim.
+                if expected_capabilities.intersection({"crawl", "enumerate"}) and any(
+                    self._shell_has_crawl_attempt(outcome) for outcome in tool_outcomes
+                ):
+                    # An inventory_manifest may support the criterion only
+                    # when a lineage chain seeded from an execution
+                    # producer (never from an analyze-only converter's own
+                    # target_id claim) reaches it. A shell seed counts only
+                    # when its crawl segments stay inside the frozen
+                    # subject; generic matching alone can be satisfied by
+                    # an unrelated URL (for example an ``echo``) in the
+                    # same command. When a subject-bound execution seed
+                    # actually produced a crawl-bound file, that file is a
+                    # route collection, not a single file, so the manifest
+                    # must also retain at least two distinct in-authority
+                    # routes; a crawl with no crawl-bound output (for
+                    # example an identity-bound authenticated crawl whose
+                    # inventory is built from structured request-usage
+                    # items) is gated by lineage alone.
+                    execution_seeds = [
+                        (outcome, capabilities) for outcome, capabilities in matched
+                        if capabilities.intersection({"crawl", "enumerate", "request", "execute"})
+                        and not (
+                            outcome.tool_name == "shell"
+                            and capabilities.intersection({"crawl", "enumerate"})
+                            and not self._crawl_segment_subjects_match(
+                                plan, task, requirement.subject_ref, outcome)
+                        )
+                    ]
+                    has_crawl_bound_shell_seed = any(
+                        outcome.tool_name == "shell"
+                        and capabilities.intersection({"crawl", "enumerate"})
+                        and bool(self._crawl_bound_output_refs(
+                            outcome, self._shell_execution_provenance(outcome)))
+                        for outcome, capabilities in execution_seeds
+                    )
+                    lineage_refs = set(self._valid_inventory_output_refs_linked_to_execution(
+                        plan, task, tool_outcomes, execution_seeds, subject_ref=requirement.subject_ref,
+                    ))
+                    # Shell crawl/enumerate seeds contribute only outputs
+                    # bound to a crawl segment; other execution seeds keep
+                    # the structured output set.
+                    directly_produced = set().union(*(
+                        self._crawl_bound_output_refs(outcome, self._shell_execution_provenance(outcome))
+                        if outcome.tool_name == "shell"
+                        and capabilities.intersection({"crawl", "enumerate"})
+                        else self._execution_output_refs(outcome)
+                        for outcome, capabilities in execution_seeds
+                    ))
+                    references = [
+                        reference for reference in references
+                        if (reference in lineage_refs or reference in directly_produced)
+                        and (
+                            not has_crawl_bound_shell_seed
+                            or self._inventory_manifest_has_route_collection(plan, task, reference)
+                        )
+                    ]
             manifest_outputs = []
             if procedure is not None and procedure.output_kind == "inventory_manifest":
                 for outcome in tool_outcomes:
@@ -26288,6 +27133,110 @@ tools and durable evidence before relying on it."""
                         return False
         return True
 
+    def _shell_seed_identity_bound(self, plan: OperationPlan, task: Task, outcome: ToolOutcome) -> bool:
+        """Return whether a shell seed carries controller-recorded identity dispatch.
+
+        Journal ``artifact_refs`` are scanned from tool output text, so a
+        bare reference on a shell crawl seed proves nothing about who
+        produced the file. The only non-crawl-bound exception is an
+        ``invocation_context`` authentication entry bound to this operation,
+        task, and a credential authorized for the task, whose entry target
+        is a URL in an assigned authority and whose recorded input binds
+        the outcome: a ``command`` matching the full outcome command or
+        a crawl/enumerate literal shell segment (production records
+        ``shlex.join(argv)`` per segment, so wrapped crawls such as
+        ``timeout … | tee …`` bind through their crawl segment, not the
+        whole pipeline), or -- when no command was recorded -- a ``url``/``target``
+        that is itself a URL in an assigned authority. A non-URL or empty
+        entry target, or a non-URL recorded subject, never satisfies the
+        binding.
+        """
+
+        context = getattr(outcome, "invocation_context", None) or {}
+        entries = context.get("authentication") if isinstance(context, dict) else None
+        if not isinstance(entries, list) or not entries:
+            return False
+        auth_context = task.auth_context if isinstance(getattr(task, "auth_context", None), dict) else {}
+        bound_ids = (
+            [str(item) for item in auth_context.get("credential_ids", ())]
+            if auth_context.get("mode") == "authenticated" else []
+        )
+        if not bound_ids:
+            return False
+        operation_id = getattr(getattr(self, "runtime", None), "operation_id", None)
+        authorities = {value[:3] for value in self._assigned_url_subjects(plan, task)}
+
+        def _authority_bound(value: Any) -> bool:
+            if not isinstance(value, str) or not value.strip():
+                return False
+            normalized = self._canonical_url_subject(value)
+            return normalized is not None and (not authorities or normalized[:3] in authorities)
+
+        outcome_command = self._shell_command_text(outcome)
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            if (entry.get("operation_id") != operation_id or entry.get("task_uid") != task.task_uid
+                    or str(entry.get("credential_id") or "") not in bound_ids):
+                continue
+            if not _authority_bound(entry.get("target")):
+                continue
+            recorded = entry.get("input")
+            if not isinstance(recorded, dict) or not recorded:
+                continue
+            if "command" in recorded:
+                recorded_command = recorded.get("command")
+                if not isinstance(recorded_command, str) or not recorded_command.strip():
+                    continue
+                if recorded_command == outcome_command:
+                    return True
+                # A recorded segment binds only when it is itself the
+                # crawl/enumerate segment (after unwrapping wrappers), not
+                # an incidental sibling such as ``tee`` in the pipeline.
+                for argv in literal_shell_commands(outcome_command):
+                    if shlex.join(argv) != recorded_command:
+                        continue
+                    unwrapped = self._unwrap_shell_command(argv)
+                    if unwrapped is not None and self._capabilities_for_executable(
+                        unwrapped[0]).intersection({"crawl", "enumerate"}):
+                        return True
+                continue
+            subjects = [recorded.get(field) for field in ("url", "target")]
+            if subjects and all(_authority_bound(value) for value in subjects if value):
+                if any(value for value in subjects):
+                    return True
+            continue
+        return False
+
+    def _inventory_manifest_has_route_collection(self, plan: OperationPlan, task: Task, reference: str) -> bool:
+        """Return whether a manifest retains at least two distinct in-authority routes.
+
+        The controller loader already drops endpoints outside registered
+        targets; distinctness is by authority and path, so query-only
+        variants of one route do not inflate the collection. When no
+        assigned target yields a URL authority, the authority check is
+        vacuous and the loader / ``target_id`` bindings alone decide.
+        """
+
+        try:
+            manifest, _digest = self._load_controller_inventory_manifest(plan, reference)
+        except (OSError, TypeError, ValueError):
+            return False
+        authorities = {value[:3] for value in self._assigned_url_subjects(plan, task)}
+        items = manifest.get("items", []) if isinstance(manifest, dict) else []
+        if not isinstance(items, list):
+            items = []
+        routes = set()
+        for item in items:
+            if not isinstance(item, dict) or item.get("kind") != "endpoint":
+                continue
+            if task.target_ids and item.get("target_id") not in task.target_ids:
+                continue
+            normalized = self._canonical_url_subject(str(item.get("value") or ""))
+            if normalized is not None and (not authorities or normalized[:3] in authorities):
+                routes.add(normalized[:4])
+        return len(routes) >= 2
+
     def _valid_inventory_output_refs_linked_to_execution(
         self,
         plan: OperationPlan,
@@ -26319,16 +27268,50 @@ tools and durable evidence before relying on it."""
         for outcome, _capabilities in sorted(matched_outcomes, key=lambda item: item[0].sequence):
             if not outcome.success:
                 continue
+            has_crawl_attempt = outcome.tool_name == "shell" and self._shell_has_crawl_attempt(outcome)
+            if has_crawl_attempt and not self._crawl_segment_subjects_match(plan, task, subject_ref, outcome):
+                # A shell crawl/enumerate attempt whose crawl segments leave
+                # the frozen subject (for example a crawl of another
+                # authority masked by an ``echo`` of the target) must not
+                # seed trust from its own ``artifact_refs`` either. The
+                # attempt-based trigger also covers nested/unparseable
+                # crawls that carry no parsed crawl capability.
+                continue
             lineage_by_output: dict[str, Any] = {}
             for link in getattr(outcome, "artifact_lineage", ()) or ():
                 canonical = self._canonical_current_operation_reference(link.output_ref)
                 if canonical is not None and canonical not in lineage_by_output:
                     lineage_by_output[canonical] = link
+            is_shell_crawl_seed = outcome.tool_name == "shell" and (
+                has_crawl_attempt or bool(_capabilities.intersection({"crawl", "enumerate"}))
+            )
             candidates = list(dict.fromkeys(
                 [reference for reference in lineage_by_output]
-                + [reference for reference in (getattr(outcome, "artifact_refs", ()) or ())
-                   if self._canonical_current_operation_reference(reference) not in lineage_by_output]
+                + ([] if is_shell_crawl_seed else [
+                    reference for reference in (getattr(outcome, "artifact_refs", ()) or ())
+                    if self._canonical_current_operation_reference(reference) not in lineage_by_output
+                ])
             ))
+            if is_shell_crawl_seed:
+                # Journal ``artifact_refs`` are scanned from tool output
+                # text, so a bare reference proves only that the file was
+                # mentioned, not that this crawl produced it. Seed only
+                # producer-recorded lineage outputs and crawl-segment-bound
+                # outputs -- plus bare ``artifact_refs`` when the seed is
+                # identity-bound by controller-recorded invocation context
+                # (an authenticated crawl without ``-o``). Never use
+                # ``_execution_output_refs``, which for non-journaled
+                # outcomes also extracts references from summary prose.
+                if self._shell_seed_identity_bound(plan, task, outcome):
+                    candidates.extend(reference for reference in
+                                      (getattr(outcome, "artifact_refs", ()) or ())
+                                      if self._canonical_current_operation_reference(reference)
+                                      not in lineage_by_output and reference not in candidates)
+                candidates.extend(sorted(
+                    reference for reference in self._crawl_bound_output_refs(
+                        outcome, self._shell_execution_provenance(outcome))
+                    if reference not in candidates
+                ))
             for raw_reference in candidates:
                 reference = self._canonical_current_operation_reference(raw_reference)
                 if reference is None:
@@ -26405,6 +27388,29 @@ tools and durable evidence before relying on it."""
         )
         return matched
 
+    def _effective_requirement_capabilities(
+        self,
+        plan: OperationPlan,
+        task: Task,
+        requirement: ExecutionRequirement,
+    ) -> set[str]:
+        """Return the capability expectation for one frozen requirement.
+
+        Explicit ``requirement.capabilities`` win; when they are empty the
+        expectation is inherited from the canonicalized procedure methods,
+        mirroring ``_resolve_controller_execution_evidence``. Production
+        crawl requirements are created with ``capabilities=()``, so gates
+        that only consult ``requirement.capabilities`` would miss them.
+        """
+
+        if requirement.capabilities:
+            return set(requirement.capabilities)
+        procedure = task.acceptance.basis.procedure
+        return set(canonical_procedure_methods(
+            procedure.methods if procedure is not None else ("analyze",),
+            self._task_execution_targets(plan, task),
+        ))
+
     def _valid_required_output_artifact_refs(
         self,
         plan: OperationPlan,
@@ -26436,8 +27442,27 @@ tools and durable evidence before relying on it."""
                 matched.tool_use_id for matched in matched_outcomes
             }:
                 continue
+            candidate_refs = self._artifact_refs_from_tool_outcomes([outcome])
+            if (
+                outcome.tool_name == "shell"
+                and requirement is not None
+                and "crawl" in self._effective_requirement_capabilities(plan, task, requirement)
+            ):
+                # _artifact_refs_from_tool_outcomes adds every existing
+                # provenance output path without attribution (and misses
+                # ``-o=``/``--output=`` forms that provenance only collects
+                # separately). For crawl requirements, a shell outcome must
+                # also have valid crawl segments inside the frozen subject,
+                # and only outputs bound to those segments count: keep the
+                # provenance-derived candidates that are bound, then union in
+                # bound refs provenance never surfaced.
+                if not self._crawl_segment_subjects_match(plan, task, requirement.subject_ref, outcome):
+                    continue
+                bound_refs = self._execution_output_refs(outcome)
+                candidate_refs = [ref for ref in candidate_refs if ref in bound_refs]
+                candidate_refs.extend(sorted(ref for ref in bound_refs if ref not in candidate_refs))
             matching_outcomes.append(outcome)
-            for reference in self._artifact_refs_from_tool_outcomes([outcome]):
+            for reference in candidate_refs:
                 if not self._execution_artifact_is_current_operation(reference):
                     continue
                 if procedure is not None and procedure.output_kind == "inventory_manifest":

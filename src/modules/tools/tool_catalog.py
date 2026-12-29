@@ -98,6 +98,26 @@ def get_shell_command_execution_capabilities(executable: str) -> frozenset[str]:
     return frozenset()
 
 
+def get_crawl_enumerate_executables() -> frozenset[str]:
+    """Return configured executable names whose execution caps include crawl/enumerate."""
+
+    names = set()
+    for tool_name, raw_config in _get_cyber_tools().items():
+        config = raw_config if isinstance(raw_config, dict) else {}
+        capabilities = config.get("execution_caps") or []
+        if isinstance(capabilities, str):
+            capabilities = [capabilities]
+        if not frozenset(str(capability).strip().casefold() for capability in capabilities) & {
+            "crawl", "enumerate",
+        }:
+            continue
+        names.add(str(tool_name).strip().casefold())
+        command = str(config.get("command") or "").strip()
+        if command:
+            names.add(command.casefold())
+    return frozenset(names)
+
+
 def remove_shell_command(available: list[str], executable: str) -> list[str]:
     """Remove configured tool names that resolve to an unavailable executable."""
 

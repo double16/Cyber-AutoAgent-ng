@@ -220,6 +220,21 @@ def query_db_summary(db_path: Path, logical_target: str, operation_id: str) -> d
                     (logical_target, operation_id),
                 ).fetchall()
                 summary["tasks_by_status"] = {status: count for status, count in rows}
+                # The scheduler has no current-phase pointer; the active task's
+                # phase is the only authoritative phase-of-work signal. Guard on
+                # column presence so older/minimal schemas degrade gracefully.
+                columns = {row[1] for row in check.execute("PRAGMA table_info(tasks)")}
+                if "phase" in columns:
+                    wanted = ["phase"] + [name for name in ("task_uid", "title") if name in columns]
+                    order_by = "phase, created_at" if "created_at" in columns else "phase"
+                    active = check.execute(
+                        f"SELECT {', '.join(wanted)} FROM tasks "
+                        f"WHERE logical_target=? AND operation_id=? AND status='active' "
+                        f"ORDER BY {order_by} LIMIT 1",
+                        (logical_target, operation_id),
+                    ).fetchone()
+                    if active:
+                        summary["active_task"] = dict(zip(wanted, active))
             if table_exists(check, "finding_records"):
                 row = check.execute(
                     "SELECT COUNT(*) FROM finding_records "
@@ -393,10 +408,16 @@ def render_digest(digest: dict) -> str:
         ),
     ]
     if progress:
-        lines.append(
+        progress_line = (
             f"Progress: {progress.get('progressPercent')}% duration={progress.get('duration')} "
             f"agent={progress.get('agent_type')} health={health.get('status') or health.get('score') or 'unknown'}"
         )
+        # health.incomplete_phase_ids comes from the last progress_update; omit
+        # it when the health snapshot does not carry it (e.g. early/unavailable).
+        incomplete = health.get("incomplete_phase_ids") if isinstance(health, dict) else None
+        if isinstance(incomplete, list):
+            progress_line += f" incomplete_phases={incomplete}"
+        lines.append(progress_line)
     if window.get("terminal"):
         terminal = window["terminal"]
         lines.append(f"Terminal event: {terminal['type']} reason={terminal.get('termination_reason')} line {terminal['line']}")
@@ -406,11 +427,19 @@ def render_digest(digest: dict) -> str:
                      f"{phase.get('phase_title') or ''} ({phase.get('status') or 'seen'}) line {phase['line']}")
     if digest["db"].get("available"):
         plan = digest["db"].get("plan") or {}
-        lines.append(
+        db_line = (
             f"DB: {plan.get('total_phases')} phases "
             f"assessment_complete={plan.get('assessment_complete')} "
             f"tasks={digest['db'].get('tasks_by_status', {})} findings={digest['db'].get('finding_records')}"
         )
+        active_task = digest["db"].get("active_task")
+        if isinstance(active_task, dict) and active_task.get("phase") is not None:
+            db_line += f" active: phase {active_task['phase']}"
+            if active_task.get("title"):
+                db_line += f" {str(active_task['title'])[:80]}"
+        else:
+            db_line += " active: none"
+        lines.append(db_line)
     else:
         lines.append("DB: unavailable (counts above are from the log window only)")
     for line_number, text in window.get("significant", []):

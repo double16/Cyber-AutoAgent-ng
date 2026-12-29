@@ -12,6 +12,7 @@ from strands import ToolContext
 from modules.handlers.utils import get_tool_spec
 from modules.storage.credential_encryption import CredentialEncryptionError, CredentialPayloadCipher
 from modules.tools.credentials import (
+    _resolve_active_task_target,
     begin_email_mfa_retrieval,
     build_checked_out_idor_login_contexts,
     canonicalize_credential_target,
@@ -946,6 +947,146 @@ def test_target_canonicalization_preserves_non_default_port_and_path():
     assert canonicalize_credential_target("HTTPS://EXAMPLE.TEST:8443/Login?next=/dashboard#fragment") == (
         "https://example.test:8443/Login?next=/dashboard"
     )
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "http://waroak.tail8d2930.ts.net:3001",
+        "http://waroak.tail8d2930.ts.net:3001/",
+        "http://host.example.test:3001",
+        "http://host.example.test:3001/",
+        "https://example.test",
+        "https://example.test/",
+        "HTTPS://EXAMPLE.TEST:443/",
+        "https://example.test/?next=/dashboard",
+        "https://example.test?next=/dashboard",
+    ],
+)
+def test_target_canonicalization_normalizes_root_path(target):
+    assert canonicalize_credential_target(target) in {
+        "http://waroak.tail8d2930.ts.net:3001",
+        "http://host.example.test:3001",
+        "https://example.test",
+        "https://example.test?next=/dashboard",
+    }
+
+
+def test_target_canonicalization_root_equality_and_non_root_strictness():
+    assert canonicalize_credential_target("http://host.example.test:3001/") == (
+        canonicalize_credential_target("http://host.example.test:3001")
+    )
+    assert canonicalize_credential_target("https://example.test/") == canonicalize_credential_target(
+        "https://example.test"
+    )
+    assert canonicalize_credential_target("https://example.test/?next=/dashboard") == (
+        canonicalize_credential_target("https://example.test?next=/dashboard")
+    )
+    # Non-root paths stay strict: a trailing slash on a real path is not normalized away.
+    assert canonicalize_credential_target("https://example.test/app") != canonicalize_credential_target(
+        "https://example.test/app/"
+    )
+    assert canonicalize_credential_target("https://example.test/app/") == "https://example.test/app/"
+    assert canonicalize_credential_target("https://example.test/app") != canonicalize_credential_target(
+        "https://example.test"
+    )
+    with pytest.raises(ValueError, match="userinfo"):
+        canonicalize_credential_target("https://user:secret@example.test/")
+
+
+@pytest.mark.parametrize(
+    ("plan_target", "bound_target"),
+    [
+        ("http://host.example.test:3001/", "http://host.example.test:3001"),
+        ("http://host.example.test:3001", "http://host.example.test:3001/"),
+        ("http://host.example.test:3001/", "http://host.example.test:3001/"),
+        ("http://host.example.test:3001", "http://host.example.test:3001"),
+    ],
+)
+def test_store_credential_accepts_bound_target_with_root_slash_mismatch(
+    tmp_path, monkeypatch, plan_target, bound_target
+):
+    store = SQLiteApplicationStore(str(tmp_path / "credentials.db"), "logical-target")
+    monkeypatch.setattr("modules.tools.credentials._get_database_store", lambda: store)
+    monkeypatch.setattr("modules.tools.credentials._operation_id", lambda: "op-1")
+    _store_active_target_task(store, target=plan_target)
+
+    stored = json.loads(
+        store_credential(
+            "username_password",
+            {"username": "member@example.test", "password": "secret"},
+            bound_target,
+            "member",
+            origin="registered",
+            evidence_refs=["artifact:registration-result.json"],
+        )
+    )
+
+    assert stored["stored"] is True
+    assert stored["credential"]["target"] == "http://host.example.test:3001"
+
+
+@pytest.mark.parametrize(
+    "bound_target",
+    [
+        "http://other.example.test:3001",
+        "http://host.example.test:3002",
+        "https://host.example.test:3001",
+        "http://host.example.test:3001/app",
+        "http://host.example.test:3001/app/",
+        "http://user:secret@host.example.test:3001",
+        "http://user:secret@host.example.test:3001/",
+    ],
+)
+def test_store_credential_rejects_out_of_scope_bound_targets(tmp_path, monkeypatch, bound_target):
+    store = SQLiteApplicationStore(str(tmp_path / "credentials.db"), "logical-target")
+    monkeypatch.setattr("modules.tools.credentials._get_database_store", lambda: store)
+    monkeypatch.setattr("modules.tools.credentials._operation_id", lambda: "op-1")
+    _store_active_target_task(store, target="http://host.example.test:3001/")
+
+    with pytest.raises(ValueError, match="userinfo|outside the active task target scope"):
+        store_credential(
+            "username_password",
+            {"username": "member@example.test", "password": "secret"},
+            bound_target,
+            "member",
+            origin="registered",
+            evidence_refs=["artifact:registration-result.json"],
+        )
+
+
+@pytest.mark.parametrize("plan_target", ["http://host.example.test:3001/", "http://host.example.test:3001"])
+@pytest.mark.parametrize(
+    "bound_target", ["http://host.example.test:3001", "http://host.example.test:3001/", "app"]
+)
+def test_resolve_active_task_target_accepts_root_slash_variants_and_target_id(
+    tmp_path, monkeypatch, plan_target, bound_target
+):
+    store = SQLiteApplicationStore(str(tmp_path / "credentials.db"), "logical-target")
+    monkeypatch.setattr("modules.tools.credentials._get_database_store", lambda: store)
+    _store_active_target_task(store, target=plan_target)
+
+    assert _resolve_active_task_target(store, "op-1", bound_target) == "http://host.example.test:3001"
+
+
+@pytest.mark.parametrize(
+    "bound_target",
+    [
+        "http://other.example.test:3001/",
+        "http://host.example.test:3002/",
+        "https://host.example.test:3001/",
+        "http://host.example.test:3001/app",
+        "http://host.example.test:3001/app/",
+        "http://user:secret@host.example.test:3001/",
+    ],
+)
+def test_resolve_active_task_target_rejects_non_root_and_authority_differences(tmp_path, monkeypatch, bound_target):
+    store = SQLiteApplicationStore(str(tmp_path / "credentials.db"), "logical-target")
+    monkeypatch.setattr("modules.tools.credentials._get_database_store", lambda: store)
+    _store_active_target_task(store, target="http://host.example.test:3001/")
+
+    with pytest.raises(ValueError, match="userinfo|outside the active task target scope"):
+        _resolve_active_task_target(store, "op-1", bound_target)
 
 
 def test_task_authentication_context_requires_a_credential_for_authenticated_work():
