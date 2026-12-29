@@ -219,7 +219,9 @@ def canonicalize_credential_target(target: str) -> str:
     netloc = hostname if port in {None, default_port} else f"{hostname}:{port}"
     if parsed.username or parsed.password:
         raise ValueError("credential target must not embed userinfo")
-    return urlunsplit((parsed.scheme.lower(), netloc, parsed.path or "", parsed.query, ""))
+    # The empty path and "/" identify the same root target; non-root paths stay strict.
+    path = parsed.path if parsed.path not in {"", "/"} else ""
+    return urlunsplit((parsed.scheme.lower(), netloc, path, parsed.query, ""))
 
 
 def _require_string(values: dict[str, Any], key: str) -> str:

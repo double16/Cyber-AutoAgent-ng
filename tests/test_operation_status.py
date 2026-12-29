@@ -325,6 +325,117 @@ def test_status_main(tmp_path, capsys):
     assert status.main(["--state", str(tmp_path / "missing.json")]) == 2
 
 
+def test_render_digest_reports_incomplete_phases_from_progress_health():
+    digest = {
+        "operation_id": "OP_1", "target": "bc", "process_alive": True, "container_running": True,
+        "log_bytes": 100, "quiet_seconds": 60, "new_lines": 3,
+        "window": {"counts": {"task_started": 1, "task_done": 0, "error": 0},
+                   "last_progress": {"progressPercent": 1, "duration": "1m",
+                                     "health": {"status": "available", "score": 0.65,
+                                                "incomplete_phase_ids": [1, 6]},
+                                     "agent_type": "worker"},
+                   "phase": None, "terminal": None, "significant": []},
+        "db": {"available": False}, "alerts": [],
+    }
+    rendered = status.render_digest(digest)
+    assert "incomplete_phases=[1, 6]" in rendered
+
+
+def test_render_digest_omits_incomplete_phases_when_health_lacks_it():
+    digest = {
+        "operation_id": "OP_1", "target": "bc", "process_alive": True, "container_running": True,
+        "log_bytes": 100, "quiet_seconds": 60, "new_lines": 1,
+        "window": {"counts": {"task_started": 0, "task_done": 0, "error": 0},
+                   "last_progress": {"progressPercent": 0, "duration": "1m",
+                                     "health": {"status": "unavailable"}, "agent_type": "worker"},
+                   "phase": None, "terminal": None, "significant": []},
+        "db": {"available": False}, "alerts": [],
+    }
+    assert "incomplete_phases" not in status.render_digest(digest)
+
+
+def test_render_digest_reports_active_task_phase_from_db():
+    digest = {
+        "operation_id": "OP_1", "target": "bc", "process_alive": True, "container_running": True,
+        "log_bytes": 100, "quiet_seconds": 60, "new_lines": 1,
+        "window": {"counts": {"task_started": 0, "task_done": 0, "error": 0},
+                   "last_progress": None, "phase": None, "terminal": None, "significant": []},
+        "db": {"available": True, "plan": {"total_phases": 8, "assessment_complete": 0},
+               "tasks_by_status": {"active": 1, "done": 2}, "finding_records": 3,
+               "active_task": {"phase": 1, "task_uid": "abc", "title": "Authentication and workflow mapping"}},
+        "alerts": [],
+    }
+    rendered = status.render_digest(digest)
+    assert "active: phase 1 Authentication and workflow mapping" in rendered
+
+
+def test_render_digest_reports_active_none_when_db_available_without_active_task():
+    digest = {
+        "operation_id": "OP_1", "target": "bc", "process_alive": True, "container_running": True,
+        "log_bytes": 100, "quiet_seconds": 60, "new_lines": 1,
+        "window": {"counts": {"task_started": 0, "task_done": 0, "error": 0},
+                   "last_progress": None, "phase": None, "terminal": None, "significant": []},
+        "db": {"available": True, "plan": {"total_phases": 8, "assessment_complete": 0},
+               "tasks_by_status": {"done": 2}, "finding_records": 0},
+        "alerts": [],
+    }
+    assert "active: none" in status.render_digest(digest)
+
+
+def test_query_db_summary_reports_active_task_phase(tmp_path):
+    import sqlite3
+    db = tmp_path / "cyber_autoagent.db"
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE plans (logical_target TEXT, operation_id TEXT, total_phases INT, assessment_complete INT)")
+    conn.execute("CREATE TABLE tasks (logical_target TEXT, operation_id TEXT, phase INT, status TEXT, task_uid TEXT, title TEXT, created_at TEXT)")
+    conn.execute("CREATE TABLE finding_records (logical_target TEXT, operation_id TEXT)")
+    conn.execute("INSERT INTO plans VALUES ('bc', 'OP_1', 8, 0)")
+    conn.execute("INSERT INTO tasks VALUES ('bc', 'OP_1', 3, 'active', 'later', 'Later phase task', '2026-12-28T15:00:00')")
+    conn.execute("INSERT INTO tasks VALUES ('bc', 'OP_1', 1, 'active', 'earlier', 'Authentication and workflow mapping', '2026-12-28T14:00:00')")
+    conn.execute("INSERT INTO tasks VALUES ('bc', 'OP_1', 1, 'done', 'finished', 'Done task', '2026-12-28T13:00:00')")
+    conn.commit()
+    conn.close()
+    summary = status.query_db_summary(db, "bc", "OP_1")
+    assert summary["active_task"] == {"phase": 1, "task_uid": "earlier",
+                                      "title": "Authentication and workflow mapping"}
+    assert summary["tasks_by_status"] == {"active": 2, "done": 1}
+
+
+def test_query_db_summary_active_task_degrades_without_phase_column(tmp_path):
+    import sqlite3
+    db = tmp_path / "cyber_autoagent.db"
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE tasks (logical_target TEXT, operation_id TEXT, status TEXT)")
+    conn.execute("INSERT INTO tasks VALUES ('bc', 'OP_1', 'active')")
+    conn.commit()
+    conn.close()
+    summary = status.query_db_summary(db, "bc", "OP_1")
+    assert summary["available"] is True
+    assert "active_task" not in summary
+
+
+def test_build_digest_renders_active_phase_and_incomplete_phases(tmp_path):
+    target_dir = tmp_path / "outputs" / "bc" / "OP_1"
+    target_dir.mkdir(parents=True)
+    (target_dir / "cyber_operations.log").write_text(
+        event({"type": "progress_update", "progressPercent": 1, "duration": "1m",
+               "health": {"status": "available", "incomplete_phase_ids": [1, 6]},
+               "agent_type": "worker"}) + "\n"
+    )
+    digest = status.build_digest(
+        repo_root=tmp_path, state={"pid": 999999}, target="bc", operation_id="OP_1",
+        cursor_path=None, quiet_minutes=30, error_burst=3,
+        pid_alive_fn=lambda pid: True, container_running_fn=lambda: True,
+        query_db_fn=lambda *_a: {"available": True, "plan": {"total_phases": 8, "assessment_complete": 0},
+                                 "tasks_by_status": {"active": 1}, "finding_records": 3,
+                                 "active_task": {"phase": 1, "task_uid": "abc", "title": "Auth mapping"}},
+        advance_cursor=False,
+    )
+    rendered = status.render_digest(digest)
+    assert "incomplete_phases=[1, 6]" in rendered
+    assert "active: phase 1 Auth mapping" in rendered
+
+
 def test_execute_launch_pins_new_operation_and_writes_state(tmp_path):
     calls = []
 

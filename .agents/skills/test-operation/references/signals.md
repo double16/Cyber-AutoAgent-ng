@@ -10,12 +10,13 @@ possible, so parse with `JSONDecoder.raw_decode`, not a whole-line parse).
 | Signal | Source | Meaning |
 |---|---|---|
 | Liveness | Recorded PID + `docker ps` | Process/container still up. Process gone with no termination marker is an alert. |
-| Progress | `progress_update` events | `progressPercent`, `duration`, `agent_type`, `health` — last one wins. |
-| Phase | `workflow_activity` events with `phase_id` / `phase_title`; fallback `Current phase: N/M` in plain output | Last seen phase. A change in `phase_id` vs. the cursor state is an alert. |
+| Progress | `progress_update` events | `progressPercent`, `duration`, `agent_type`, `health` — last one wins. Rendered as `incomplete_phases=[...]` from `health.incomplete_phase_ids` when the last snapshot carries it; omitted when absent (e.g. early/unavailable health). |
+| Phase | `workflow_activity` events with `phase_id` / `phase_title`; fallback `Current phase: N/M` in plain output | Last seen phase. A change in `phase_id` vs. the cursor state is an alert. This is last-seen activity, not scheduler state: the scheduler has no current-phase pointer. |
+| Active task | SQLite snapshot, `tasks` row with `status='active'` | The active task's `phase` (and title) — authoritative work-distribution signal under global task selection. Rendered as `active: phase N <title>` on the DB line; `active: none` when no task is active. |
 | Work | `task_started` / `task_done` counts, `workflow_activity` counts | New work in this window only. |
 | Errors | `error` events, `Traceback` lines, ` - ERROR - ` plain lines | ≥3 new error lines in one window is an error-burst alert. Individual tool failures are not forensic issues (see forensics skill). |
 | Termination | `operation_terminated` / `operation_finalized` events | Always an alert; includes `termination_reason`, `assessment_complete`, and `workflow_coverage_summary`. |
-| DB counts | SQLite online-backup snapshot + `PRAGMA integrity_check` gate | `plans.total_phases/assessment_complete`, `tasks` status counts, `finding_records` count. Unavailable → log-only, never fatal. |
+| DB counts | SQLite online-backup snapshot + `PRAGMA integrity_check` gate | `plans.total_phases/assessment_complete`, `tasks` status counts, `finding_records` count, active task. Unavailable → log-only, never fatal. |
 
 ## Quiet
 

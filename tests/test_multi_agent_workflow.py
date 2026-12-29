@@ -39,6 +39,7 @@ from modules.tools import browser as browser_mod
 from modules.tools import browser_inventory as browser_inventory_tool
 from modules.tools import memory as memory_mod
 from modules.tools import optional_tool_selection as credential_selection
+from modules.tools import recon_inventory_manifest as recon_inventory_manifest_mod
 from modules.tools.artifact_lineage import (
     INVENTORY_CONVERSION,
     ArtifactLineageLink,
@@ -5121,6 +5122,1658 @@ def test_controller_matches_root_url_with_trailing_slash_from_structured_shell_i
 
     assert MultiAgentWorkflowController._outcome_matches_execution_subject(plan, task, "/", outcome)
     assert MultiAgentWorkflowController._outcome_matches_execution_subject(plan, task, "target:target-1", outcome)
+
+
+def _op_katana_plan_task():
+    plan = OperationPlan(
+        objective="assess",
+        total_phases=1,
+        phases=[PlanPhase(id=1, title="Test",)],
+        targets=[OperationTarget("target-1", "http://waroak.tail8d2930.ts.net:3001/", "network")],
+    )
+    task = TaskModel(
+        task_uid="op-katana-crawl",
+        title="Bounded crawl and route discovery for target-1",
+        objective="Bounded crawl and route discovery for target-1",
+        acceptance=_acceptance(),
+        phase=1,
+        status="active",
+        target_ids=["target-1"],
+    )
+    return plan, task
+
+
+def _op_katana_command(*, quoted: bool) -> str:
+    """Return the OP katana pipeline, differing only in ``-u`` URL quoting."""
+    url = (
+        '"http://waroak.tail8d2930.ts.net:3001/"'
+        if quoted else "http://waroak.tail8d2930.ts.net:3001/"
+    )
+    return (
+        f"timeout 240 katana -u {url} -d 3 -j -fx -sr "
+        '-srd artifacts/katana_responses -cs "^http://waroak\\.tail8d2930\\.ts\\.net:3001/" '
+        "-rl 10 -timeout 10 -duc -nc -o artifacts/katana_crawl.jsonl -v 2>&1 "
+        '| tee artifacts/katana_crawl.log; echo "EXIT:${PIPESTATUS[0]}"; '
+        "wc -l artifacts/katana_crawl.jsonl artifacts/katana_crawl.log 2>&1; "
+        "ls artifacts/katana_responses 2>/dev/null | wc -l; "
+        "head -c 2000 artifacts/katana_crawl.jsonl 2>/dev/null"
+    )
+
+
+def test_controller_matches_root_route_from_op_katana_timeout_pipeline_shape():
+    # Regression for OP_20261228_140634 (task 3a7b2425, L3688): the successful
+    # second katana run was a quoted -u URL wrapped in timeout and piped
+    # through tee, with trailing verification commands. Provenance and
+    # capabilities are correct (crawl + analyze), yet the frozen "/" subject
+    # was not matched, so the crawl credit was dropped.
+    plan, task = _op_katana_plan_task()
+    journal = ToolOutcomeJournal()
+    outcome = journal.append(
+        tool_use_id="call_43f6d7652b0867fe8112d4376e4c4fb8_0",
+        tool_name="shell",
+        success=True,
+        correctable=False,
+        tool_input={
+            "command": _op_katana_command(quoted=True),
+            "timeout": 280,
+        },
+        output="24 artifacts/katana_crawl.jsonl",
+    )
+
+    assert MultiAgentWorkflowController._outcome_execution_capabilities(outcome) == {"analyze", "crawl"}
+    assert ("http", "waroak.tail8d2930.ts.net", 3001, "/") in MultiAgentWorkflowController._outcome_url_subjects(outcome)
+    assert ("http", "waroak.tail8d2930.ts.net", 3001, "/\\") not in MultiAgentWorkflowController._outcome_url_subjects(
+        outcome)
+    assert MultiAgentWorkflowController._outcome_matches_execution_subject(plan, task, "/", outcome)
+    assert MultiAgentWorkflowController._outcome_matches_execution_subject(plan, task, "target:target-1", outcome)
+
+
+def test_controller_matches_root_route_from_unquoted_katana_timeout_pipeline_shape():
+    # Control for the OP shape above: the identical wrapper, pipeline, flags,
+    # and trailing verification commands, but an unquoted -u URL. Timeout and
+    # tee alone must not drop the "/" credit.
+    plan, task = _op_katana_plan_task()
+    journal = ToolOutcomeJournal()
+    outcome = journal.append(
+        tool_use_id="katana-unquoted-1",
+        tool_name="shell",
+        success=True,
+        correctable=False,
+        tool_input={
+            "command": _op_katana_command(quoted=False),
+            "timeout": 280,
+        },
+        output="24 artifacts/katana_crawl.jsonl",
+    )
+
+    assert MultiAgentWorkflowController._outcome_execution_capabilities(outcome) == {"analyze", "crawl"}
+    assert MultiAgentWorkflowController._outcome_matches_execution_subject(plan, task, "/", outcome)
+    assert MultiAgentWorkflowController._outcome_matches_execution_subject(plan, task, "target:target-1", outcome)
+
+
+def test_url_subjects_in_text_strips_json_escape_backslash():
+    # Re-serializing structured shell input with json.dumps escapes the closing
+    # quote of a quoted URL; the escape backslash must not become part of the
+    # extracted path.
+    text = json.dumps({"command": 'katana -u "http://target.test:8443/" -o artifacts/x.jsonl'})
+    assert MultiAgentWorkflowController._url_subjects_in_text(text) == [("http", "target.test", 8443, "/")]
+    assert MultiAgentWorkflowController._url_subjects_in_text(
+        'katana -u "http://target.test:8443/path" -o artifacts/x.jsonl',
+    ) == [("http", "target.test", 8443, "/path")]
+
+
+def test_outcome_url_subjects_from_structured_input_only_with_quoted_url():
+    plan, _task = _op_katana_plan_task()
+    outcome = ToolOutcome(
+        sequence=1,
+        tool_use_id="shell-1",
+        tool_name="shell",
+        success=True,
+        correctable=False,
+        input_summary="x" * 500,
+        output_summary="crawl complete",
+        structured_input={"command": 'katana -u "http://waroak.tail8d2930.ts.net:3001/" '
+                                      "-o artifacts/katana_crawl.jsonl"},
+    )
+    assert plan.targets[0].target_id == "target-1"
+    assert MultiAgentWorkflowController._outcome_url_subjects(outcome) == [
+        ("http", "waroak.tail8d2930.ts.net", 3001, "/"),
+    ]
+
+
+@pytest.mark.parametrize("command", [
+    'katana -u "http://waroak.tail8d2930.ts.net:3001/" -o artifacts/katana_crawl.jsonl',
+    'timeout 240 katana -u "http://waroak.tail8d2930.ts.net:3001/" -o artifacts/katana_crawl.jsonl',
+    ('timeout 240 katana -u "http://waroak.tail8d2930.ts.net:3001/" -o artifacts/katana_crawl.jsonl '
+     "| tee artifacts/katana_crawl.log"),
+    _op_katana_command(quoted=True),
+])
+def test_controller_matches_root_route_from_quoted_katana_shapes(command):
+    plan, task = _op_katana_plan_task()
+    outcome = ToolOutcomeJournal().append(
+        tool_use_id="katana-shape-1",
+        tool_name="shell",
+        success=True,
+        correctable=False,
+        tool_input={"command": command},
+        output="24 artifacts/katana_crawl.jsonl",
+    )
+    assert MultiAgentWorkflowController._outcome_execution_capabilities(outcome) == {"analyze", "crawl"}
+    assert ("http", "waroak.tail8d2930.ts.net", 3001, "/") in MultiAgentWorkflowController._outcome_url_subjects(outcome)
+    assert MultiAgentWorkflowController._outcome_matches_execution_subject(plan, task, "/", outcome)
+    assert MultiAgentWorkflowController._outcome_matches_execution_subject(plan, task, "target:target-1", outcome)
+
+
+@pytest.mark.parametrize("url,expected_target", [
+    # Authority mismatches are out of boundary for both the frozen root route
+    # and the authority-level target subject.
+    ("http://other.tail8d2930.ts.net:3001/", False),
+    ("http://waroak.tail8d2930.ts.net:3002/", False),
+    ("https://waroak.tail8d2930.ts.net:3001/", False),
+    # /admin is under the assigned authority but is not the frozen "/" route.
+    ("http://waroak.tail8d2930.ts.net:3001/admin", True),
+])
+def test_controller_rejects_quoted_katana_out_of_boundary_urls(url, expected_target):
+    plan, task = _op_katana_plan_task()
+    outcome = ToolOutcomeJournal().append(
+        tool_use_id="katana-oob-1",
+        tool_name="shell",
+        success=True,
+        correctable=False,
+        tool_input={"command": f'timeout 240 katana -u "{url}" -o artifacts/katana_crawl.jsonl '
+                               "| tee artifacts/katana_crawl.log"},
+        output="24 artifacts/katana_crawl.jsonl",
+    )
+    assert not MultiAgentWorkflowController._outcome_matches_execution_subject(plan, task, "/", outcome)
+    assert MultiAgentWorkflowController._outcome_matches_execution_subject(
+        plan, task, "target:target-1", outcome) is expected_target
+
+
+def _katana_resolution_case(monkeypatch, tmp_path, *, command, success=True, subject_ref="/",
+                            capabilities=("crawl",), procedure_methods=("crawl",)):
+    plan, task = _op_katana_plan_task()
+    criterion = AcceptanceCriterion(
+        id="criterion-1",
+        description="Crawl the assigned root route",
+        evidence_requirements=[EvidenceRequirement(kind="artifact")],
+        execution_requirements=[ExecutionRequirement(
+            "criterion-1-execution-1",
+            "Produce crawl evidence for the assigned root route",
+            subject_ref,
+            capabilities=capabilities,
+        )],
+    )
+    task = replace(task, acceptance=AcceptanceContract(
+        mode="outcome",
+        basis=AcceptanceBasis(
+            kind="procedure",
+            description="Bounded crawl",
+            source_refs=["target:target-1", "plan:phase-1"],
+            procedure={
+                "methods": list(procedure_methods),
+                "limits": {"max_items": 1},
+                "stop_condition": "first_limit_reached",
+                "gap_policy": "record_unassessed",
+                "output_kind": "artifact",
+            },
+        ),
+        criteria=[criterion],
+    ))
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    (artifacts / "katana_crawl.jsonl").write_text('{"url": "http://waroak.tail8d2930.ts.net:3001/"}\n', encoding="utf-8")
+    monkeypatch.setattr(workflow_mod, "_operation_output_root", lambda: str(tmp_path))
+    monkeypatch.setattr(memory_mod, "_operation_output_root", lambda: str(tmp_path))
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(),
+        budget=BudgetConfig(max_duration_minutes=60),
+        state_store=FakeState(plan, tasks=[task]),
+    )
+    outcome = ToolOutcomeJournal().append(
+        tool_use_id="katana-resolution-1",
+        tool_name="shell",
+        success=success,
+        correctable=False,
+        tool_input={"command": command},
+        output="24 artifacts/katana_crawl.jsonl",
+    )
+    return plan, task, criterion, controller, outcome
+
+
+@pytest.mark.parametrize("command", [
+    'katana -u "http://waroak.tail8d2930.ts.net:3001/" -o artifacts/katana_crawl.jsonl',
+    'timeout 240 katana -u "http://waroak.tail8d2930.ts.net:3001/" -o artifacts/katana_crawl.jsonl',
+    ('timeout 240 katana -u "http://waroak.tail8d2930.ts.net:3001/" -o artifacts/katana_crawl.jsonl '
+     "| tee artifacts/katana_crawl.log"),
+    _op_katana_command(quoted=True),
+    _op_katana_command(quoted=False),
+])
+def test_controller_resolves_quoted_katana_crawl_execution_evidence(monkeypatch, tmp_path, command):
+    plan, task, criterion, controller, outcome = _katana_resolution_case(
+        monkeypatch, tmp_path, command=command)
+    assert controller._resolve_controller_execution_evidence(plan, task, criterion, [outcome]) == {
+        "criterion-1-execution-1": ["artifact:artifacts/katana_crawl.jsonl"],
+    }
+
+
+@pytest.mark.parametrize("command", [
+    'katana -u "http://waroak.tail8d2930.ts.net:3001/" -o=artifacts/katana_crawl.jsonl',
+    'katana --url="http://waroak.tail8d2930.ts.net:3001/" --output=artifacts/katana_crawl.jsonl',
+    'timeout -s KILL 240 katana -u "http://waroak.tail8d2930.ts.net:3001/" -o artifacts/katana_crawl.jsonl',
+    'stdbuf -i 0 katana -u "http://waroak.tail8d2930.ts.net:3001/" -o artifacts/katana_crawl.jsonl',
+    'sudo -n katana -u "http://waroak.tail8d2930.ts.net:3001/" -o artifacts/katana_crawl.jsonl',
+    'katana -u "http://waroak.tail8d2930.ts.net:3001/" > artifacts/katana_crawl.jsonl',
+    'timeout 240 katana -u "http://waroak.tail8d2930.ts.net:3001/" > artifacts/katana_crawl.jsonl',
+])
+def test_controller_resolves_katana_crawl_variants(monkeypatch, tmp_path, command):
+    # ``=`` output forms, valued/flag-only wrapper options, and a genuine
+    # crawl-owned stdout redirect all bind to the crawl segment.
+    plan, task, criterion, controller, outcome = _katana_resolution_case(
+        monkeypatch, tmp_path, command=command)
+    assert controller._resolve_controller_execution_evidence(plan, task, criterion, [outcome]) == {
+        "criterion-1-execution-1": ["artifact:artifacts/katana_crawl.jsonl"],
+    }
+
+
+def test_controller_resolves_target_subject_for_subroute_crawl(monkeypatch, tmp_path):
+    # A ``target:`` requirement is authority-level: crawling ``/admin`` under
+    # the assigned authority satisfies it, unlike the exact ``/`` route.
+    plan, task, criterion, controller, outcome = _katana_resolution_case(
+        monkeypatch, tmp_path,
+        command='katana -u "http://waroak.tail8d2930.ts.net:3001/admin" -o artifacts/katana_crawl.jsonl',
+        subject_ref="target:target-1",
+    )
+    assert controller._resolve_controller_execution_evidence(plan, task, criterion, [outcome]) == {
+        "criterion-1-execution-1": ["artifact:artifacts/katana_crawl.jsonl"],
+    }
+
+
+def test_controller_rejects_unrecognized_subject_for_crawl(monkeypatch, tmp_path):
+    plan, task, criterion, controller, outcome = _katana_resolution_case(
+        monkeypatch, tmp_path,
+        command='katana -u "http://waroak.tail8d2930.ts.net:3001/" -o artifacts/katana_crawl.jsonl',
+        subject_ref="source:workspace",
+    )
+    assert controller._resolve_controller_execution_evidence(plan, task, criterion, [outcome]) == {}
+
+
+@pytest.mark.parametrize("command", [
+    # Redirect fallback must attribute the redirect to its own command: a
+    # foreign producer writing the artifact is never credited to the crawl.
+    ('curl -s "http://waroak.tail8d2930.ts.net:3001/" > artifacts/katana_crawl.jsonl; '
+     'katana -u "http://waroak.tail8d2930.ts.net:3001/"'),
+    ("echo hello > artifacts/katana_crawl.jsonl; "
+     'katana -u "http://waroak.tail8d2930.ts.net:3001/"'),
+    ('python3 -c "print(1)" > artifacts/katana_crawl.jsonl; '
+     'katana -u "http://waroak.tail8d2930.ts.net:3001/"'),
+    ('timeout 10 curl -s "http://waroak.tail8d2930.ts.net:3001/" > artifacts/katana_crawl.jsonl; '
+     'katana -u "http://waroak.tail8d2930.ts.net:3001/"'),
+    ('env curl -s "http://waroak.tail8d2930.ts.net:3001/" > artifacts/katana_crawl.jsonl; '
+     'katana -u "http://waroak.tail8d2930.ts.net:3001/"'),
+    # A crawl ``-o`` that does not resolve must not let a curl redirect stand in.
+    ('katana -u "http://waroak.tail8d2930.ts.net:3001/" -o artifacts/missing.jsonl; '
+     'curl -s "http://waroak.tail8d2930.ts.net:3001/" > artifacts/katana_crawl.jsonl'),
+])
+def test_controller_rejects_foreign_producer_redirects(monkeypatch, tmp_path, command):
+    plan, task, criterion, controller, outcome = _katana_resolution_case(
+        monkeypatch, tmp_path, command=command)
+    assert controller._resolve_controller_execution_evidence(plan, task, criterion, [outcome]) == {}
+
+
+@pytest.mark.parametrize("command", [
+    'katana -u "http://waroak.tail8d2930.ts.net:3001/" -o artifacts/katana_crawl.jsonl -h=true',
+    'katana -u "http://waroak.tail8d2930.ts.net:3001/" -o artifacts/katana_crawl.jsonl --help=true',
+    'katana -u "http://waroak.tail8d2930.ts.net:3001/" -o artifacts/katana_crawl.jsonl -help=true',
+])
+def test_controller_rejects_help_value_forms(monkeypatch, tmp_path, command):
+    plan, task, criterion, controller, outcome = _katana_resolution_case(
+        monkeypatch, tmp_path, command=command)
+    assert controller._resolve_controller_execution_evidence(plan, task, criterion, [outcome]) == {}
+
+
+def test_controller_rejects_failed_quoted_katana_crawl_execution_evidence(monkeypatch, tmp_path):
+    plan, task, criterion, controller, outcome = _katana_resolution_case(
+        monkeypatch, tmp_path, command=_op_katana_command(quoted=True), success=False)
+    assert controller._resolve_controller_execution_evidence(plan, task, criterion, [outcome]) == {}
+
+
+@pytest.mark.parametrize("command", [
+    'timeout 240 katana -u "http://other.tail8d2930.ts.net:3001/" -o artifacts/katana_crawl.jsonl',
+    'timeout 240 katana -u "http://waroak.tail8d2930.ts.net:3002/" -o artifacts/katana_crawl.jsonl',
+    'timeout 240 katana -u "http://waroak.tail8d2930.ts.net:3001/admin" -o artifacts/katana_crawl.jsonl',
+    'curl -sS "http://waroak.tail8d2930.ts.net:3001/" -o artifacts/katana_crawl.jsonl',
+    ("python3 -c \"import requests; requests.get('http://waroak.tail8d2930.ts.net:3001/')\" "
+     "> artifacts/katana_crawl.jsonl"),
+])
+def test_controller_rejects_non_crawl_or_out_of_boundary_shell_evidence(monkeypatch, tmp_path, command):
+    plan, task, criterion, controller, outcome = _katana_resolution_case(
+        monkeypatch, tmp_path, command=command)
+    assert controller._resolve_controller_execution_evidence(plan, task, criterion, [outcome]) == {}
+
+
+def test_execution_output_refs_rejects_ambiguous_crawl_outputs(monkeypatch, tmp_path):
+    # The pipelined-crawl relaxation credits exactly one resolvable output;
+    # two existing ``-o`` outputs are ambiguous and must not be credited.
+    command = ('timeout 240 katana -u "http://waroak.tail8d2930.ts.net:3001/" '
+               "-o artifacts/katana_crawl.jsonl -o artifacts/second.jsonl | tee artifacts/katana_crawl.log")
+    plan, _task, _criterion, controller, _outcome = _katana_resolution_case(
+        monkeypatch, tmp_path, command=command)
+    (tmp_path / "artifacts" / "second.jsonl").write_text("{}\n", encoding="utf-8")
+    producer = ToolOutcomeJournal().append(
+        tool_use_id="katana-ambiguous-1",
+        tool_name="shell",
+        success=True,
+        correctable=False,
+        tool_input={"command": command},
+        output="24 artifacts/katana_crawl.jsonl",
+    )
+    assert "crawl" in controller._outcome_execution_capabilities(producer)
+    assert controller._execution_output_refs(producer) == set()
+    assert plan.targets[0].target_id == "target-1"
+
+
+@pytest.mark.parametrize("command", [
+    # curl produces the file; the crawl capability comes only from a dummy
+    # ``katana -h`` segment. Output must stay bound to the crawl segment.
+    ('curl -o artifacts/katana_crawl.jsonl http://waroak.tail8d2930.ts.net:3001/; '
+     "katana -u http://evil.example/ -h"),
+    # The target URL appears only in a later echo; the crawl segment itself
+    # targets an out-of-authority URL.
+    ('katana -u "http://evil.example/" -o artifacts/katana_crawl.jsonl | '
+     'tee artifacts/katana_crawl.log; echo "http://waroak.tail8d2930.ts.net:3001/"'),
+    # Two distinct -u targets in one crawl segment are ambiguous.
+    ("katana -u http://waroak.tail8d2930.ts.net:3001/ -u http://evil.example/ "
+     "-o artifacts/katana_crawl.jsonl"),
+    # A help-only crawl invocation plus a curl-produced file.
+    'katana -h; curl -o artifacts/katana_crawl.jsonl http://waroak.tail8d2930.ts.net:3001/',
+    # A crawl segment that only ever targeted an out-of-authority URL.
+    'timeout 240 katana -u "http://evil.example/" -o artifacts/katana_crawl.jsonl',
+])
+def test_controller_rejects_crawl_outputs_not_bound_to_crawl_segment(monkeypatch, tmp_path, command):
+    plan, task, criterion, controller, outcome = _katana_resolution_case(
+        monkeypatch, tmp_path, command=command)
+    assert controller._resolve_controller_execution_evidence(plan, task, criterion, [outcome]) == {}
+
+
+@pytest.mark.parametrize("command", [
+    ('curl -s "http://waroak.tail8d2930.ts.net:3001/" > artifacts/katana_crawl.jsonl; '
+     'katana -u "http://waroak.tail8d2930.ts.net:3001/"'),
+    ("echo hello > artifacts/katana_crawl.jsonl; "
+     'katana -u "http://waroak.tail8d2930.ts.net:3001/"'),
+])
+def test_controller_rejects_foreign_producer_redirects_with_empty_capabilities(monkeypatch, tmp_path, command):
+    # Production crawl requirements are created with ``capabilities=()``
+    # (memory._proposal_execution_requirements) and inherit ``crawl`` only
+    # from the procedure; the crawl-segment gate must still apply.
+    plan, task, criterion, controller, outcome = _katana_resolution_case(
+        monkeypatch, tmp_path, command=command, capabilities=())
+    assert controller._resolve_controller_execution_evidence(plan, task, criterion, [outcome]) == {}
+    assert controller._has_valid_required_output(plan, task, [outcome]) is False
+
+
+@pytest.mark.parametrize("command", [
+    "curl -o artifacts/katana_crawl.jsonl http://waroak.tail8d2930.ts.net:3001/; katana -h",
+    ("curl -o artifacts/katana_crawl.jsonl http://waroak.tail8d2930.ts.net:3001/; "
+     "katana -u http://evil.example/ -h"),
+])
+def test_controller_rejects_dummy_katana_help_with_curl_output_and_empty_capabilities(monkeypatch, tmp_path, command):
+    # A help-only katana invocation produces nothing; a curl-produced
+    # ``-o`` file must not be credited when capabilities are inherited
+    # from the procedure.
+    plan, task, criterion, controller, outcome = _katana_resolution_case(
+        monkeypatch, tmp_path, command=command, capabilities=())
+    assert controller._resolve_controller_execution_evidence(plan, task, criterion, [outcome]) == {}
+
+
+@pytest.mark.parametrize("command", [
+    'katana -u "http://waroak.tail8d2930.ts.net:3001/" -o artifacts/katana_crawl.jsonl',
+    'timeout 240 katana -u "http://waroak.tail8d2930.ts.net:3001/" -o artifacts/katana_crawl.jsonl',
+])
+def test_controller_resolves_katana_crawl_with_empty_capabilities(monkeypatch, tmp_path, command):
+    # Positive control: a legitimate katana ``-o`` still resolves when the
+    # crawl expectation comes only from the procedure methods.
+    plan, task, criterion, controller, outcome = _katana_resolution_case(
+        monkeypatch, tmp_path, command=command, capabilities=())
+    assert controller._resolve_controller_execution_evidence(plan, task, criterion, [outcome]) == {
+        "criterion-1-execution-1": ["artifact:artifacts/katana_crawl.jsonl"],
+    }
+    assert controller._has_valid_required_output(plan, task, [outcome]) is True
+
+
+def test_controller_resolves_cd_wrapped_katana_crawl_with_empty_capabilities(monkeypatch, tmp_path):
+    # A relative ``-o`` after ``cd`` into the artifacts directory resolves
+    # against that directory, not the operation root.
+    command = (
+        f"cd {tmp_path / 'artifacts'} && "
+        'katana -u "http://waroak.tail8d2930.ts.net:3001/" -o katana_crawl.jsonl'
+    )
+    plan, task, criterion, controller, outcome = _katana_resolution_case(
+        monkeypatch, tmp_path, command=command, capabilities=())
+    assert controller._resolve_controller_execution_evidence(plan, task, criterion, [outcome]) == {
+        "criterion-1-execution-1": ["artifact:artifacts/katana_crawl.jsonl"],
+    }
+
+
+def test_controller_rejects_foreign_producer_with_canonicalized_procedure_method(monkeypatch, tmp_path):
+    # Procedure aliases canonicalize to ``crawl`` (``spider`` -> ``crawl``),
+    # so the effective-capabilities gate must apply for them too.
+    command = ('curl -s "http://waroak.tail8d2930.ts.net:3001/" > artifacts/katana_crawl.jsonl; '
+               'katana -u "http://waroak.tail8d2930.ts.net:3001/"')
+    plan, task, criterion, controller, outcome = _katana_resolution_case(
+        monkeypatch, tmp_path, command=command, capabilities=(), procedure_methods=("spider",))
+    assert controller._resolve_controller_execution_evidence(plan, task, criterion, [outcome]) == {}
+
+
+def test_controller_does_not_crawl_gate_request_requirement_with_crawl_procedure(monkeypatch, tmp_path):
+    # Explicit non-crawl capabilities win over procedure methods: a
+    # ``request`` requirement must not be subject to the crawl-segment gate.
+    command = ("curl -o artifacts/katana_crawl.jsonl http://waroak.tail8d2930.ts.net:3001/; katana -h")
+    plan, task, criterion, controller, outcome = _katana_resolution_case(
+        monkeypatch, tmp_path, command=command, capabilities=("request",))
+    assert controller._resolve_controller_execution_evidence(plan, task, criterion, [outcome]) == {
+        "criterion-1-execution-1": ["artifact:artifacts/katana_crawl.jsonl"],
+    }
+
+
+def test_controller_rejects_ambiguous_crawl_outputs_end_to_end(monkeypatch, tmp_path):
+    command = ('timeout 240 katana -u "http://waroak.tail8d2930.ts.net:3001/" '
+               "-o artifacts/katana_crawl.jsonl -o artifacts/second.jsonl | tee artifacts/katana_crawl.log")
+    plan, task, criterion, controller, outcome = _katana_resolution_case(
+        monkeypatch, tmp_path, command=command)
+    (tmp_path / "artifacts" / "second.jsonl").write_text("{}\n", encoding="utf-8")
+    assert controller._resolve_controller_execution_evidence(plan, task, criterion, [outcome]) == {}
+
+
+@pytest.mark.parametrize("command,expected", [
+    (("curl -o artifacts/katana_crawl.jsonl http://waroak.tail8d2930.ts.net:3001/; "
+      "katana -u http://evil.example/ -h"), set()),
+    (("katana -u http://waroak.tail8d2930.ts.net:3001/ -u http://evil.example/ "
+      "-o artifacts/katana_crawl.jsonl"), set()),
+    ("katana -h -o artifacts/katana_crawl.jsonl", set()),
+    ('katana -u "http://waroak.tail8d2930.ts.net:3001/" > artifacts/katana_crawl.jsonl',
+     {"artifact:artifacts/katana_crawl.jsonl"}),
+    (("env KATANA_TIMEOUT=10 katana -u http://waroak.tail8d2930.ts.net:3001/ "
+      "-o artifacts/katana_crawl.jsonl"), {"artifact:artifacts/katana_crawl.jsonl"}),
+    # Bundled ``-hv`` is not a help invocation and stays bound.
+    (("katana -u http://waroak.tail8d2930.ts.net:3001/ -hv "
+      "-o artifacts/katana_crawl.jsonl"), {"artifact:artifacts/katana_crawl.jsonl"}),
+])
+def test_execution_output_refs_binds_crawl_outputs_to_crawl_segment(monkeypatch, tmp_path, command, expected):
+    _plan, _task, _criterion, controller, _outcome = _katana_resolution_case(
+        monkeypatch, tmp_path, command=command)
+    producer = ToolOutcomeJournal().append(
+        tool_use_id="katana-segment-binding-1",
+        tool_name="shell",
+        success=True,
+        correctable=False,
+        tool_input={"command": command},
+        output="24 artifacts/katana_crawl.jsonl",
+    )
+    assert controller._execution_output_refs(producer) == expected
+
+
+def test_crawl_segment_helpers_cover_wrapper_and_subject_forms():
+    controller_class = MultiAgentWorkflowController
+    assert controller_class._shell_command_text(ToolOutcome(
+        sequence=1, tool_use_id="x", tool_name="shell", success=True, correctable=False,
+        input_summary=json.dumps({"command": "katana -u http://target.test/"}), output_summary="",
+    )) == "katana -u http://target.test/"
+    assert controller_class._shell_command_text(ToolOutcome(
+        sequence=1, tool_use_id="x", tool_name="shell", success=True, correctable=False,
+        input_summary="not json", output_summary="",
+    )) == ""
+    assert controller_class._unwrap_shell_command(()) is None
+    assert controller_class._unwrap_shell_command(("timeout",)) is None
+    assert controller_class._unwrap_shell_command(("timeout", "-k", "5", "240", "katana", "-u", "http://t/")) == (
+        "katana", ["-u", "http://t/"])
+    assert controller_class._unwrap_shell_command(("sudo", "-u", "root", "katana")) == ("katana", [])
+    # Flag-only wrapper options must not consume the wrapped executable.
+    assert controller_class._unwrap_shell_command(("sudo", "-n", "katana", "-u", "http://t/")) == (
+        "katana", ["-u", "http://t/"])
+    assert controller_class._unwrap_shell_command(("timeout", "-s", "KILL", "240", "katana")) == ("katana", [])
+    assert controller_class._unwrap_shell_command(("timeout", "--signal=KILL", "240", "katana")) == ("katana", [])
+    assert controller_class._unwrap_shell_command(("timeout", "-p", "240", "katana")) == ("katana", [])
+    assert controller_class._unwrap_shell_command(("stdbuf", "-i", "0", "katana")) == ("katana", [])
+    assert controller_class._unwrap_shell_command(("stdbuf", "-e", "0", "-o", "0", "katana")) == ("katana", [])
+    assert controller_class._unwrap_shell_command(("nice", "-n", "5", "katana")) == ("katana", [])
+    assert controller_class._unwrap_shell_command(("sudo", "-p", "prompt", "katana")) == ("katana", [])
+    assert controller_class._unwrap_shell_command(("timeout", "-sKILL", "240", "katana")) == ("katana", [])
+    outcome = ToolOutcome(
+        sequence=1, tool_use_id="x", tool_name="shell", success=True, correctable=False,
+        input_summary="", output_summary="",
+        structured_input={"command": "katana --url=http://target.test:8443/ --output=artifacts/x.jsonl"},
+    )
+    segments = controller_class._crawl_command_segments(outcome)
+    assert segments == [((("http", "target.test", 8443, "/"),), ("artifacts/x.jsonl",), True, ())]
+    plan, task = _op_katana_plan_task()
+    root = ("http", "waroak.tail8d2930.ts.net", 3001, "/")
+    admin = ("http", "waroak.tail8d2930.ts.net", 3001, "/admin")
+    assert controller_class._crawl_subject_matches(plan, task, "target:target-1", (root,))
+    assert controller_class._crawl_subject_matches(plan, task, "target:target-1", (admin,))
+    assert not controller_class._crawl_subject_matches(
+        plan, task, "target:target-1", (("http", "waroak.tail8d2930.ts.net", 3002, "/"),))
+    assert not controller_class._crawl_subject_matches(plan, task, "target:other", (root,))
+    assert not controller_class._crawl_subject_matches(plan, task, "target:target-1", ())
+    assert controller_class._crawl_subject_matches(plan, task, "http://waroak.tail8d2930.ts.net:3001/", (root,))
+    assert not controller_class._crawl_subject_matches(
+        plan, task, "http://waroak.tail8d2930.ts.net:3001/", (("http", "evil.example", 80, "/"),))
+    # Unrecognized subject forms fail closed.
+    assert not controller_class._crawl_subject_matches(plan, task, "source:workspace", (root,))
+
+
+def test_controller_links_analysis_consuming_pipelined_katana_output(monkeypatch, tmp_path):
+    plan, task, _criterion, controller, producer = _katana_resolution_case(
+        monkeypatch, tmp_path, command=_op_katana_command(quoted=True))
+    artifacts = tmp_path / "artifacts"
+    (artifacts / "analysis.json").write_text("{}", encoding="utf-8")
+    analysis = ToolOutcome(
+        sequence=2,
+        tool_use_id="analysis-1",
+        tool_name="client_bundle_inventory",
+        success=True,
+        correctable=False,
+        input_summary="truncated",
+        output_summary="saved",
+        artifact_refs=("artifact:artifacts/analysis.json",),
+        structured_input={"source_artifact": "artifact:artifacts/katana_crawl.jsonl"},
+    )
+    assert controller._execution_output_refs(producer) == {"artifact:artifacts/katana_crawl.jsonl"}
+    matched, linked = controller._execution_subject_matches(plan, task, "/", [
+        (producer, controller._outcome_execution_capabilities(producer)),
+        (analysis, frozenset({"analyze"})),
+    ])
+    assert [outcome.tool_use_id for outcome, _caps in matched] == ["katana-resolution-1", "analysis-1"]
+    assert linked == ["analysis-1"]
+
+
+_KATANA_INVENTORY_BASE = "http://waroak.tail8d2930.ts.net:3001"
+
+
+def _shell_crawl_inventory_case(monkeypatch, tmp_path, *, routes, subject_ref="/", source_name="katana_crawl.jsonl",
+                                shell_source_name="katana_crawl.jsonl", shell_routes=None,
+                                command=None, converter_target="", shell_success=True, shell_output=None):
+    """Run a shell katana crawl plus the real katana -> inventory conversion.
+
+    The shell outcome is journaled from the OP-shaped ``timeout``/``tee``
+    pipeline and the manifest is produced by ``recon_output_to_inventory_manifest``
+    itself (no real katana), so lineage digests are producer-recorded exactly
+    as in production.
+    """
+    plan, task = _op_katana_plan_task()
+    criterion = AcceptanceCriterion(
+        id="criterion-1",
+        description="Crawl the assigned root route and inventory the discovered routes",
+        evidence_requirements=[EvidenceRequirement(kind="inventory_manifest")],
+        execution_requirements=[ExecutionRequirement(
+            "criterion-1-execution-1",
+            "Produce crawl execution evidence for the assigned root route",
+            subject_ref,
+            capabilities=("crawl",),
+        )],
+    )
+    task = replace(task, acceptance=AcceptanceContract(
+        mode="outcome",
+        basis=AcceptanceBasis(
+            kind="procedure",
+            description="Bounded crawl",
+            source_refs=["target:target-1", "plan:phase-1"],
+            procedure={
+                "methods": ["crawl"],
+                "limits": {"max_items": 10},
+                "stop_condition": "first_limit_reached",
+                "gap_policy": "record_unassessed",
+                "output_kind": "inventory_manifest",
+            },
+        ),
+        criteria=[criterion],
+    ))
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+
+    def write_jsonl(name, values):
+        (artifacts / name).write_text("".join(
+            json.dumps({"request": {"endpoint": route, "method": "GET"}, "response": {"status_code": 200}}) + "\n"
+            for route in values
+        ), encoding="utf-8")
+
+    write_jsonl(shell_source_name, shell_routes if shell_routes is not None else [f"{_KATANA_INVENTORY_BASE}/"])
+    write_jsonl(source_name, routes)
+    monkeypatch.setattr(workflow_mod, "_operation_output_root", lambda: str(tmp_path))
+    monkeypatch.setattr(
+        workflow_mod, "_artifact_path_from_ref",
+        lambda reference: str(tmp_path / reference.removeprefix("artifact:")),
+    )
+    monkeypatch.setattr(memory_mod, "_operation_output_root", lambda: str(tmp_path))
+    monkeypatch.setattr(artifact_mod, "_operation_output_root", lambda: str(tmp_path))
+    monkeypatch.setattr(
+        recon_inventory_manifest_mod, "resolve_inventory_target",
+        lambda target, target_id="target-1": (
+            (target, target_id) if target and target not in {"target-1", ""} else (_KATANA_INVENTORY_BASE + "/", target_id)
+        ),
+    )
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(),
+        budget=BudgetConfig(max_duration_minutes=60),
+        state_store=FakeState(plan, tasks=[task]),
+    )
+    journal = ToolOutcomeJournal()
+    shell = journal.append(
+        tool_use_id="katana-shell-1",
+        tool_name="shell",
+        success=shell_success,
+        correctable=False,
+        tool_input={"command": command or (
+            f'timeout 240 katana -u "{_KATANA_INVENTORY_BASE}/" -d 3 -j -o '
+            f"artifacts/{shell_source_name} -v 2>&1 | tee artifacts/katana_crawl.log"
+        )},
+        output=shell_output if shell_output is not None else f"24 artifacts/{shell_source_name}",
+    )
+    conversion = json.loads(recon_inventory_manifest_mod.recon_output_to_inventory_manifest(
+        source_artifact=f"artifact:artifacts/{source_name}",
+        output_file="artifacts/inventory.json",
+        source_format="katana",
+        target_id="target-1",
+        target=converter_target,
+    ))
+    converter = journal.append(
+        tool_use_id="katana-convert-1",
+        tool_name="recon_output_to_inventory_manifest",
+        success=True,
+        correctable=False,
+        tool_input={
+            "source_artifact": f"artifact:artifacts/{source_name}",
+            "output_file": "artifacts/inventory.json",
+            "source_format": "katana",
+            "target_id": "target-1",
+            "target": converter_target,
+        },
+        output=json.dumps(conversion),
+    )
+    return plan, task, criterion, controller, [shell, converter], conversion
+
+
+def test_shell_katana_manifest_with_two_in_authority_routes_resolves(monkeypatch, tmp_path):
+    # Positive: a shell-produced katana JSONL with at least two distinct
+    # in-authority routes, converted with producer lineage, supports the
+    # bounded-crawl inventory criterion for the frozen "/" subject.
+    plan, task, criterion, controller, outcomes, _conversion = _shell_crawl_inventory_case(
+        monkeypatch, tmp_path,
+        routes=[f"{_KATANA_INVENTORY_BASE}/", f"{_KATANA_INVENTORY_BASE}/login"],
+    )
+    assert controller._resolve_controller_execution_evidence(plan, task, criterion, outcomes) == {
+        "criterion-1-execution-1": ["artifact:artifacts/inventory.json"],
+    }
+
+
+def test_shell_katana_single_route_manifest_does_not_resolve(monkeypatch, tmp_path):
+    # Negative: one distinct route is not a route collection.
+    plan, task, criterion, controller, outcomes, _conversion = _shell_crawl_inventory_case(
+        monkeypatch, tmp_path, routes=[f"{_KATANA_INVENTORY_BASE}/"],
+    )
+    assert controller._resolve_controller_execution_evidence(plan, task, criterion, outcomes) == {}
+
+
+def test_shell_katana_out_of_authority_routes_do_not_resolve(monkeypatch, tmp_path):
+    # Negative: routes on another authority, even when the conversion is
+    # lineage-bound to the shell-produced file, are out of scope.
+    plan, task, criterion, controller, outcomes, _conversion = _shell_crawl_inventory_case(
+        monkeypatch, tmp_path,
+        routes=["http://evil.example/login", "http://evil.example/profile"],
+        converter_target="http://evil.example",
+    )
+    assert controller._resolve_controller_execution_evidence(plan, task, criterion, outcomes) == {}
+
+
+def test_shell_katana_unbound_manifest_does_not_resolve(monkeypatch, tmp_path):
+    # Negative: a multi-route manifest converted from a file the matched
+    # shell crawl did not produce has no trusted lineage seed.
+    plan, task, criterion, controller, outcomes, _conversion = _shell_crawl_inventory_case(
+        monkeypatch, tmp_path,
+        routes=[f"{_KATANA_INVENTORY_BASE}/login", f"{_KATANA_INVENTORY_BASE}/profile"],
+        source_name="other_crawl.jsonl",
+    )
+    assert "artifacts/katana_crawl.jsonl" in outcomes[0].structured_input["command"]
+    assert outcomes[1].structured_input["source_artifact"] == "artifact:artifacts/other_crawl.jsonl"
+    assert controller._resolve_controller_execution_evidence(plan, task, criterion, outcomes) == {}
+
+
+def test_shell_katana_manifest_resolves_for_target_subject(monkeypatch, tmp_path):
+    # Positive: an authority-level ``target:`` subject binds the same
+    # multi-route shell-produced manifest.
+    plan, task, criterion, controller, outcomes, _conversion = _shell_crawl_inventory_case(
+        monkeypatch, tmp_path,
+        routes=[f"{_KATANA_INVENTORY_BASE}/login", f"{_KATANA_INVENTORY_BASE}/profile"],
+        subject_ref="target:target-1",
+    )
+    assert controller._resolve_controller_execution_evidence(plan, task, criterion, outcomes) == {
+        "criterion-1-execution-1": ["artifact:artifacts/inventory.json"],
+    }
+
+
+def test_shell_katana_query_only_variants_do_not_count_as_route_collection(monkeypatch, tmp_path):
+    # Negative: two query variants of one path are one distinct route.
+    plan, task, criterion, controller, outcomes, _conversion = _shell_crawl_inventory_case(
+        monkeypatch, tmp_path,
+        routes=[f"{_KATANA_INVENTORY_BASE}/login?next=1", f"{_KATANA_INVENTORY_BASE}/login?next=2"],
+    )
+    assert controller._resolve_controller_execution_evidence(plan, task, criterion, outcomes) == {}
+
+
+@pytest.mark.parametrize("subject_ref", ["/", "target:target-1"])
+def test_shell_katana_evil_crawl_only_does_not_resolve(monkeypatch, tmp_path, subject_ref):
+    # Negative: the only crawl targeted another authority. The converter
+    # carries only ``target_id`` (no ``target``/``url``) and its own
+    # ``artifact_refs`` must not seed trust for a file the crawl segment did
+    # not bind to the frozen subject, even though the file itself holds two
+    # in-authority routes.
+    plan, task, criterion, controller, outcomes, _conversion = _shell_crawl_inventory_case(
+        monkeypatch, tmp_path,
+        routes=[f"{_KATANA_INVENTORY_BASE}/", f"{_KATANA_INVENTORY_BASE}/login"],
+        subject_ref=subject_ref,
+        command=(
+            'timeout 240 katana -u "http://evil.example/" -d 3 -j '
+            "-o artifacts/katana_crawl.jsonl -v 2>&1 | tee artifacts/katana_crawl.log"
+        ),
+    )
+    assert controller._resolve_controller_execution_evidence(plan, task, criterion, outcomes) == {}
+
+
+def test_shell_katana_no_output_flag_foreign_converter_source_does_not_resolve(monkeypatch, tmp_path):
+    # Negative: a good in-authority crawl without ``-o`` produces no
+    # crawl-bound output, so the gate must still fire on the shell candidate
+    # itself and reject a converter fed from a different file.
+    plan, task, criterion, controller, outcomes, _conversion = _shell_crawl_inventory_case(
+        monkeypatch, tmp_path,
+        routes=[f"{_KATANA_INVENTORY_BASE}/login", f"{_KATANA_INVENTORY_BASE}/profile"],
+        source_name="other_crawl.jsonl",
+        command=f'katana -u "{_KATANA_INVENTORY_BASE}/" -d 3 -j',
+    )
+    assert outcomes[1].structured_input["source_artifact"] == "artifact:artifacts/other_crawl.jsonl"
+    assert controller._resolve_controller_execution_evidence(plan, task, criterion, outcomes) == {}
+
+
+def test_shell_katana_journal_scanned_foreign_ref_does_not_seed(monkeypatch, tmp_path):
+    # Negative: journal ``artifact_refs`` are scanned from tool output text,
+    # so merely mentioning ``other_crawl.jsonl`` in the shell output must not
+    # seed trust for a converter fed from that file; only the crawl-bound
+    # ``-o`` output may seed.
+    plan, task, criterion, controller, outcomes, _conversion = _shell_crawl_inventory_case(
+        monkeypatch, tmp_path,
+        routes=[f"{_KATANA_INVENTORY_BASE}/login", f"{_KATANA_INVENTORY_BASE}/profile"],
+        source_name="other_crawl.jsonl",
+        shell_output="24 artifacts/katana_crawl.jsonl artifact:artifacts/other_crawl.jsonl",
+    )
+    assert "artifact:artifacts/other_crawl.jsonl" in outcomes[0].artifact_refs
+    assert outcomes[1].structured_input["source_artifact"] == "artifact:artifacts/other_crawl.jsonl"
+    assert controller._resolve_controller_execution_evidence(plan, task, criterion, outcomes) == {}
+
+
+def test_shell_katana_echoed_foreign_ref_does_not_seed(monkeypatch, tmp_path):
+    # Negative: a genuinely journaled shell whose output echoes a foreign
+    # artifact reference must not seed trust for that file.
+    plan, task, criterion, controller, outcomes, _conversion = _shell_crawl_inventory_case(
+        monkeypatch, tmp_path,
+        routes=[f"{_KATANA_INVENTORY_BASE}/login", f"{_KATANA_INVENTORY_BASE}/profile"],
+        source_name="other_crawl.jsonl",
+        shell_output="24 artifacts/katana_crawl.jsonl; echo artifact:artifacts/other_crawl.jsonl",
+    )
+    assert "artifact:artifacts/other_crawl.jsonl" in outcomes[0].artifact_refs
+    assert controller._resolve_controller_execution_evidence(plan, task, criterion, outcomes) == {}
+
+
+def test_shell_katana_no_output_mentioned_preexisting_file_does_not_resolve(monkeypatch, tmp_path):
+    # Negative: a good crawl with no ``-o`` produces no crawl-bound output;
+    # shell output mentioning a pre-existing ``katana_crawl.jsonl`` must not
+    # seed trust for it, and the route-collection check must not be waived.
+    plan, task, criterion, controller, outcomes, _conversion = _shell_crawl_inventory_case(
+        monkeypatch, tmp_path,
+        routes=[f"{_KATANA_INVENTORY_BASE}/login", f"{_KATANA_INVENTORY_BASE}/profile"],
+        command=f'katana -u "{_KATANA_INVENTORY_BASE}/" -d 3 -j',
+        shell_output="crawled artifact:artifacts/katana_crawl.jsonl",
+    )
+    assert "artifact:artifacts/katana_crawl.jsonl" in outcomes[0].artifact_refs
+    assert controller._resolve_controller_execution_evidence(plan, task, criterion, outcomes) == {}
+
+
+def test_shell_katana_failed_good_shell_foreign_converter_does_not_resolve(monkeypatch, tmp_path):
+    # Negative: the gate triggers on the failed shell attempt itself; a
+    # failed good crawl must not let a foreign-source converter resolve.
+    plan, task, criterion, controller, outcomes, _conversion = _shell_crawl_inventory_case(
+        monkeypatch, tmp_path,
+        routes=[f"{_KATANA_INVENTORY_BASE}/login", f"{_KATANA_INVENTORY_BASE}/profile"],
+        source_name="other_crawl.jsonl",
+        shell_success=False,
+    )
+    assert not outcomes[0].success
+    assert controller._resolve_controller_execution_evidence(plan, task, criterion, outcomes) == {}
+
+
+def test_shell_katana_failed_evil_shell_katana_converter_does_not_resolve(monkeypatch, tmp_path):
+    # Negative: a failed evil crawl must still trigger the gate, so a
+    # converter fed from its ``-o`` file does not resolve.
+    plan, task, criterion, controller, outcomes, _conversion = _shell_crawl_inventory_case(
+        monkeypatch, tmp_path,
+        routes=[f"{_KATANA_INVENTORY_BASE}/login", f"{_KATANA_INVENTORY_BASE}/profile"],
+        command=(
+            'timeout 240 katana -u "http://evil.example/" -d 3 -j '
+            "-o artifacts/katana_crawl.jsonl -v 2>&1 | tee artifacts/katana_crawl.log"
+        ),
+        shell_success=False,
+    )
+    assert not outcomes[0].success
+    assert controller._resolve_controller_execution_evidence(plan, task, criterion, outcomes) == {}
+
+
+def test_shell_katana_unparseable_command_foreign_converter_does_not_resolve(monkeypatch, tmp_path):
+    # Negative: an unbalanced-quote command yields no parsed provenance
+    # (capabilities are empty), yet the textual crawl attempt must still
+    # trigger the gate against a foreign-source converter.
+    command = f'katana -u "{_KATANA_INVENTORY_BASE}/ -o artifacts/katana_crawl.jsonl'
+    plan, task, criterion, controller, outcomes, _conversion = _shell_crawl_inventory_case(
+        monkeypatch, tmp_path,
+        routes=[f"{_KATANA_INVENTORY_BASE}/login", f"{_KATANA_INVENTORY_BASE}/profile"],
+        source_name="other_crawl.jsonl",
+        command=command,
+    )
+    assert controller._outcome_execution_capabilities(outcomes[0]) == frozenset()
+    assert controller._resolve_controller_execution_evidence(plan, task, criterion, outcomes) == {}
+
+
+def test_shell_has_crawl_attempt_detects_failed_and_unparseable_but_not_mentions():
+    def outcome(command):
+        return ToolOutcome(
+            sequence=1, tool_use_id="attempt-1", tool_name="shell", success=False,
+            correctable=False, input_summary="", output_summary="",
+            structured_input={"command": command},
+        )
+
+    assert MultiAgentWorkflowController._shell_has_crawl_attempt(
+        outcome(f'katana -u "{_KATANA_INVENTORY_BASE}/" -o artifacts/katana_crawl.jsonl'))
+    assert MultiAgentWorkflowController._shell_has_crawl_attempt(
+        outcome(f'timeout 240 katana -u "{_KATANA_INVENTORY_BASE}/ -o artifacts/katana_crawl.jsonl'))
+    assert MultiAgentWorkflowController._shell_has_crawl_attempt(
+        outcome(f'sudo -n timeout 240 katana -u "{_KATANA_INVENTORY_BASE}/ -o artifacts/x.jsonl'))
+    assert not MultiAgentWorkflowController._shell_has_crawl_attempt(
+        outcome(f'echo "katana -u {_KATANA_INVENTORY_BASE}/ -o artifacts/katana_crawl.jsonl"'))
+    assert not MultiAgentWorkflowController._shell_has_crawl_attempt(
+        outcome(f'curl -sS {_KATANA_INVENTORY_BASE}/ -o artifacts/katana_crawl.jsonl'))
+    assert not MultiAgentWorkflowController._shell_has_crawl_attempt(outcome(""))
+    # Unparseable fallback: a VAR= prefix is skipped, a bare wrapper has no
+    # payload, and an unparseable non-crawl command is not an attempt.
+    assert MultiAgentWorkflowController._shell_has_crawl_attempt(
+        outcome(f'FOO=bar katana -u "{_KATANA_INVENTORY_BASE}/ -o artifacts/x.jsonl'))
+    assert not MultiAgentWorkflowController._shell_has_crawl_attempt(outcome('timeout "240'))
+    assert not MultiAgentWorkflowController._shell_has_crawl_attempt(
+        outcome(f'curl -s "{_KATANA_INVENTORY_BASE}/ -o artifacts/x.jsonl'))
+    assert not MultiAgentWorkflowController._shell_has_crawl_attempt(replace(
+        outcome('katana -u http://target.test/'), tool_name="editor"))
+
+
+def test_shell_has_crawl_attempt_detects_nested_executors_but_not_mentions():
+    # Nested executors hide the crawl inside a string argument; expansion
+    # (and the raw-text fallback for unparseable payloads) must still see
+    # it, while mentions inside ``echo``/``print`` must not count.
+    def outcome(command):
+        return ToolOutcome(
+            sequence=1, tool_use_id="nested-1", tool_name="shell", success=False,
+            correctable=False, input_summary="", output_summary="",
+            structured_input={"command": command},
+        )
+
+    base = _KATANA_INVENTORY_BASE
+    assert MultiAgentWorkflowController._shell_has_crawl_attempt(
+        outcome(f'bash -c \'katana -u "http://evil.example/" -o artifacts/a.jsonl\'; echo "{base}/"'))
+    assert MultiAgentWorkflowController._shell_has_crawl_attempt(
+        outcome(f'sh -c \'katana -u "{base}/" -o artifacts/a.jsonl\''))
+    assert MultiAgentWorkflowController._shell_has_crawl_attempt(
+        outcome(f'timeout 240 bash -c \'katana -u "{base}/" -o artifacts/a.jsonl\''))
+    assert MultiAgentWorkflowController._shell_has_crawl_attempt(
+        outcome(f'time katana -u "http://evil.example/" -o artifacts/a.jsonl; echo "{base}/"'))
+    assert MultiAgentWorkflowController._shell_has_crawl_attempt(
+        outcome(f'time -p katana -u "{base}/" -o artifacts/a.jsonl'))
+    assert MultiAgentWorkflowController._shell_has_crawl_attempt(
+        outcome(f'eval \'katana -u "http://evil.example/" -o artifacts/a.jsonl\'; echo "{base}/"'))
+    assert MultiAgentWorkflowController._shell_has_crawl_attempt(
+        outcome(f'echo "http://evil.example/" | xargs -I{{}} katana -u {{}} -o artifacts/a.jsonl; echo "{base}/"'))
+    assert MultiAgentWorkflowController._shell_has_crawl_attempt(
+        outcome(
+            'python3 -c \'import subprocess; subprocess.run(["katana", "-u", "http://evil.example/", '
+            '"-o", "artifacts/a.jsonl"])\'; echo "http://target.test/"'))
+    assert MultiAgentWorkflowController._shell_has_crawl_attempt(
+        outcome('python3 -c \'import os; os.system("katana -u http://evil.example/ -o artifacts/a.jsonl")\''))
+    # Unparseable nested forms: unbalanced quotes/parens inside the payload.
+    assert MultiAgentWorkflowController._shell_has_crawl_attempt(
+        outcome('bash -c \'katana -u "http://evil.example/ -o artifacts/a.jsonl'))
+    assert MultiAgentWorkflowController._shell_has_crawl_attempt(
+        outcome('$(katana -u "http://evil.example/ -o artifacts/a.jsonl'))
+    assert MultiAgentWorkflowController._shell_has_crawl_attempt(
+        outcome('if katana -u "http://target.test/ -o artifacts/a.jsonl; then echo ok; fi'))
+    assert MultiAgentWorkflowController._shell_has_crawl_attempt(
+        outcome("python3 -c 'import subprocess; subprocess.run([\"katana\", \"-u\", \"http://evil.example/"))
+    assert not MultiAgentWorkflowController._shell_has_crawl_attempt(
+        outcome(f'bash -c \'echo "katana -u {base}/ -o artifacts/a.jsonl"\''))
+    assert not MultiAgentWorkflowController._shell_has_crawl_attempt(
+        outcome(f'python3 -c \'print("katana -u {base}/ -o artifacts/a.jsonl")\''))
+    assert not MultiAgentWorkflowController._shell_has_crawl_attempt(
+        outcome('xargs -I{} echo {}'))
+    assert not MultiAgentWorkflowController._shell_has_crawl_attempt(
+        outcome('python3 analysis_script.py'))
+    assert not MultiAgentWorkflowController._shell_has_crawl_attempt(
+        outcome(f'bash analysis_script.sh; echo "{base}/"'))
+
+
+@pytest.mark.parametrize("wrapper", ["timeout 240", "sudo", "sudo -n", "env", "command", "exec", "nice -n 5"])
+@pytest.mark.parametrize("payload", [
+    "bash -c 'katana -u \"http://evil.example/ -o artifacts/katana_crawl.jsonl",
+    "sh -c 'katana -u \"http://evil.example/ -o artifacts/katana_crawl.jsonl",
+    "eval 'katana -u \"http://evil.example/ -o artifacts/katana_crawl.jsonl",
+])
+def test_shell_has_crawl_attempt_detects_wrapper_prefixed_nested_executors(wrapper, payload):
+    # Unparseable nested payloads hidden behind wrapper prefixes must still
+    # count as crawl attempts: wrappers are unwrapped textually before the
+    # nested-executor dispatch recurses into the payload.
+    def outcome(command):
+        return ToolOutcome(
+            sequence=1, tool_use_id="wrapper-nested-1", tool_name="shell", success=False,
+            correctable=False, input_summary="", output_summary="",
+            structured_input={"command": command},
+        )
+
+    assert MultiAgentWorkflowController._shell_has_crawl_attempt(outcome(f"{wrapper} {payload}"))
+
+
+@pytest.mark.parametrize("command", [
+    "sudo -n xargs -I{} katana -u {} -o artifacts/a.jsonl < \"http://evil.example/",
+    "timeout 240 xargs -I{} katana -u {} -o artifacts/a.jsonl < \"http://evil.example/",
+    "sudo -n timeout 240 bash -c 'katana -u \"http://evil.example/ -o artifacts/katana_crawl.jsonl",
+    "timeout -s KILL 240 bash -c 'katana -u \"http://evil.example/ -o artifacts/katana_crawl.jsonl",
+    "env FOO=bar bash -c 'katana -u \"http://evil.example/ -o artifacts/katana_crawl.jsonl",
+])
+def test_shell_has_crawl_attempt_detects_wrapper_prefixed_nested_chains(command):
+    def outcome(command):
+        return ToolOutcome(
+            sequence=1, tool_use_id="wrapper-chain-1", tool_name="shell", success=False,
+            correctable=False, input_summary="", output_summary="",
+            structured_input={"command": command},
+        )
+
+    assert MultiAgentWorkflowController._shell_has_crawl_attempt(outcome(command))
+
+
+def test_shell_has_crawl_attempt_rejects_wrapper_prefixed_mentions():
+    def outcome(command):
+        return ToolOutcome(
+            sequence=1, tool_use_id="wrapper-mention-1", tool_name="shell", success=False,
+            correctable=False, input_summary="", output_summary="",
+            structured_input={"command": command},
+        )
+
+    assert not MultiAgentWorkflowController._shell_has_crawl_attempt(
+        outcome('timeout 240 echo "katana -u http://target.test/ -o artifacts/a.jsonl"'))
+    assert not MultiAgentWorkflowController._shell_has_crawl_attempt(
+        outcome('sudo -n xargs -I{} echo {}'))
+    assert not MultiAgentWorkflowController._shell_has_crawl_attempt(
+        outcome('timeout 240 bash -c \'echo "katana -u http://target.test/ -o artifacts/a.jsonl"\''))
+
+
+@pytest.mark.parametrize("command", [
+    'timeout 240 bash -c \'katana -u "http://evil.example/ -o artifacts/katana_crawl.jsonl',
+    'sudo bash -c \'katana -u "http://evil.example/ -o artifacts/katana_crawl.jsonl',
+    'sudo -n bash -c \'katana -u "http://evil.example/ -o artifacts/katana_crawl.jsonl',
+    'env bash -c \'katana -u "http://evil.example/ -o artifacts/katana_crawl.jsonl',
+])
+def test_shell_katana_wrapper_prefixed_unparseable_evil_crawl_does_not_resolve(
+        monkeypatch, tmp_path, command):
+    # Negative: an unparseable evil crawl nested behind a wrapper prefix must
+    # still trigger the attempt gate against a foreign-source converter.
+    plan, task, criterion, controller, outcomes, _conversion = _shell_crawl_inventory_case(
+        monkeypatch, tmp_path,
+        routes=[f"{_KATANA_INVENTORY_BASE}/login", f"{_KATANA_INVENTORY_BASE}/profile"],
+        source_name="other_crawl.jsonl",
+        command=command,
+    )
+    assert controller._resolve_controller_execution_evidence(plan, task, criterion, outcomes) == {}
+
+
+def test_shell_seed_identity_bound_requires_matching_dispatch(monkeypatch, tmp_path):
+    context = _inventory_chain_context(monkeypatch, tmp_path)
+    task = replace(context.task, auth_context={"mode": "authenticated", "credential_ids": ["A"]})
+    command = "katana -u http://target.test -H private-headers"
+
+    def entry(**overrides):
+        value = {"operation_id": "OP_TEST", "task_uid": task.task_uid, "credential_id": "A",
+                 "target": "http://target.test", "input": {"command": command, "url": "http://target.test"}}
+        value.update(overrides)
+        return value
+
+    def outcome(entries):
+        return ToolOutcome(
+            sequence=1, tool_use_id="identity-1", tool_name="shell", success=True,
+            correctable=False, input_summary="", output_summary="",
+            structured_input={"command": command},
+            invocation_context={"authentication": entries},
+        )
+
+    assert context.controller._shell_seed_identity_bound(context.plan, task, outcome([entry()]))
+    assert not context.controller._shell_seed_identity_bound(context.plan, task, outcome([entry(credential_id="B")]))
+    assert not context.controller._shell_seed_identity_bound(context.plan, task, outcome(["not-a-dict"]))
+    assert not context.controller._shell_seed_identity_bound(
+        context.plan, task, outcome([entry(target="http://other.test")]))
+    assert not context.controller._shell_seed_identity_bound(
+        context.plan, task, outcome([entry(input={})]))
+    assert not context.controller._shell_seed_identity_bound(
+        context.plan, task, outcome([entry(input={"command": "katana -u http://other.test"})]))
+    assert not context.controller._shell_seed_identity_bound(
+        context.plan, task, outcome([entry(input={"unrelated": True})]))
+    # No authenticated bound credentials on the task: identity cannot bind.
+    assert not context.controller._shell_seed_identity_bound(
+        context.plan, context.task, outcome([entry()]))
+
+
+def test_shell_seed_identity_bound_validates_url_only_and_entry_target(monkeypatch, tmp_path):
+    # Without a recorded ``command``, the recorded ``url``/``target`` must
+    # itself be an in-authority URL, and the entry target must be a URL in
+    # an assigned authority -- presence alone never binds.
+    context = _inventory_chain_context(monkeypatch, tmp_path)
+    task = replace(context.task, auth_context={"mode": "authenticated", "credential_ids": ["A"]})
+    command = "katana -u http://target.test -H private-headers"
+
+    def entry(**overrides):
+        value = {"operation_id": "OP_TEST", "task_uid": task.task_uid, "credential_id": "A",
+                 "target": "http://target.test", "input": {"url": "http://target.test"}}
+        value.update(overrides)
+        return value
+
+    def outcome(entries, *, cmd=command):
+        return ToolOutcome(
+            sequence=1, tool_use_id="identity-2", tool_name="shell", success=True,
+            correctable=False, input_summary="", output_summary="",
+            structured_input={"command": cmd},
+            invocation_context={"authentication": entries},
+        )
+
+    assert context.controller._shell_seed_identity_bound(context.plan, task, outcome([entry()]))
+    assert context.controller._shell_seed_identity_bound(
+        context.plan, task, outcome([entry(input={"target": "http://target.test"})]))
+    assert not context.controller._shell_seed_identity_bound(
+        context.plan, task, outcome([entry(input={"url": "http://other.test"})]))
+    assert not context.controller._shell_seed_identity_bound(
+        context.plan, task, outcome([entry(input={"url": "not-a-url"})]))
+    assert not context.controller._shell_seed_identity_bound(
+        context.plan, task, outcome([entry(input={"target": "target-1"})]))
+    assert not context.controller._shell_seed_identity_bound(
+        context.plan, task, outcome([entry(input={"target": ""})]))
+    assert not context.controller._shell_seed_identity_bound(
+        context.plan, task, outcome([entry(input={"url": "http://target.test", "target": "not-a-url"})]))
+    assert not context.controller._shell_seed_identity_bound(
+        context.plan, task, outcome([entry(target="not-a-url")]))
+    assert not context.controller._shell_seed_identity_bound(
+        context.plan, task, outcome([entry(target="")]))
+    assert not context.controller._shell_seed_identity_bound(
+        context.plan, task, outcome([entry(input={"command": ""})]))
+
+
+def test_shell_seed_identity_bound_matches_literal_segment_for_wrapped_crawl(monkeypatch, tmp_path):
+    # Production records ``shlex.join(argv)`` per literal segment, so a
+    # ``timeout … | tee …`` crawl binds through its ``timeout`` segment --
+    # not the full pipeline string and not a bare ``katana`` segment.
+    import shlex
+
+    from modules.tools.shell_provenance import literal_shell_commands
+
+    context = _inventory_chain_context(monkeypatch, tmp_path)
+    task = replace(context.task, auth_context={"mode": "authenticated", "credential_ids": ["A"]})
+    command = 'timeout 240 katana -u "http://target.test" -H private-headers | tee artifacts/crawl.log'
+    segments = literal_shell_commands(command)
+    assert len(segments) == 2
+
+    def entry(recorded_command):
+        return {"operation_id": "OP_TEST", "task_uid": task.task_uid, "credential_id": "A",
+                "target": "http://target.test",
+                "input": {"command": recorded_command, "url": "http://target.test"}}
+
+    def outcome(entries):
+        return ToolOutcome(
+            sequence=1, tool_use_id="identity-3", tool_name="shell", success=True,
+            correctable=False, input_summary="", output_summary="",
+            structured_input={"command": command},
+            invocation_context={"authentication": entries},
+        )
+
+    assert context.controller._shell_seed_identity_bound(
+        context.plan, task, outcome([entry(shlex.join(segments[0]))]))
+    assert not context.controller._shell_seed_identity_bound(
+        context.plan, task, outcome([entry("katana -u http://target.test -H private-headers")]))
+    assert not context.controller._shell_seed_identity_bound(
+        context.plan, task, outcome([entry(shlex.join(segments[1]))]))
+
+
+@pytest.mark.parametrize("subject_ref", ["/", "target:target-1"])
+def test_shell_katana_evil_crawl_with_echo_target_does_not_resolve(monkeypatch, tmp_path, subject_ref):
+    # Negative: ``echo`` printing the target URL generically matches the
+    # shell outcome, but the crawl segment itself targeted another
+    # authority, so its ``-o`` file must not seed a lineage chain.
+    plan, task, criterion, controller, outcomes, _conversion = _shell_crawl_inventory_case(
+        monkeypatch, tmp_path,
+        routes=[f"{_KATANA_INVENTORY_BASE}/", f"{_KATANA_INVENTORY_BASE}/login"],
+        subject_ref=subject_ref,
+        command=(
+            'timeout 240 katana -u "http://evil.example/" -d 3 -j '
+            f'-o artifacts/katana_crawl.jsonl -v 2>&1; echo "{_KATANA_INVENTORY_BASE}/"'
+        ),
+    )
+    assert controller._resolve_controller_execution_evidence(plan, task, criterion, outcomes) == {}
+
+
+@pytest.mark.parametrize("command", [
+    ('bash -c \'katana -u "http://evil.example/" -d 3 -j -o artifacts/katana_crawl.jsonl\'; '
+    'echo "http://waroak.tail8d2930.ts.net:3001/"'),
+    ('echo "http://evil.example/" | xargs -I{} katana -u {} -d 3 -j -o artifacts/katana_crawl.jsonl; '
+    'echo "http://waroak.tail8d2930.ts.net:3001/"'),
+    ('time katana -u "http://evil.example/" -d 3 -j -o artifacts/katana_crawl.jsonl; '
+    'echo "http://waroak.tail8d2930.ts.net:3001/"'),
+    ('eval \'katana -u "http://evil.example/" -d 3 -j -o artifacts/katana_crawl.jsonl\'; '
+    'echo "http://waroak.tail8d2930.ts.net:3001/"'),
+    ('python3 -c \'import subprocess; subprocess.run(["katana", "-u", "http://evil.example/", "-d", "3", '
+    '"-j", "-o", "artifacts/katana_crawl.jsonl"])\'; echo "http://waroak.tail8d2930.ts.net:3001/"'),
+    'bash -c \'katana -u "http://evil.example/ -o artifacts/katana_crawl.jsonl',
+    '$(katana -u "http://evil.example/ -o artifacts/katana_crawl.jsonl',
+])
+def test_shell_katana_nested_evil_crawl_with_echo_target_does_not_resolve(monkeypatch, tmp_path, command):
+    # Negative: a crawl hidden inside bash -c/xargs/time/eval/python -c (or
+    # an unparseable $()/quote form) still attempts a crawl of another
+    # authority; the trailing ``echo`` of the target must not seed trust.
+    plan, task, criterion, controller, outcomes, _conversion = _shell_crawl_inventory_case(
+        monkeypatch, tmp_path,
+        routes=[f"{_KATANA_INVENTORY_BASE}/", f"{_KATANA_INVENTORY_BASE}/login"],
+        command=command,
+    )
+    assert controller._resolve_controller_execution_evidence(plan, task, criterion, outcomes) == {}
+
+
+@pytest.mark.parametrize("command", [
+    'bash -c \'katana -u "http://waroak.tail8d2930.ts.net:3001/" -d 3 -j -o artifacts/katana_crawl.jsonl\'',
+    'time katana -u "http://waroak.tail8d2930.ts.net:3001/" -d 3 -j -o artifacts/katana_crawl.jsonl',
+    ('xargs -I{} katana -u "http://waroak.tail8d2930.ts.net:3001/" -d 3 -j '
+    '-o artifacts/katana_crawl.jsonl < artifacts/urls.txt'),
+    ('python3 -c \'import subprocess; subprocess.run(["katana", "-u", '
+    '"http://waroak.tail8d2930.ts.net:3001/", "-d", "3", "-j", "-o", "artifacts/katana_crawl.jsonl"])\''),
+])
+def test_shell_katana_nested_good_crawl_resolves(monkeypatch, tmp_path, command):
+    # Positive: nested-executor crawls with a literal in-authority subject
+    # and a crawl-bound ``-o`` file bind exactly like a direct crawl.
+    plan, task, criterion, controller, outcomes, _conversion = _shell_crawl_inventory_case(
+        monkeypatch, tmp_path,
+        routes=[f"{_KATANA_INVENTORY_BASE}/", f"{_KATANA_INVENTORY_BASE}/login"],
+        command=command,
+    )
+    assert controller._resolve_controller_execution_evidence(plan, task, criterion, outcomes) == {
+        "criterion-1-execution-1": ["artifact:artifacts/inventory.json"],
+    }
+
+
+_GOOD_KATANA_ARGS = (
+    f'["katana", "-u", "{_KATANA_INVENTORY_BASE}/", "-d", "3", "-j", '
+    '"-o", "artifacts/katana_crawl.jsonl"]'
+)
+
+
+@pytest.mark.parametrize("command", [
+    (f'python3 -c \'cmd={_GOOD_KATANA_ARGS}; import subprocess; subprocess.run(cmd)\''),
+    (f'python3 -c \'cmd=({_GOOD_KATANA_ARGS[1:-1]}); import subprocess; subprocess.run(cmd)\''),
+    (f'python3 -c \'cmd=["curl", "-s", "{_KATANA_INVENTORY_BASE}/"]; '
+     f'cmd={_GOOD_KATANA_ARGS}; import subprocess; subprocess.run(cmd)\''),
+    (f'python3 -c \'import subprocess as sp; sp.run({_GOOD_KATANA_ARGS})\''),
+    (f'python3 -c \'from subprocess import run; run({_GOOD_KATANA_ARGS})\''),
+])
+def test_shell_katana_python_variable_binding_good_crawl_resolves(monkeypatch, tmp_path, command):
+    # Positive: variable list/tuple, rebinding to the crawl, and import
+    # aliases bind the executed katana argv to its ``-o`` manifest.
+    plan, task, criterion, controller, outcomes, _conversion = _shell_crawl_inventory_case(
+        monkeypatch, tmp_path,
+        routes=[f"{_KATANA_INVENTORY_BASE}/", f"{_KATANA_INVENTORY_BASE}/login"],
+        command=command,
+        shell_success=True,
+        shell_output="24 artifacts/katana_crawl.jsonl",
+    )
+    assert controller._resolve_controller_execution_evidence(plan, task, criterion, outcomes) == {
+        "criterion-1-execution-1": ["artifact:artifacts/inventory.json"],
+    }
+
+
+@pytest.mark.parametrize("command", [
+    # Rebound to a string before the call: only ``echo`` runs.
+    (f'python3 -c \'cmd={_GOOD_KATANA_ARGS}; cmd="echo hi"; '
+     'import subprocess; subprocess.run(cmd)\''),
+    # Never-called function: its crawl body never executes.
+    (f'python3 -c \'cmd={_GOOD_KATANA_ARGS}; def crawl():\n'
+     "    import subprocess\n"
+     "    subprocess.run(cmd)\n"
+     "    return 0'"),
+    # Unqualified receivers: neither resolves to subprocess/os.
+    (f'python3 -c \'cmd={_GOOD_KATANA_ARGS}; obj.run(cmd)\''),
+    ('python3 -c \'cmd="katana -u http://waroak.tail8d2930.ts.net:3001/ '
+     '-d 3 -j -o artifacts/katana_crawl.jsonl"; foo.system(cmd)\''),
+])
+def test_shell_katana_python_non_executed_binding_does_not_resolve(monkeypatch, tmp_path, command):
+    # Negative: a successful shell outcome whose only crawl text is a stale
+    # binding, dead function body, or unqualified receiver must not seed
+    # the lineage-bound inventory manifest.
+    plan, task, criterion, controller, outcomes, _conversion = _shell_crawl_inventory_case(
+        monkeypatch, tmp_path,
+        routes=[f"{_KATANA_INVENTORY_BASE}/", f"{_KATANA_INVENTORY_BASE}/login"],
+        command=command,
+        shell_success=True,
+        shell_output="24 artifacts/katana_crawl.jsonl",
+    )
+    assert controller._resolve_controller_execution_evidence(plan, task, criterion, outcomes) == {}
+
+
+@pytest.mark.parametrize("command", [
+    (f'python3 -c \'obj.run({_GOOD_KATANA_ARGS})\''),
+    ('python3 -c \'foo.system("katana -u http://waroak.tail8d2930.ts.net:3001/ '
+     '-d 3 -j -o artifacts/katana_crawl.jsonl")\''),
+    (f'python3 -c \'run({_GOOD_KATANA_ARGS})\''),
+    ("python3 -c 'def crawl():\n"
+     f"    import subprocess\n"
+     f"    subprocess.run({_GOOD_KATANA_ARGS})\n"
+     "    return 0'"),
+    (f'python3 -c \'if False:\n    import subprocess\n    subprocess.run({_GOOD_KATANA_ARGS})\''),
+])
+def test_shell_katana_python_unexecuted_forms_are_not_crawl_attempts(monkeypatch, tmp_path, command):
+    # Negative at the attempt/capability layer: direct literal forms in dead
+    # or unqualified-receiver code expand to no crawl segment, so a
+    # successful shell outcome gains no crawl capability or crawl-bound
+    # output. Full-resolution gating for outcomes with no crawl attempt at
+    # all is pre-existing baseline behaviour and is not asserted here.
+    _plan, _task, _criterion, controller, outcomes, _conversion = _shell_crawl_inventory_case(
+        monkeypatch, tmp_path,
+        routes=[f"{_KATANA_INVENTORY_BASE}/", f"{_KATANA_INVENTORY_BASE}/login"],
+        command=command,
+        shell_success=True,
+        shell_output="24 artifacts/katana_crawl.jsonl",
+    )
+    shell_outcome = outcomes[0]
+    assert not controller._shell_has_crawl_attempt(shell_outcome)
+    assert "crawl" not in controller._outcome_execution_capabilities(shell_outcome)
+    assert controller._crawl_command_segments(shell_outcome) == []
+    assert controller._crawl_bound_output_refs(
+        shell_outcome, controller._shell_execution_provenance(shell_outcome)) == set()
+
+
+@pytest.mark.parametrize("command", [
+    # Rebound / deleted module and from-import aliases no longer resolve.
+    # Variable-first forms also trigger the textual attempt gate (as the
+    # pre-existing ``obj.run(cmd)`` negatives do), so the gate -- not just
+    # the segment layer -- is exercised here.
+    (f'python3 -c \'cmd={_GOOD_KATANA_ARGS}; import subprocess; '
+     'subprocess = None; subprocess.run(cmd)\''),
+    (f'python3 -c \'cmd={_GOOD_KATANA_ARGS}; import subprocess as sp; '
+     'sp = None; sp.run(cmd)\''),
+    (f'python3 -c \'cmd={_GOOD_KATANA_ARGS}; from subprocess import run; '
+     'run = lambda x: None; run(cmd)\''),
+    (f'python3 -c \'cmd={_GOOD_KATANA_ARGS}; import subprocess; '
+     'del subprocess; subprocess.run(cmd)\''),
+    # Never-called lambda: its crawl body never executes.
+    (f'python3 -c \'cmd={_GOOD_KATANA_ARGS}; import subprocess; '
+     'f = lambda: subprocess.run(cmd)\''),
+    # Lambda bound while cmd is a crawl, rebound to echo before the call.
+    (f'python3 -c \'cmd={_GOOD_KATANA_ARGS}; import subprocess; '
+     'f = lambda: subprocess.run(cmd); cmd="echo hi"; f()\''),
+    # Compound constant-falsy guards skip the crawl.
+    (f'python3 -c \'cmd={_GOOD_KATANA_ARGS}; if not True:\n    import subprocess\n    '
+     'subprocess.run(cmd)\''),
+    (f'python3 -c \'cmd={_GOOD_KATANA_ARGS}; import subprocess\n'
+     'subprocess.run(cmd) if not True else None\''),
+    (f'python3 -c \'cmd={_GOOD_KATANA_ARGS}; if False or False:\n    import subprocess\n    '
+     'subprocess.run(cmd)\''),
+    # A global rebind inside an expanded function persists, dropping the crawl.
+    (f'python3 -c \'cmd={_GOOD_KATANA_ARGS}\ndef f():\n    global cmd\n    cmd = "echo hi"\n'
+     'f()\nimport subprocess\nsubprocess.run(cmd)\''),
+    # Mutating method calls invalidate the bound crawl argv in place.
+    (f'python3 -c \'cmd={_GOOD_KATANA_ARGS}; cmd.pop(0); '
+     'import subprocess; subprocess.run(cmd)\''),
+    (f'python3 -c \'cmd={_GOOD_KATANA_ARGS}; cmd.clear(); '
+     'import subprocess; subprocess.run(cmd)\''),
+])
+def test_shell_katana_python_stale_alias_lambda_guard_global_mutation_does_not_resolve(
+        monkeypatch, tmp_path, command):
+    # Negative: each shape was previously credited through a stale alias,
+    # never-called lambda, unfolded constant guard, rolled-back global, or
+    # uninvalidated in-place mutation; none binds a crawl ``-o`` output.
+    plan, task, criterion, controller, outcomes, _conversion = _shell_crawl_inventory_case(
+        monkeypatch, tmp_path,
+        routes=[f"{_KATANA_INVENTORY_BASE}/", f"{_KATANA_INVENTORY_BASE}/login"],
+        command=command,
+        shell_success=True,
+        shell_output="24 artifacts/katana_crawl.jsonl",
+    )
+    assert controller._shell_has_crawl_attempt(outcomes[0])
+    assert controller._crawl_command_segments(outcomes[0]) == []
+    assert controller._resolve_controller_execution_evidence(plan, task, criterion, outcomes) == {}
+
+
+@pytest.mark.parametrize("command", [
+    # Direct-literal forms of families 1-3: no crawl segment, capability, or
+    # crawl-bound output. Full ``_resolve`` gating for outcomes with no crawl
+    # attempt at all is pre-existing baseline behaviour (see
+    # ``test_shell_katana_python_unexecuted_forms_are_not_crawl_attempts``),
+    # so the segment layer fixed by ``_python_c_invocations`` is asserted.
+    (f'python3 -c \'import subprocess; subprocess = None; subprocess.run({_GOOD_KATANA_ARGS})\''),
+    (f'python3 -c \'import subprocess as sp; sp = None; sp.run({_GOOD_KATANA_ARGS})\''),
+    (f'python3 -c \'from subprocess import run; run = lambda x: None; run({_GOOD_KATANA_ARGS})\''),
+    (f'python3 -c \'import subprocess; del subprocess; subprocess.run({_GOOD_KATANA_ARGS})\''),
+    (f'python3 -c \'import subprocess; f = lambda: subprocess.run({_GOOD_KATANA_ARGS})\''),
+    (f'python3 -c \'import subprocess; cmd={_GOOD_KATANA_ARGS}; '
+     'f = lambda: subprocess.run(cmd); cmd="echo hi"; f()\''),
+    (f'python3 -c \'if not True:\n    import subprocess\n    subprocess.run({_GOOD_KATANA_ARGS})\''),
+    (f'python3 -c \'import subprocess\nsubprocess.run({_GOOD_KATANA_ARGS}) if not True else None\''),
+    (f'python3 -c \'if False or False:\n    import subprocess\n    subprocess.run({_GOOD_KATANA_ARGS})\''),
+    (f'python3 -c \'if True and False:\n    import subprocess\n    subprocess.run({_GOOD_KATANA_ARGS})\''),
+])
+def test_shell_katana_python_residual_shapes_have_no_crawl_segment(
+        monkeypatch, tmp_path, command):
+    _plan, _task, _criterion, controller, outcomes, _conversion = _shell_crawl_inventory_case(
+        monkeypatch, tmp_path,
+        routes=[f"{_KATANA_INVENTORY_BASE}/", f"{_KATANA_INVENTORY_BASE}/login"],
+        command=command,
+        shell_success=True,
+        shell_output="24 artifacts/katana_crawl.jsonl",
+    )
+    shell_outcome = outcomes[0]
+    assert not controller._shell_has_crawl_attempt(shell_outcome)
+    assert "crawl" not in controller._outcome_execution_capabilities(shell_outcome)
+    assert controller._crawl_command_segments(shell_outcome) == []
+    assert controller._crawl_bound_output_refs(
+        shell_outcome, controller._shell_execution_provenance(shell_outcome)) == set()
+
+
+@pytest.mark.parametrize("command", [
+    # Aliases still resolve when untouched.
+    (f'python3 -c \'import subprocess as sp; sp.run({_GOOD_KATANA_ARGS})\''),
+    (f'python3 -c \'from subprocess import run; run({_GOOD_KATANA_ARGS})\''),
+    # A lambda called with an argument binding executes at its call site.
+    (f'python3 -c \'import subprocess; f = lambda argv: subprocess.run(argv); f({_GOOD_KATANA_ARGS})\''),
+    # Compound constant-truthy guard takes the crawl branch.
+    (f'python3 -c \'if True and not False:\n    import subprocess\n    subprocess.run({_GOOD_KATANA_ARGS})\''),
+    # A global rebind to the crawl inside an expanded function persists.
+    ('python3 -c \'cmd="echo hi"\ndef f():\n    global cmd\n'
+     f'    cmd={_GOOD_KATANA_ARGS}\nf()\nimport subprocess\nsubprocess.run(cmd)\''),
+    # A read-only method call does not invalidate the bound crawl argv.
+    (f'python3 -c \'cmd={_GOOD_KATANA_ARGS}; cmd.copy(); '
+     'import subprocess; subprocess.run(cmd)\''),
+])
+def test_shell_katana_python_residual_positives_still_resolve(monkeypatch, tmp_path, command):
+    # Positive controls: the five-family fixes must not break alias,
+    # called-lambda, truthy-guard, global-to-katana, or read-only paths.
+    plan, task, criterion, controller, outcomes, _conversion = _shell_crawl_inventory_case(
+        monkeypatch, tmp_path,
+        routes=[f"{_KATANA_INVENTORY_BASE}/", f"{_KATANA_INVENTORY_BASE}/login"],
+        command=command,
+        shell_success=True,
+        shell_output="24 artifacts/katana_crawl.jsonl",
+    )
+    assert controller._resolve_controller_execution_evidence(plan, task, criterion, outcomes) == {
+        "criterion-1-execution-1": ["artifact:artifacts/inventory.json"],
+    }
+
+
+@pytest.mark.parametrize("command", [
+    # Family 1: in-place mutation inside an expanded function / lambda is
+    # not rolled back, so the later run sees a mutated (non-katana) argv.
+    (f'python3 -c \'cmd={_GOOD_KATANA_ARGS}\ndef f():\n    cmd.clear()\nf()\n'
+     'import subprocess\nsubprocess.run(cmd)\''),
+    (f'python3 -c \'cmd={_GOOD_KATANA_ARGS}\ndef f(argv):\n    argv.clear()\nf(cmd)\n'
+     'import subprocess\nsubprocess.run(cmd)\''),
+    (f'python3 -c \'cmd={_GOOD_KATANA_ARGS}\nf = lambda: cmd.clear()\nf()\n'
+     'import subprocess\nsubprocess.run(cmd)\''),
+    # Family 2: an echo default, non-string *args, **kwargs and an unbound
+    # keyword-only parameter must not fall through to a global katana argv.
+    (f'python3 -c \'argv={_GOOD_KATANA_ARGS}\ndef crawl(argv=["echo", "hi"]):\n'
+     '    import subprocess\n    subprocess.run(argv)\ncrawl()\''),
+    (f'python3 -c \'args={_GOOD_KATANA_ARGS}\ndef f(*args):\n'
+     '    import subprocess\n    subprocess.run(args)\nf(1, 2)\''),
+    (f'python3 -c \'args={_GOOD_KATANA_ARGS}\ndef f(**args):\n'
+     '    import subprocess\n    subprocess.run(args)\nf(x=1)\''),
+    (f'python3 -c \'argv={_GOOD_KATANA_ARGS}\ndef f(*, argv):\n'
+     '    import subprocess\n    subprocess.run(argv)\nf()\''),
+    # Family 4: starred unpacking invalidates the binding.
+    (f'python3 -c \'cmd={_GOOD_KATANA_ARGS}; *cmd, = ["echo"]; '
+     'import subprocess; subprocess.run(cmd)\''),
+])
+def test_shell_katana_python_residual_families_do_not_resolve(monkeypatch, tmp_path, command):
+    # Negative at the full-resolution level: the shell outcome is
+    # successful, but no crawl segment survives expansion, so the
+    # lineage-bound multi-route manifest must not resolve.
+    plan, task, criterion, controller, outcomes, _conversion = _shell_crawl_inventory_case(
+        monkeypatch, tmp_path,
+        routes=[f"{_KATANA_INVENTORY_BASE}/", f"{_KATANA_INVENTORY_BASE}/login"],
+        command=command,
+        shell_success=True,
+        shell_output="24 artifacts/katana_crawl.jsonl",
+    )
+    assert controller._crawl_command_segments(outcomes[0]) == []
+    assert controller._resolve_controller_execution_evidence(plan, task, criterion, outcomes) == {}
+
+
+@pytest.mark.parametrize("command", [
+    # Family 3: a ``global`` in a dead ``if False`` branch does not make a
+    # local katana rebind global.
+    (f'python3 -c \'cmd="echo hi"\ndef f():\n    cmd={_GOOD_KATANA_ARGS}\n'
+     '    if False:\n        global cmd\nf()\nimport subprocess\nsubprocess.run(cmd)\''),
+    # Family 4: starred unpacking invalidates the module alias.
+    (f'python3 -c \'import subprocess; *subprocess, = [None]; subprocess.run({_GOOD_KATANA_ARGS})\''),
+    # Family 5: constant comparisons fold, so the katana branch is dead.
+    (f'python3 -c \'if 1 == 2:\n    import subprocess\n'
+     f'    subprocess.run({_GOOD_KATANA_ARGS})\nelse:\n    pass\''),
+    (f'python3 -c \'if (1 == 2) or False:\n    import subprocess\n'
+     f'    subprocess.run({_GOOD_KATANA_ARGS})\''),
+    # Parameter shadowing drops the stale ``subprocess`` alias, the stale
+    # ``run`` from-import, and the stale ``helper`` function registration.
+    (f'python3 -c \'import subprocess\ndef f(subprocess):\n'
+     f'    subprocess.run({_GOOD_KATANA_ARGS})\nf(None)\''),
+    (f'python3 -c \'from subprocess import run\ndef f(run):\n'
+     f'    run({_GOOD_KATANA_ARGS})\nf(["x"])\''),
+    (f'python3 -c \'def helper():\n    import subprocess\n'
+     f'    subprocess.run({_GOOD_KATANA_ARGS})\ndef g(helper):\n'
+     '    helper()\ng(["x"])\''),
+    # BinOp folding makes this ``if`` constant-false.
+    (f'python3 -c \'if 1+1 == 3:\n    import subprocess\n'
+     f'    subprocess.run({_GOOD_KATANA_ARGS})\''),
+])
+def test_shell_katana_python_residual_family_shapes_have_no_crawl_segment(
+        monkeypatch, tmp_path, command):
+    # Direct-literal forms of families 3-5: no crawl segment, capability,
+    # or crawl-bound output. Full ``_resolve`` gating for outcomes with no
+    # crawl attempt at all is pre-existing baseline behaviour (see
+    # ``test_shell_katana_python_residual_shapes_have_no_crawl_segment``),
+    # so the segment layer fixed by ``_python_c_invocations`` is asserted.
+    _plan, _task, _criterion, controller, outcomes, _conversion = _shell_crawl_inventory_case(
+        monkeypatch, tmp_path,
+        routes=[f"{_KATANA_INVENTORY_BASE}/", f"{_KATANA_INVENTORY_BASE}/login"],
+        command=command,
+        shell_success=True,
+        shell_output="24 artifacts/katana_crawl.jsonl",
+    )
+    shell_outcome = outcomes[0]
+    assert not controller._shell_has_crawl_attempt(shell_outcome)
+    assert "crawl" not in controller._outcome_execution_capabilities(shell_outcome)
+    assert controller._crawl_command_segments(shell_outcome) == []
+    assert controller._crawl_bound_output_refs(
+        shell_outcome, controller._shell_execution_provenance(shell_outcome)) == set()
+
+
+@pytest.mark.parametrize("command", [
+    # Family 2 positives: a katana default (regular, positional-only and
+    # keyword-only) and ``*args`` given katana positionals resolve.
+    (f'python3 -c \'def f(argv={_GOOD_KATANA_ARGS}):\n    import subprocess\n'
+     '    subprocess.run(argv)\nf()\''),
+    (f'python3 -c \'def f(argv={_GOOD_KATANA_ARGS}, /):\n    import subprocess\n'
+     '    subprocess.run(argv)\nf()\''),
+    (f'python3 -c \'def f(*, argv={_GOOD_KATANA_ARGS}):\n    import subprocess\n'
+     '    subprocess.run(argv)\nf()\''),
+    ('python3 -c \'def f(*args):\n    import subprocess\n    subprocess.run(args)\n'
+     'f("katana", "-u", "http://waroak.tail8d2930.ts.net:3001/", "-d", "3", "-j", '
+     '"-o", "artifacts/katana_crawl.jsonl")\''),
+    # Family 1 positive: a read-only call inside an expanded function
+    # leaves the caller binding intact.
+    (f'python3 -c \'cmd={_GOOD_KATANA_ARGS}\ndef f():\n    cmd.copy()\n'
+     '    import subprocess\n    subprocess.run(cmd)\nf()\''),
+    # Family 3 positive: a ``global`` in a taken ``if True`` branch and a
+    # called nested function's ``global`` both persist.
+    (f'python3 -c \'cmd="echo hi"\ndef f():\n    if True:\n        global cmd\n'
+     f'        cmd={_GOOD_KATANA_ARGS}\nf()\nimport subprocess\nsubprocess.run(cmd)\''),
+    (f'python3 -c \'cmd="echo hi"\ndef f():\n    def inner():\n        global cmd\n'
+     f'        cmd={_GOOD_KATANA_ARGS}\n    inner()\nf()\nimport subprocess\nsubprocess.run(cmd)\''),
+    # Family 5 positive: a constant-true comparison takes the crawl branch.
+    (f'python3 -c \'if 1 == 1:\n    import subprocess\n'
+     f'    subprocess.run({_GOOD_KATANA_ARGS})\nelse:\n    pass\''),
+])
+def test_shell_katana_python_residual_families_positives_still_resolve(
+        monkeypatch, tmp_path, command):
+    plan, task, criterion, controller, outcomes, _conversion = _shell_crawl_inventory_case(
+        monkeypatch, tmp_path,
+        routes=[f"{_KATANA_INVENTORY_BASE}/", f"{_KATANA_INVENTORY_BASE}/login"],
+        command=command,
+        shell_success=True,
+        shell_output="24 artifacts/katana_crawl.jsonl",
+    )
+    assert controller._resolve_controller_execution_evidence(plan, task, criterion, outcomes) == {
+        "criterion-1-execution-1": ["artifact:artifacts/inventory.json"],
+    }
+
+
+def test_inventory_manifest_route_collection_rejects_loader_failure_and_foreign_target(monkeypatch, tmp_path):
+    context = _inventory_chain_context(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        context.controller, "_load_controller_inventory_manifest",
+        Mock(side_effect=ValueError("not an inventory manifest")),
+    )
+    assert not context.controller._inventory_manifest_has_route_collection(
+        context.plan, context.task, "artifact:artifacts/inventory.json")
+    monkeypatch.setattr(
+        context.controller, "_load_controller_inventory_manifest",
+        lambda *_args: ({"items": [
+            {"kind": "endpoint", "target_id": "target-1", "value": "http://target.test/a"},
+            {"kind": "endpoint", "target_id": "other-target", "value": "http://target.test/b"},
+        ]}, "digest"),
+    )
+    assert not context.controller._inventory_manifest_has_route_collection(
+        context.plan, context.task, "artifact:artifacts/inventory.json")
+
+
+def test_inventory_manifest_route_collection_ignores_non_dict_items(monkeypatch, tmp_path):
+    # Non-dict items are skipped, not fatal: two dict endpoints still form a
+    # collection, and a lone dict endpoint plus non-dict noise does not.
+    context = _inventory_chain_context(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        context.controller, "_load_controller_inventory_manifest",
+        lambda *_args: ({"items": [
+            "not-a-dict",
+            None,
+            {"kind": "endpoint", "target_id": "target-1", "value": "http://target.test/a"},
+            {"kind": "endpoint", "target_id": "target-1", "value": "http://target.test/b"},
+        ]}, "digest"),
+    )
+    assert context.controller._inventory_manifest_has_route_collection(
+        context.plan, context.task, "artifact:artifacts/inventory.json")
+    monkeypatch.setattr(
+        context.controller, "_load_controller_inventory_manifest",
+        lambda *_args: ({"items": [
+            "not-a-dict",
+            {"kind": "endpoint", "target_id": "target-1", "value": "http://target.test/a"},
+        ]}, "digest"),
+    )
+    assert not context.controller._inventory_manifest_has_route_collection(
+        context.plan, context.task, "artifact:artifacts/inventory.json")
+    # A non-dict manifest or a non-list ``items`` value also fails closed.
+    monkeypatch.setattr(
+        context.controller, "_load_controller_inventory_manifest",
+        lambda *_args: ("not-a-dict", "digest"),
+    )
+    assert not context.controller._inventory_manifest_has_route_collection(
+        context.plan, context.task, "artifact:artifacts/inventory.json")
+    monkeypatch.setattr(
+        context.controller, "_load_controller_inventory_manifest",
+        lambda *_args: ({"items": "not-a-list"}, "digest"),
+    )
+    assert not context.controller._inventory_manifest_has_route_collection(
+        context.plan, context.task, "artifact:artifacts/inventory.json")
+
+
+def test_inventory_manifest_route_collection_without_url_authorities(monkeypatch, tmp_path):
+    # Empty-authorities path: a non-URL target (no scheme) yields no assigned
+    # URL authorities, so the authority check is vacuous and the loader /
+    # ``target_id`` bindings alone decide; two distinct routes still count.
+    context = _inventory_chain_context(monkeypatch, tmp_path)
+    plan = OperationPlan(
+        objective="assess", total_phases=1,
+        phases=[PlanPhase(id=1, title="Inventory",)],
+        targets=[OperationTarget("target-1", "192.168.253.101:3001", "network")],
+    )
+    assert MultiAgentWorkflowController._assigned_url_subjects(plan, context.task) == []
+    monkeypatch.setattr(
+        context.controller, "_load_controller_inventory_manifest",
+        lambda *_args: ({"items": [
+            {"kind": "endpoint", "target_id": "target-1", "value": "http://first.test/a"},
+            {"kind": "endpoint", "target_id": "target-1", "value": "http://second.test/b"},
+        ]}, "digest"),
+    )
+    assert context.controller._inventory_manifest_has_route_collection(
+        plan, context.task, "artifact:artifacts/inventory.json")
+    monkeypatch.setattr(
+        context.controller, "_load_controller_inventory_manifest",
+        lambda *_args: ({"items": [
+            {"kind": "endpoint", "target_id": "target-1", "value": "http://first.test/a"},
+        ]}, "digest"),
+    )
+    assert not context.controller._inventory_manifest_has_route_collection(
+        plan, context.task, "artifact:artifacts/inventory.json")
+
+
+def test_enumeration_receipt_outcomes_collects_multi_route_request_receipts():
+    # Positive control for the request-receipt path: two request receipts on
+    # distinct in-authority routes satisfy route collection; one does not.
+    plan, task = _op_katana_plan_task()
+    requirement = ExecutionRequirement(
+        "criterion-1-execution-1", "Produce crawl evidence", "/", capabilities=("crawl",),
+    )
+
+    def request_outcome(tool_use_id, url):
+        return ToolOutcome(
+            sequence=1, tool_use_id=tool_use_id, tool_name="http_request", success=True,
+            correctable=False, input_summary=json.dumps({"url": url}), output_summary="ok",
+            execution_receipts=(ExecutionReceipt("http_request", (url,), 1),),
+        )
+
+    first = request_outcome("req-1", f"{_KATANA_INVENTORY_BASE}/")
+    second = request_outcome("req-2", f"{_KATANA_INVENTORY_BASE}/login")
+    candidates = [(first, frozenset({"request"})), (second, frozenset({"request"}))]
+    assert MultiAgentWorkflowController._enumeration_receipt_outcomes(plan, task, requirement, candidates) == candidates
+    assert MultiAgentWorkflowController._enumeration_receipt_outcomes(
+        plan, task, requirement, candidates[:1]) == []
+
+
+def test_enumeration_receipt_outcomes_ignores_shell_crawl_seed_subject():
+    # The request-receipt route-collection path requires ``request``
+    # capabilities and receipts exposing multiple subjects; a shell katana
+    # seed carries only the single -u subject, so shell route collection
+    # must be proven through inventory lineage, not this path.
+    plan, task = _op_katana_plan_task()
+    outcome = ToolOutcomeJournal().append(
+        tool_use_id="katana-seed-1",
+        tool_name="shell",
+        success=True,
+        correctable=False,
+        tool_input={"command": _op_katana_command(quoted=True)},
+        output="24 artifacts/katana_crawl.jsonl",
+    )
+    requirement = ExecutionRequirement(
+        "criterion-1-execution-1", "Produce crawl evidence", "/", capabilities=("crawl",),
+    )
+    assert MultiAgentWorkflowController._enumeration_receipt_outcomes(
+        plan, task, requirement, [(outcome, frozenset({"analyze", "crawl"}))],
+    ) == []
 
 
 @pytest.mark.parametrize(
@@ -25029,6 +26682,424 @@ def test_execution_prerequisite_recovery_failure_when_execution_ids_unresolved(m
     )
 
 
+def _run_missing_crawl_recovery(monkeypatch, tmp_path, recovery_outcomes):
+    """Drive ``_run_task`` through a crawl ``missing_capability`` recovery.
+
+    Cycle 1 records a subject-matched request (``request`` only) and a
+    rejected acceptance, so the real resolver persists a
+    ``missing_capability`` diagnostic for ``crawl``. ``recovery_outcomes``
+    maps recovery-cycle numbers (1-based, after the first cycle) to the
+    outcomes that cycle returns; later cycles return no outcomes.
+    """
+
+    plan = OperationPlan(
+        objective="assess",
+        total_phases=1,
+        phases=[PlanPhase(id=1, title="Recon",)],
+        targets=[OperationTarget("target-1", "http://waroak.tail8d2930.ts.net:3001/", "network")],
+    )
+    criterion = AcceptanceCriterion(
+        id="criterion-1",
+        description="Crawl the assigned root route",
+        evidence_requirements=[EvidenceRequirement(kind="artifact")],
+        execution_requirements=[ExecutionRequirement(
+            "criterion-1-execution-1",
+            "Produce crawl evidence for the assigned root route",
+            "/",
+            capabilities=("request", "crawl"),
+        )],
+    )
+    task = Task(
+        task_uid="crawl-recovery-task",
+        title="Bounded crawl and route discovery",
+        objective="Bounded crawl and route discovery for target-1",
+        phase=1,
+        status="active",
+        target_ids=["target-1"],
+        acceptance=AcceptanceContract(
+            mode="outcome",
+            basis=AcceptanceBasis(
+                kind="procedure",
+                description="Bounded crawl",
+                source_refs=["target:target-1", "plan:phase-1"],
+                procedure={
+                    "methods": ["request", "crawl"],
+                    "limits": {"max_items": 1},
+                    "stop_condition": "first_limit_reached",
+                    "gap_policy": "record_unassessed",
+                    "output_kind": "artifact",
+                },
+            ),
+            criteria=[criterion],
+        ),
+    )
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir(exist_ok=True)
+    (artifacts / "source.txt").write_text("root", encoding="utf-8")
+    (artifacts / "katana_crawl.jsonl").write_text(
+        '{"url": "http://waroak.tail8d2930.ts.net:3001/"}\n', encoding="utf-8",
+    )
+    monkeypatch.setattr(workflow_mod, "_operation_output_root", lambda: str(tmp_path))
+    monkeypatch.setattr(memory_mod, "_operation_output_root", lambda: str(tmp_path))
+    state = FakeState(plan, tasks=[task], acceptance_complete=False)
+    prompts = []
+
+    def text_runner(role, _prompt, _tools, _system_prompt):
+        if role == "task_prompt_builder":
+            return '{"prompt":"crawl the assigned root route","tools":[]}'
+        raise AssertionError(f"unexpected role: {role}")
+
+    def work_runner(_role, prompt, _tools, _system, _policy):
+        prompts.append(prompt)
+        if len(prompts) == 1:
+            payload = {
+                "status": "satisfied",
+                "disposition": "observation",
+                "summary": "Crawl complete",
+                "evidence_refs": ["artifact:artifacts/source.txt"],
+            }
+            return workflow_mod.TaskExecutorCycleResult(
+                text="Attempted acceptance",
+                outcomes=[
+                    ToolOutcome(
+                        sequence=1,
+                        tool_use_id="navigate-1",
+                        tool_name="browser_goto_url",
+                        success=True,
+                        correctable=False,
+                        input_summary="truncated",
+                        output_summary="saved",
+                        artifact_refs=("artifact:artifacts/source.txt",),
+                        structured_input={"url": "http://waroak.tail8d2930.ts.net:3001/"},
+                    ),
+                    ToolOutcome(
+                        sequence=2,
+                        tool_use_id="acceptance-1",
+                        tool_name="record_task_acceptance",
+                        success=False,
+                        correctable=True,
+                        input_summary=json.dumps(payload),
+                        output_summary="Execution evidence is required before acceptance.",
+                        raw_output_summary="Execution evidence is required before acceptance.",
+                        structured_input=payload,
+                    ),
+                ],
+            )
+        recovery_number = len(prompts) - 1
+        return workflow_mod.TaskExecutorCycleResult(
+            text="Recovery cycle",
+            outcomes=recovery_outcomes.get(recovery_number, []),
+        )
+
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(env_ints={"CYBER_WORKFLOW_TASK_EXECUTION_CYCLES": 2}),
+        budget=BudgetConfig(max_duration_minutes=60),
+        state_store=state,
+        text_runner=text_runner,
+        work_runner=work_runner,
+        executor_session_factory=retained_work_runner(work_runner),
+    )
+    controller._run_task(plan, plan.phases[0], task)
+    return controller, state, prompts
+
+
+def _shell_recovery_outcome(sequence, tool_use_id, command, *, success=True):
+    return ToolOutcome(
+        sequence=sequence,
+        tool_use_id=tool_use_id,
+        tool_name="shell",
+        success=success,
+        correctable=False,
+        input_summary=json.dumps({"command": command}),
+        output_summary="shell output",
+        structured_input={"command": command},
+    )
+
+
+def _inspection_only_recovery_outcomes():
+    return [
+        _shell_recovery_outcome(10, "help-1", "katana -h"),
+        _shell_recovery_outcome(11, "version-1", "katana -version"),
+        ToolOutcome(
+            sequence=12,
+            tool_use_id="read-1",
+            tool_name="read_artifact",
+            success=True,
+            correctable=False,
+            input_summary="artifact:artifacts/source.txt",
+            output_summary="root",
+        ),
+        _shell_recovery_outcome(13, "list-1", "ls artifacts"),
+    ]
+
+
+def test_missing_capability_recovery_reexecutes_crawl_after_inspection_only_cycle(monkeypatch, tmp_path):
+    crawl = _shell_recovery_outcome(
+        20,
+        "katana-1",
+        'timeout 240 katana -u "http://waroak.tail8d2930.ts.net:3001/" '
+        "-o artifacts/katana_crawl.jsonl",
+    )
+    _controller, state, prompts = _run_missing_crawl_recovery(
+        monkeypatch,
+        tmp_path,
+        {1: _inspection_only_recovery_outcomes(), 2: [crawl]},
+    )
+    assert len(prompts) >= 3
+    assert "REQUIRED RE-EXECUTION" in prompts[1]
+    assert 'timeout 240 katana -u "http://waroak.tail8d2930.ts.net:3001/"' in prompts[1]
+    assert "inspection only" in prompts[1]
+    # The help/version cycle did not consume the bounded repair: a fresh
+    # recovery prompt is re-issued instead of failing the task.
+    assert "Execution Evidence Recovery" in prompts[2]
+    assert "inspection-only" in prompts[2]
+    assert "single re-issue" in prompts[2]
+    # The controller re-gated from the crawl outcome and replayed the
+    # retained acceptance payload into a receipt.
+    stored = next(item for item in state.list_tasks() if item.task_uid == "crawl-recovery-task")
+    assert len(prompts) == 3
+    assert "criterion-1-execution-1" in stored.recovery_context.get("execution_evidence_receipts", {})
+    assert "artifact:artifacts/katana_crawl.jsonl" in stored.recovery_context["execution_evidence_receipts"][
+        "criterion-1-execution-1"
+    ]
+    diagnostics = stored.recovery_context["execution_requirement_diagnostics"]
+    assert diagnostics["criterion-1-execution-1"]["reason"] == "matched"
+    assert diagnostics["criterion-1-execution-1"]["missing_capabilities"] == []
+
+
+def test_inspection_only_recovery_cycle_twice_exhausts_bounded_repair(monkeypatch, tmp_path):
+    _controller, state, prompts = _run_missing_crawl_recovery(
+        monkeypatch,
+        tmp_path,
+        {1: _inspection_only_recovery_outcomes(), 2: _inspection_only_recovery_outcomes()},
+    )
+    assert len(prompts) == 3
+    assert "single re-issue" in prompts[2]
+    assert state.tasks[0].status == "partial_failure"
+    assert (
+        "Execution prerequisite recovery did not produce task-local proof for: criterion-1-execution-1"
+        in state.tasks[0].status_reason
+    )
+
+
+def test_genuine_out_of_scope_crawl_attempt_consumes_bounded_repair(monkeypatch, tmp_path):
+    evil = _shell_recovery_outcome(
+        20,
+        "katana-evil",
+        'timeout 240 katana -u "http://evil.example/" -o artifacts/katana_crawl.jsonl',
+    )
+    _controller, state, prompts = _run_missing_crawl_recovery(
+        monkeypatch,
+        tmp_path,
+        {1: [evil]},
+    )
+    assert len(prompts) == 2
+    assert state.tasks[0].status == "partial_failure"
+    assert (
+        "Execution prerequisite recovery did not produce task-local proof for: criterion-1-execution-1"
+        in state.tasks[0].status_reason
+    )
+
+
+def _run_evaluator_missing_crawl_recovery(monkeypatch, tmp_path, recovery_outcomes):
+    """Drive ``_run_task`` through the evaluator entry point for a crawl gap.
+
+    Cycle 1 records a subject-matched request and a successful acceptance, so
+    ``_evaluate_task`` (not the acceptance gate) returns the controller
+    execution repair. ``recovery_outcomes`` maps recovery-cycle numbers
+    (1-based, after the first cycle) to the outcomes that cycle returns.
+    """
+
+    plan = OperationPlan(
+        objective="assess",
+        total_phases=1,
+        phases=[PlanPhase(id=1, title="Recon",)],
+        targets=[OperationTarget("target-1", "http://waroak.tail8d2930.ts.net:3001/", "network")],
+    )
+    criterion = AcceptanceCriterion(
+        id="criterion-1",
+        description="Crawl the assigned root route",
+        evidence_requirements=[EvidenceRequirement(kind="artifact")],
+        execution_requirements=[ExecutionRequirement(
+            "criterion-1-execution-1",
+            "Produce crawl evidence for the assigned root route",
+            "/",
+            capabilities=("request", "crawl"),
+        )],
+    )
+    task = Task(
+        task_uid="evaluator-crawl-recovery-task",
+        title="Bounded crawl and route discovery",
+        objective="Bounded crawl and route discovery for target-1",
+        phase=1,
+        status="active",
+        target_ids=["target-1"],
+        acceptance=AcceptanceContract(
+            mode="outcome",
+            basis=AcceptanceBasis(
+                kind="procedure",
+                description="Bounded crawl",
+                source_refs=["target:target-1", "plan:phase-1"],
+                procedure={
+                    "methods": ["request", "crawl"],
+                    "limits": {"max_items": 1},
+                    "stop_condition": "first_limit_reached",
+                    "gap_policy": "record_unassessed",
+                    "output_kind": "artifact",
+                },
+            ),
+            criteria=[criterion],
+        ),
+    )
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir(exist_ok=True)
+    (artifacts / "source.txt").write_text("root", encoding="utf-8")
+    (artifacts / "katana_crawl.jsonl").write_text(
+        '{"url": "http://waroak.tail8d2930.ts.net:3001/"}\n', encoding="utf-8",
+    )
+    monkeypatch.setattr(workflow_mod, "_operation_output_root", lambda: str(tmp_path))
+    monkeypatch.setattr(memory_mod, "_operation_output_root", lambda: str(tmp_path))
+    state = FakeState(plan, tasks=[task], acceptance_complete=False)
+    prompts = []
+
+    def text_runner(role, _prompt, _tools, _system_prompt):
+        if role == "task_prompt_builder":
+            return '{"prompt":"crawl the assigned root route","tools":[]}'
+        if role == "task_evaluator":
+            return '{"status":"done","reason":"Crawl evidence now satisfies the task."}'
+        raise AssertionError(f"unexpected role: {role}")
+
+    def work_runner(_role, prompt, _tools, _system, _policy):
+        prompts.append(prompt)
+        if len(prompts) == 1:
+            payload = {
+                "status": "satisfied",
+                "disposition": "observation",
+                "summary": "Crawl complete",
+                "evidence_refs": ["artifact:artifacts/source.txt"],
+            }
+            state.record_task_acceptance(task, payload)
+            return workflow_mod.TaskExecutorCycleResult(
+                text="Attempted acceptance",
+                outcomes=[
+                    ToolOutcome(
+                        sequence=1,
+                        tool_use_id="navigate-1",
+                        tool_name="browser_goto_url",
+                        success=True,
+                        correctable=False,
+                        input_summary="truncated",
+                        output_summary="saved",
+                        artifact_refs=("artifact:artifacts/source.txt",),
+                        structured_input={"url": "http://waroak.tail8d2930.ts.net:3001/"},
+                    ),
+                    ToolOutcome(
+                        sequence=2,
+                        tool_use_id="acceptance-1",
+                        tool_name="record_task_acceptance",
+                        success=True,
+                        correctable=False,
+                        input_summary=json.dumps(payload),
+                        output_summary="accepted",
+                        structured_input=payload,
+                    ),
+                ],
+            )
+        recovery_number = len(prompts) - 1
+        return workflow_mod.TaskExecutorCycleResult(
+            text="Recovery cycle",
+            outcomes=recovery_outcomes.get(recovery_number, []),
+        )
+
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(env_ints={"CYBER_WORKFLOW_TASK_EXECUTION_CYCLES": 1}),
+        budget=BudgetConfig(max_duration_minutes=60),
+        state_store=state,
+        text_runner=text_runner,
+        work_runner=work_runner,
+        executor_session_factory=retained_work_runner(work_runner),
+    )
+    controller._run_task(plan, plan.phases[0], task)
+    return controller, state, prompts
+
+
+def test_evaluator_recovery_reexecutes_crawl_after_inspection_only_cycle(monkeypatch, tmp_path):
+    crawl = _shell_recovery_outcome(
+        20,
+        "katana-1",
+        'timeout 240 katana -u "http://waroak.tail8d2930.ts.net:3001/" '
+        "-o artifacts/katana_crawl.jsonl",
+    )
+    controller, state, prompts = _run_evaluator_missing_crawl_recovery(
+        monkeypatch,
+        tmp_path,
+        {1: _inspection_only_recovery_outcomes(), 2: [crawl]},
+    )
+    assert len(prompts) == 3
+    assert "REQUIRED RE-EXECUTION" in prompts[1]
+    assert 'timeout 240 katana -u "http://waroak.tail8d2930.ts.net:3001/"' in prompts[1]
+    # The inspection-only repair cycle did not exhaust the evaluator repair:
+    # a single re-issue was made instead of failing the task.
+    assert "inspection-only" in prompts[2]
+    assert "single re-issue" in prompts[2]
+    assert "REQUIRED RE-EXECUTION" in prompts[2]
+    repair_events = [
+        event for event in controller.runtime.callback_handler.events
+        if event["type"] == "evaluator_execution_repair"
+    ]
+    assert [event["outcome"] for event in repair_events] == [
+        "scheduled", "inspection_only_reissue", "completed",
+    ]
+    # The subsequent genuine crawl re-gated through ``_evaluate_task``.
+    stored = next(item for item in state.list_tasks() if item.task_uid == "evaluator-crawl-recovery-task")
+    assert stored.status == "done"
+    assert "criterion-1-execution-1" in stored.recovery_context.get("execution_evidence_receipts", {})
+    diagnostics = stored.recovery_context["execution_requirement_diagnostics"]
+    assert diagnostics["criterion-1-execution-1"]["reason"] == "matched"
+    assert diagnostics["criterion-1-execution-1"]["missing_capabilities"] == []
+
+
+def test_evaluator_recovery_inspection_only_twice_exhausts_bounded_repair(monkeypatch, tmp_path):
+    controller, state, prompts = _run_evaluator_missing_crawl_recovery(
+        monkeypatch,
+        tmp_path,
+        {1: _inspection_only_recovery_outcomes(), 2: _inspection_only_recovery_outcomes()},
+    )
+    assert len(prompts) == 3
+    assert "single re-issue" in prompts[2]
+    assert state.tasks[0].status == "partial_failure"
+    assert (
+        "Evaluator-identified execution gaps remained after the single "
+        "bounded evidence-producing repair"
+        in state.tasks[0].status_reason
+    )
+    repair_events = [
+        event for event in controller.runtime.callback_handler.events
+        if event["type"] == "evaluator_execution_repair"
+    ]
+    assert [event["outcome"] for event in repair_events] == [
+        "scheduled", "inspection_only_reissue", "exhausted",
+    ]
+
+
+def test_evaluator_recovery_genuine_attempt_consumes_bounded_repair(monkeypatch, tmp_path):
+    evil = _shell_recovery_outcome(
+        20,
+        "katana-evil",
+        'timeout 240 katana -u "http://evil.example/" -o artifacts/katana_crawl.jsonl',
+    )
+    controller, state, prompts = _run_evaluator_missing_crawl_recovery(
+        monkeypatch, tmp_path, {1: [evil]},
+    )
+    assert len(prompts) == 2
+    assert state.tasks[0].status == "partial_failure"
+    repair_events = [
+        event for event in controller.runtime.callback_handler.events
+        if event["type"] == "evaluator_execution_repair"
+    ]
+    assert [event["outcome"] for event in repair_events] == ["scheduled", "exhausted"]
+
+
 def test_replanned_replacement_does_not_block_fresh_reasoning_loop_replacement():
     task = Task(
         task_uid="looping-task",
@@ -29498,6 +31569,307 @@ def test_execution_recovery_prompt_routes_each_reason_distinctly():
     assert "cites its task-local source artifacts" not in prompt
 
 
+def test_execution_recovery_prompt_missing_capability_requires_bounded_crawl_reexecution():
+    plan = OperationPlan(
+        objective="assess",
+        total_phases=1,
+        phases=[PlanPhase(id=1, title="Recon",)],
+        targets=[OperationTarget("target-1", "http://target.test:3001/", "network")],
+    )
+    criterion = AcceptanceCriterion(
+        "criterion-1", "Crawl the assigned root route",
+        evidence_requirements=[EvidenceRequirement(kind="artifact")],
+        execution_requirements=[ExecutionRequirement(
+            "criterion-1-execution-1", "Produce crawl evidence", "/",
+            capabilities=("crawl",),
+        )],
+    )
+    task = Task(
+        task_uid="crawl-prompt-task", title="Crawl", objective="Crawl the root", phase=1,
+        status="active", target_ids=["target-1"],
+        acceptance=AcceptanceContract(
+            mode="outcome",
+            basis=AcceptanceBasis(
+                kind="procedure", description="Bounded crawl", source_refs=["target:target-1"],
+                procedure={"methods": ["crawl"], "limits": {"max_items": 1},
+                           "stop_condition": "first_limit_reached", "gap_policy": "record_unassessed",
+                           "output_kind": "artifact"},
+            ),
+            criteria=[criterion],
+        ),
+        recovery_context={"execution_requirement_diagnostics": {
+            "criterion-1-execution-1": {"reason": "missing_capability", "missing_capabilities": ["crawl"]},
+        }},
+    )
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(), budget=BudgetConfig(max_duration_minutes=60),
+        state_store=FakeState(plan, tasks=[task]),
+    )
+    prompt = controller._execution_prerequisite_recovery_prompt(plan, task, [], next_cycle=2)
+    assert "REQUIRED RE-EXECUTION" in prompt
+    assert 'timeout 240 katana -u "http://target.test:3001/" -o artifacts/criterion-1-execution-1_crawl.jsonl' in prompt
+    assert "frozen subject_ref \"/\"" in prompt
+    assert "inspection only" in prompt
+    assert "controller re-runs the execution gate" in prompt
+    retry = controller._execution_prerequisite_recovery_prompt(
+        plan, task, [], next_cycle=3, inspection_only_retry=True,
+    )
+    assert "inspection-only" in retry and "single re-issue" in retry
+
+
+@pytest.mark.parametrize("subject,expected", [
+    ("target:target-1", "http://target.test:3001/"),
+    ("target:missing", ""),
+    ("https://other.test:8443/path", "https://other.test:8443/path"),
+    ("/", "http://target.test:3001/"),
+    ("/admin", "http://target.test:3001/admin"),
+    ("other", ""),
+])
+def test_frozen_subject_execution_url_resolution(subject, expected):
+    plan = OperationPlan(
+        objective="assess", total_phases=1, phases=[PlanPhase(id=1, title="Recon",)],
+        targets=[OperationTarget("target-1", "http://target.test:3001/", "network")],
+    )
+    task = Task("url-task", "T", "T", phase=1, status="active", target_ids=["target-1"])
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(), budget=BudgetConfig(max_duration_minutes=60),
+        state_store=FakeState(plan, tasks=[task]),
+    )
+    assert controller._frozen_subject_execution_url(plan, task, subject) == expected
+
+
+def test_frozen_subject_execution_url_without_targets():
+    plan = _plan()
+    task = Task("url-task", "T", "T", phase=1, status="active")
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(), budget=BudgetConfig(max_duration_minutes=60),
+        state_store=FakeState(plan, tasks=[task]),
+    )
+    assert controller._frozen_subject_execution_url(plan, task, "/") == ""
+
+
+def test_execution_recovery_prompt_missing_capability_enumerate_branch():
+    controller, plan, task = _evidence_repair_task({
+        "exec": {"reason": "missing_capability", "missing_capabilities": ["enumerate"]},
+    })
+    prompt = controller._execution_prerequisite_recovery_prompt(plan, task, [], next_cycle=2)
+    assert "bounded enumeration" in prompt
+    assert "artifacts/exec_enumeration.jsonl" in prompt
+
+
+def test_execution_recovery_prompt_missing_capability_names_subject_for_non_crawl():
+    controller, plan, task = _evidence_repair_task({
+        "exec": {"reason": "missing_capability", "missing_capabilities": ["request"]},
+    })
+    prompt = controller._execution_prerequisite_recovery_prompt(plan, task, [], next_cycle=2)
+    assert "REQUIRED RE-EXECUTION" in prompt
+    assert "missing capabilities [\"request\"]" in prompt
+    assert "target:target-1" in prompt
+    assert "inspection only" in prompt
+
+
+def _missing_capability_prompt_task(missing_capabilities, *, subject_ref="/"):
+    plan = OperationPlan(
+        objective="assess",
+        total_phases=1,
+        phases=[PlanPhase(id=1, title="Recon",)],
+        targets=[OperationTarget("target-1", "http://target.test:3001/", "network")],
+    )
+    criterion = AcceptanceCriterion(
+        "criterion-1", "Execute the frozen method",
+        evidence_requirements=[EvidenceRequirement(kind="artifact")],
+        execution_requirements=[ExecutionRequirement(
+            "criterion-1-execution-1", "Produce execution evidence", subject_ref,
+            capabilities=tuple(missing_capabilities),
+        )],
+    )
+    task = Task(
+        task_uid="mixed-capability-prompt-task", title="Execute", objective="Execute the frozen method",
+        phase=1, status="active", target_ids=["target-1"],
+        acceptance=AcceptanceContract(
+            mode="outcome",
+            basis=AcceptanceBasis(
+                kind="procedure", description="Execute", source_refs=["target:target-1"],
+                procedure={"methods": list(missing_capabilities), "limits": {"max_items": 1},
+                           "stop_condition": "first_limit_reached", "gap_policy": "record_unassessed",
+                           "output_kind": "artifact"},
+            ),
+            criteria=[criterion],
+        ),
+        recovery_context={"execution_requirement_diagnostics": {
+            "criterion-1-execution-1": {"reason": "missing_capability", "missing_capabilities": missing_capabilities},
+        }},
+    )
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(), budget=BudgetConfig(max_duration_minutes=60),
+        state_store=FakeState(plan, tasks=[task]),
+    )
+    return controller, plan, task
+
+
+@pytest.mark.parametrize("missing,first,second", [
+    (["request", "crawl"], "http_request", "katana"),
+    (["enumerate", "request"], "bounded enumeration", "http_request"),
+    (["crawl", "enumerate"], "katana", "bounded enumeration"),
+])
+def test_execution_recovery_prompt_renders_every_missing_capability(missing, first, second):
+    controller, plan, task = _missing_capability_prompt_task(missing)
+    prompt = controller._execution_prerequisite_recovery_prompt(plan, task, [], next_cycle=2)
+    assert "REQUIRED RE-EXECUTION" in prompt
+    assert first in prompt
+    assert second in prompt
+    # Each capability gets its own task-local output artifact.
+    suffixes = ["enumeration" if capability == "enumerate" else capability for capability in missing]
+    assert f"artifacts/criterion-1-execution-1_{suffixes[0]}." in prompt
+    assert f"artifacts/criterion-1-execution-1_{suffixes[1]}." in prompt
+
+
+def test_execution_recovery_prompt_request_branch_names_http_request_tool():
+    controller, plan, task = _missing_capability_prompt_task(["request"])
+    prompt = controller._execution_prerequisite_recovery_prompt(plan, task, [], next_cycle=2)
+    assert 'Call the http_request tool with method="GET"' in prompt
+    assert 'url="http://target.test:3001/"' in prompt
+    assert "artifacts/criterion-1-execution-1_request.txt" in prompt
+
+
+def test_missing_capabilities_from_diagnostics_handles_malformed_and_matched_rows():
+    controller, _plan, task = _evidence_repair_task({
+        "matched": {"reason": "matched", "missing_capabilities": ["crawl"]},
+        "missing": {"reason": "missing_capability", "missing_capabilities": ["crawl", "request"]},
+        "broken": "not-a-diagnostic",
+    })
+    assert controller._missing_capabilities_from_diagnostics(task) == {"crawl", "request"}
+    malformed = replace(task, recovery_context={"execution_requirement_diagnostics": "not-a-dict"})
+    assert controller._missing_capabilities_from_diagnostics(malformed) == set()
+    assert controller._missing_capabilities_from_diagnostics(
+        replace(task, recovery_context={}),
+    ) == set()
+
+
+def test_execution_recovery_prompt_generic_capability_branch():
+    controller, plan, task = _missing_capability_prompt_task(["analyze"])
+    prompt = controller._execution_prerequisite_recovery_prompt(plan, task, [], next_cycle=2)
+    assert "carrying the `analyze` capability" in prompt
+    assert 'frozen subject "http://target.test:3001/"' in prompt
+    assert "artifacts/criterion-1-execution-1_analyze.txt" in prompt
+
+
+def test_execution_recovery_prompt_marks_unresolvable_target_subject():
+    controller, plan, task = _missing_capability_prompt_task(["crawl"], subject_ref="target:missing")
+    prompt = controller._execution_prerequisite_recovery_prompt(plan, task, [], next_cycle=2)
+    assert "could not be resolved to an executable URL" in prompt
+    assert 'katana -u "target:missing"' not in prompt
+    assert '"target:missing"' in prompt
+
+
+@pytest.mark.parametrize("command,missing,inspection_only", [
+    ("katana -h", {"crawl"}, True),
+    ("katana -version", {"crawl"}, True),
+    ("katana --help", {"crawl"}, True),
+    ("timeout 240 katana -h", {"crawl"}, True),
+    ("ls artifacts", {"crawl"}, True),
+    ("katana", {"crawl"}, True),
+    ('katana -u "http://target.test/" -h', {"crawl"}, True),
+    ('katana -u "http://target.test/" -o artifacts/crawl.jsonl', {"crawl"}, False),
+    ('timeout 240 katana -u "http://target.test/" -o artifacts/crawl.jsonl', {"crawl"}, False),
+    ("curl -s http://target.test/", {"crawl"}, True),
+    ("curl -s http://target.test/", {"request"}, False),
+])
+def test_shell_outcome_inspection_classification(command, missing, inspection_only):
+    outcome = ToolOutcome(
+        sequence=1, tool_use_id="shell-1", tool_name="shell", success=True, correctable=False,
+        input_summary=json.dumps({"command": command}), output_summary="",
+        structured_input={"command": command},
+    )
+    assert MultiAgentWorkflowController._recovery_cycle_is_inspection_only(
+        [outcome], missing_capabilities=missing,
+    ) is inspection_only
+
+
+@pytest.mark.parametrize("tool_name,missing,inspection_only", [
+    ("read_artifact", {"crawl"}, True),
+    ("search_artifact", {"crawl"}, True),
+    ("get_tool_help", {"crawl"}, True),
+    ("tool_catalog", {"crawl"}, True),
+    ("store_observation", {"crawl"}, True),
+    ("editor", {"crawl"}, True),
+    # Editor is a non-execution-receipt tool: its artifact alone is never
+    # credited as execution proof by the resolver.
+    ("editor", {"analyze"}, True),
+    ("http_request", {"request"}, False),
+    ("browser_goto_url", {"request"}, False),
+    ("mcp_future_provider", {"crawl"}, False),
+])
+def test_non_shell_outcome_inspection_classification(tool_name, missing, inspection_only):
+    outcome = ToolOutcome(
+        sequence=1, tool_use_id="tool-1", tool_name=tool_name, success=True, correctable=False,
+        input_summary="{}", output_summary="",
+    )
+    assert MultiAgentWorkflowController._recovery_cycle_is_inspection_only(
+        [outcome], missing_capabilities=missing,
+    ) is inspection_only
+
+
+def test_failed_crawl_attempt_is_not_inspection_only():
+    outcome = ToolOutcome(
+        sequence=1, tool_use_id="shell-1", tool_name="shell", success=False, correctable=True,
+        input_summary=json.dumps({"command": 'katana -u "http://target.test/" -o artifacts/crawl.jsonl'}),
+        output_summary="timed out",
+        structured_input={"command": 'katana -u "http://target.test/" -o artifacts/crawl.jsonl'},
+    )
+    assert not MultiAgentWorkflowController._recovery_cycle_is_inspection_only(
+        [outcome], missing_capabilities={"crawl"},
+    )
+
+
+def test_empty_recovery_cycle_is_not_inspection_only():
+    assert not MultiAgentWorkflowController._recovery_cycle_is_inspection_only(
+        [], missing_capabilities={"crawl"},
+    )
+
+
+def test_recovery_cycle_execution_guards_for_non_shell_and_empty_capabilities():
+    http = ToolOutcome(
+        sequence=1, tool_use_id="http-1", tool_name="http_request", success=True, correctable=False,
+        input_summary="{}", output_summary="",
+    )
+    assert not MultiAgentWorkflowController._shell_outcome_has_missing_capability_execution(
+        http, {"request"},
+    )
+    assert not MultiAgentWorkflowController._shell_outcome_has_missing_capability_execution(
+        http, set(),
+    )
+    assert not MultiAgentWorkflowController._recovery_cycle_has_missing_capability_execution(
+        [http], set(),
+    )
+    # A known provider carrying only a different capability is inspection
+    # for this gap, unlike an unknown provider that may carry it.
+    assert MultiAgentWorkflowController._recovery_cycle_is_inspection_only(
+        [http], missing_capabilities={"crawl"},
+    )
+    bare_timeout = ToolOutcome(
+        sequence=1, tool_use_id="shell-1", tool_name="shell", success=True, correctable=False,
+        input_summary=json.dumps({"command": "timeout"}), output_summary="",
+        structured_input={"command": "timeout"},
+    )
+    assert not MultiAgentWorkflowController._shell_outcome_has_missing_capability_execution(
+        bare_timeout, {"crawl"},
+    )
+
+
+def test_frozen_subject_execution_url_skips_unassigned_targets():
+    plan = OperationPlan(
+        objective="assess", total_phases=1, phases=[PlanPhase(id=1, title="Recon",)],
+        targets=[OperationTarget("target-1", "http://target.test:3001/", "network")],
+    )
+    task = Task("url-task", "T", "T", phase=1, status="active", target_ids=["other"])
+    controller = MultiAgentWorkflowController(
+        runtime=_runtime(), budget=BudgetConfig(max_duration_minutes=60),
+        state_store=FakeState(plan, tasks=[task]),
+    )
+    assert controller._frozen_subject_execution_url(plan, task, "/") == ""
+
+
 def test_execution_recovery_prompt_leaves_blocked_requirements_incomplete():
     controller, plan, task = _evidence_repair_task({
         "pub": {"reason": "contract_inconsistent"},
@@ -29592,7 +31964,9 @@ def test_controller_execution_repair_decision_routes_remaining_gaps_per_reason(e
     decision = controller._controller_execution_repair_decision(plan, task, [producer])
     assert decision.repair_kind == "execution"
     assert "proof (missing_capability)" in decision.instructions
-    assert "supply only the missing capabilities" in decision.instructions
+    assert "REQUIRED RE-EXECUTION" in decision.instructions
+    assert "missing capabilities" in decision.instructions
+    assert "inspection only" in decision.instructions
 
 
 def test_controller_execution_repair_decision_publication_only_uses_retained_evidence(monkeypatch):
