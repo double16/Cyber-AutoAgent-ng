@@ -9372,6 +9372,14 @@
     },
     {
       "deprecated": false,
+      "description": "The product uses a persistent storage mechanism that expects data to be of a certain type, but the functionality that populates the persistent storage does so in a way that allows for data with incorrect types to be persisted.",
+      "id": "CWE-1478",
+      "keywords": "Persistence of Data with Incorrect Type The product uses a persistent storage mechanism that expects data to be of a certain type, but the functionality that populates the persistent storage does so in a way that allows for data with incorrect types to be persisted.",
+      "name": "Persistence of Data with Incorrect Type",
+      "url": "https://cwe.mitre.org/data/definitions/1478.html"
+    },
+    {
+      "deprecated": false,
       "description": "The product does not properly handle when a leading character or sequence (\"leader\") is missing or malformed, or if multiple leaders are used when only one should be allowed.",
       "id": "CWE-148",
       "keywords": "Improper Neutralization of Input Leaders The product does not properly handle when a leading character or sequence (\"leader\") is missing or malformed, or if multiple leaders are used when only one should be allowed.",
@@ -9868,9 +9876,9 @@
     },
     {
       "deprecated": false,
-      "description": "The product stores, transfers, or shares a resource that contains sensitive information, but it does not properly remove that information before the product makes the resource available to unauthorized actors.",
+      "description": "The product stores, transfers, or shares a resource that contains sensitive information, but it does not properly remove/redact that information before the product makes the resource available to unauthorized actors.",
       "id": "CWE-212",
-      "keywords": "Improper Removal of Sensitive Information Before Storage or Transfer The product stores, transfers, or shares a resource that contains sensitive information, but it does not properly remove that information before the product makes the resource available to unauthorized actors.",
+      "keywords": "Improper Removal of Sensitive Information Before Storage or Transfer The product stores, transfers, or shares a resource that contains sensitive information, but it does not properly remove/redact that information before the product makes the resource available to unauthorized actors.",
       "name": "Improper Removal of Sensitive Information Before Storage or Transfer",
       "url": "https://cwe.mitre.org/data/definitions/212.html"
     },
@@ -14811,6 +14819,6 @@
       "url": "https://cwe.mitre.org/data/definitions/99.html"
     }
   ],
-  "retrieved_at": "2026-12-01T23:27:26Z",
+  "retrieved_at": "2027-01-01T13:24:07Z",
   "version": "official-refresh"
 }
